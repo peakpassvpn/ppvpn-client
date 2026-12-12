@@ -492,6 +492,7 @@ impl Client {
         let result = async {
             self.standard.reapply().await?;
             self.reapply_tunnel_routing().await?;
+            let _settings = self.settings_change.lock().await;
             save_routing_mode(&self.config.data_dir, mode)
                 .map_err(|detail| ClientError::failed(ErrorCode::LocalStorageFailed, detail))
         }
@@ -534,6 +535,7 @@ impl Client {
     /// connects again in the new mode.
     pub(crate) async fn change_mode(&self, mode: ConnectionMode) -> Result<(), ClientError> {
         let _switch = self.mode_switch.lock().await;
+        let settings = self.settings_change.lock().await;
         let (current, phase) = self
             .snapshot
             .lock()
@@ -544,6 +546,8 @@ impl Client {
         }
         save_mode(&self.config.data_dir, mode)
             .map_err(|detail| ClientError::failed(ErrorCode::LocalStorageFailed, detail))?;
+        // A refresh may have to restart the standard core while we reconnect.
+        drop(settings);
         tracing::info!(
             "connection mode: {} -> {}",
             mode_name(current),

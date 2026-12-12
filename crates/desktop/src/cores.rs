@@ -1402,6 +1402,83 @@ mod tests {
     }
 
     #[test]
+    fn refresh_can_recover_the_core_while_a_mode_switch_waits_for_it() {
+        use crate::ConnectionMode;
+
+        let launcher = FakeLauncher::new();
+        launcher.fail_apply.store(true, Ordering::SeqCst);
+        let (client, _, launcher, data_dir) =
+            signed_in_client_with(vec![("200 OK", FIXTURE.to_string())], launcher);
+        wait_for(&client, |s| {
+            matches!(s.standard, StandardState::Failed { .. })
+        });
+        // With no enhanced service the next mode change will reconnect.
+        assert!(block_on(client.connect()).is_err());
+        assert_ne!(client.snapshot().connection.phase, ConnectionPhase::Off);
+
+        std::thread::scope(|scope| {
+            let switch =
+                scope.spawn(|| block_on(client.set_connection_mode(ConnectionMode::Compatible)));
+            wait_for(&client, |s| {
+                s.connection_mode == ConnectionMode::Compatible
+                    && s.connection.phase == ConnectionPhase::Connecting
+            });
+            // Only the refresh can retry the failed standard core.
+            launcher.fail_apply.store(false, Ordering::SeqCst);
+            block_on(client.refresh_profile()).unwrap();
+            switch.join().unwrap().unwrap();
+        });
+        assert_eq!(client.snapshot().connection.phase, ConnectionPhase::On);
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn simultaneous_line_choices_and_mode_survive_together() {
+        use crate::ConnectionMode;
+
+        let (client, _, launcher, dir) = signed_in_client();
+        wait_for(&client, |s| {
+            matches!(s.standard, StandardState::Ready { .. })
+        });
+        let first = "7d7c34e4-7f38-4c0c-9a53-1f0c0c9e2b11-101";
+        let second = "7d7c34e4-7f38-4c0c-9a53-1f0c0c9e2b11-102";
+
+        // Exercise both creation and replacement of the settings file.
+        for (a, b, mode) in [
+            ("12", "22", ConnectionMode::Compatible),
+            ("11", "21", ConnectionMode::Enhanced),
+        ] {
+            let ready = std::sync::Barrier::new(3);
+            std::thread::scope(|scope| {
+                for (node, key) in [(first, a), (second, b)] {
+                    let (ready, client) = (&ready, &client);
+                    scope.spawn(move || {
+                        ready.wait();
+                        block_on(client.pin_ingress(node.into(), Some(key.into()))).unwrap();
+                    });
+                }
+                ready.wait();
+                block_on(client.set_connection_mode(mode)).unwrap();
+            });
+            let pins = crate::ingress::Pins::from([
+                (first.to_owned(), a.to_owned()),
+                (second.to_owned(), b.to_owned()),
+            ]);
+            assert_eq!(crate::ingress::load(&dir), pins);
+            assert_eq!(crate::connection::load_mode(&dir), mode);
+            assert_eq!(
+                client.snapshot().ingress_pins,
+                crate::ingress::records(&pins)
+            );
+            assert_eq!(client.snapshot().connection_mode, mode);
+            assert_eq!(*launcher.pins.lock().unwrap(), pins);
+        }
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn an_ingress_pin_reaches_the_core_persists_and_is_restored() {
         let node = "7d7c34e4-7f38-4c0c-9a53-1f0c0c9e2b11-101".to_string();
         // The next profile no longer has ingress 12.
