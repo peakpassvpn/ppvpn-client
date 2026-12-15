@@ -110,6 +110,19 @@ L1 和 L2 只跑一遍（`unit`、`integration`）；`macos`、`windows` 不重�
 - `apps/flutter/checks/` 的 `flutter test checks/` 覆盖 Play 链接策略、未登录时的更新入口，以及使用应用实际字体的 320 px 更新状态界面。先由 `scripts/ci-build.sh` 准备 Flutter 依赖和 FRB 生成代码；该脚本在分析 Dart 时一并运行这些测试。
 - 真机验收仍需覆盖：Play 页面入口限制、首次启动与自动检查时序、Flutter/native 通道上的失败重试、未知来源权限返回、完整的同签名升级及账号保留、后台/旋转与真实网络超时。受控的 HTTPS 响应、PackageManager fixture 和 widget 状态不代替这条完整流程。
 
+### 桌面发行测试
+
+桌面脚本和发布流程的回归在 `desktop` job 的 Ubuntu 24.04 上运行。复现这部分检查需要 Bash 4 及以上、Python 3.11+、Node.js/npm 和 PowerShell 7（`pwsh`），从仓库根运行：
+
+```sh
+for script in tools/desktop/*.sh tools/desktop/ci/*.sh; do bash -n "$script" || exit 1; done
+python3 -m unittest discover -s tools/desktop/ci -p '*_test.py' -v
+npm ci --prefix tools/desktop/ci --ignore-scripts
+npm test --prefix tools/desktop/ci
+```
+
+Python 用例覆盖 CLI 的编译/打包交接，以及 Windows 服务产物的发布者钉和未签名模式校验；Windows 用例执行实际 PowerShell 打包脚本，以假编译产物替代 Cargo，不需要 Windows SDK 或签名凭据。本地可用 `PPVPN_TEST_PWSH` 指向便携版 PowerShell，缺少 PowerShell 会失败，不会跳过。Node 用例用 GitHub 的表达式求值器检查实际 `release.yml` 的审批条件、环境路由和保留期；依赖只装在 `tools/desktop/ci`，版本由它的 lockfile 固定。
+
 ### 平台测试
 
 只对某一个系统有意义的测试，要么放在以该系统命名的模块里（`darwin`、`windows`、`windows_tests`），要么列在下表里。`macos` 和 `windows` 只按这些过滤条件跑测试（`cargo test -p <crate> -- <过滤条件>`）；新增平台测试时改这张表和 `ci.yml` 里对应的那一步：

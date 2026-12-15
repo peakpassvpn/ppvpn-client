@@ -275,11 +275,10 @@ build, and checks the heartbeat every five minutes, with `launchctl
 kickstart` and a rate-limited re-registration.
 
 CI (job `flutter`, macOS) packages the arm64 slice ad-hoc with the client
-and the helpers in debug. It checks the bundle, the signatures, the DMG,
-the expanded `.pkg` and release-meta. release.yml's `macos` job builds the
-app universal (`MACOS_ARCHS="arm64 x86_64"`) and packages both
-architectures through `tools/desktop/ci/build-macos-native.sh`
-(`PPVPN_FLUTTER_BUNDLE`), with the release's signing and Sparkle keys.
+and the helpers in debug. It checks the bundle, the signatures, the update
+archive, the expanded `.pkg` and release-meta. The `macos` job in `release.yml`
+packages each architecture separately through `tools/desktop/ci/build-macos-native.sh`
+(`PPVPN_FLUTTER_BUNDLE`). A merge builds arm64. Manual runs build arm64 and x86_64.
 
 ## Windows installer
 
@@ -304,6 +303,12 @@ signatures such as `wintun.dll` and the Visual C++ runtime) and verifies that
 every staged PE file has a valid Authenticode signature before building the
 installer. The version is `PPVPN_VERSION` and `PPVPN_BUILD_NUMBER`, as for
 `ci-build.sh`, and the bundle's `ppvpn.exe` must carry it.
+
+For stable releases, `windows-service` builds with `-ServiceOnly` before
+approval; `windows` passes the artifact back with `-ServiceDir` for packaging
+after approval. The recorded publisher EKU pins and unsigned-client mode must
+match the packaging environment. Stable builds require the public repository
+publisher pin described in [Build and release](../../docs/release.md#windows-签名azure-artifact-signing).
 
 What the installer expects of the app, as of the native one:
 

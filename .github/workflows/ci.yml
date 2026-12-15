@@ -596,7 +596,10 @@ jobs:
         if: steps.scope.outputs.code == 'true'
         run: |
           bash -n tools/desktop/*.sh tools/desktop/ci/*.sh
+          command -v pwsh
           python3 -m unittest discover -s tools/desktop/ci -p '*_test.py' -v
+          npm ci --prefix tools/desktop/ci --ignore-scripts
+          npm test --prefix tools/desktop/ci
           npm --prefix tools/desktop/ci/android-update-tests ci --ignore-scripts
           npm --prefix tools/desktop/ci/android-update-tests test
       # swift.org's toolchain for the runner's Ubuntu, its signature checked
