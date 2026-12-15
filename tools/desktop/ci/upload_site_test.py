@@ -113,6 +113,28 @@ class UploadSite(unittest.TestCase):
         objects = self.bucket / "objects"
         return sorted(str(p.relative_to(objects)) for p in objects.rglob("*") if p.is_file())
 
+    def test_macos_update_archives_upload_before_pointers_with_their_content_types(self):
+        names = {
+            "desktop/stable/0.7.5/123/PPVPN-macos-arm64.zip": "application/zip",
+            "desktop/stable/0.7.5/123/PPVPN-macos-x64.zip": "application/zip",
+            "desktop/stable/0.7.5/123/PPVPN-macos-arm64.pkg": "application/octet-stream",
+            "desktop/stable/0.6.2/2/PPVPN.dmg": "application/x-apple-diskimage",
+        }
+        for name in names:
+            path = self.site / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(name)
+        old = self.existing(b"prior release", "desktop/stable/0.6.0/1/PPVPN.dmg")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        puts = self.calls("put-object")
+        self.assertEqual([p["--key"] for p in puts[-2:]], [FEED, POINTER])
+        archives = [p for p in puts[:-2] if p["--key"] != APK]
+        self.assertEqual({p["--key"]: p["--content-type"] for p in archives}, names)
+        self.assertTrue(all(p["--cache-control"] == "public, max-age=31536000, immutable"
+                            for p in archives))
+        self.assertEqual(old.read_bytes(), b"prior release")
+
     def test_plan_puts_immutable_apk_before_mutable_pointers_without_credentials(self):
         result = self.run_script("--plan", AWS_ACCESS_KEY_ID="", AWS_SECRET_ACCESS_KEY="")
         self.assertEqual(result.returncode, 0, result.stderr)
