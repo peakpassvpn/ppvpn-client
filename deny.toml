@@ -6,12 +6,7 @@
 # licences, tools/security/deny.toml there).
 
 [advisories]
-ignore = [
-  # Unmaintained, no known vulnerability (#644): still pinned through
-  # ppvpn-core and log4rs (ppvpn-service); sail v0.25.0 no longer depends on
-  # `chrono`. Remove once the workspace crates and log4rs path replace `chrono`.
-  { id = "RUSTSEC-2026-0543", reason = "chrono, through ppvpn-core and log4rs; remove after workspace chrono migration (#644)" },
-]
+ignore = []
 
 [sources]
 unknown-registry = "deny"

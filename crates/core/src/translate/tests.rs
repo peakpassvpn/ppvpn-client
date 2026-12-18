@@ -1204,7 +1204,7 @@ fn sail_outbound_translates_token_and_tls_fields() {
         reality: None,
     });
 
-    crate::profile::validate(&profile, chrono::Utc::now()).expect("sail profile validates");
+    crate::profile::validate(&profile, crate::Timestamp::now()).expect("sail profile validates");
     let config = value(&translate(&profile, &Options::default()).unwrap());
     let sail = outbound(&config, &node_tag(NODE_2));
     assert_eq!(
@@ -1248,7 +1248,8 @@ fn sail_outbound_translates_token_and_tls_fields() {
         server_name: "sail-01.edge.example.com".into(),
         ..Tls::default()
     });
-    crate::profile::validate(&profile, chrono::Utc::now()).expect("minimal sail profile validates");
+    crate::profile::validate(&profile, crate::Timestamp::now())
+        .expect("minimal sail profile validates");
     let config = value(&translate(&profile, &Options::default()).unwrap());
     let minimal = outbound(&config, &node_tag(NODE_2));
     assert_eq!(

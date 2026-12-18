@@ -5,11 +5,11 @@
 use std::collections::HashSet;
 use std::net::IpAddr;
 
+use crate::Timestamp;
 use base64::alphabet;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, URL_SAFE_NO_PAD};
 use base64::engine::DecodePaddingMode;
 use base64::Engine as _;
-use chrono::{DateTime, Utc};
 
 use super::addr::{is_public_unicast, parse_addr, parse_prefix};
 use super::model::*;
@@ -22,7 +22,7 @@ fn invalid(code: &'static str, field: impl Into<String>, message: impl Into<Stri
 }
 
 /// Validates a decoded profile at `now`.
-pub fn validate(p: &Profile, now: DateTime<Utc>) -> Result {
+pub fn validate(p: &Profile, now: Timestamp) -> Result {
     if p.schema_version != CURRENT_SCHEMA_VERSION {
         return Err(invalid(
             codes::SCHEMA_UNSUPPORTED,
@@ -980,7 +980,7 @@ mod tests {
 
     /// The code and field `validate` rejects `p` with.
     fn rejection(p: &Profile) -> (&'static str, String) {
-        let err = validate(p, Utc::now()).expect_err("accepted");
+        let err = validate(p, Timestamp::now()).expect_err("accepted");
         (err.code, err.field.unwrap_or_default())
     }
 
@@ -999,7 +999,7 @@ mod tests {
             backup("vless", 1, "backup.example.com"),
             backup("anytls", 5, "backup2.example.com"),
         ]);
-        validate(&p, Utc::now()).expect("a primary and two backups");
+        validate(&p, Timestamp::now()).expect("a primary and two backups");
 
         let mut cases: Vec<(&str, &str, (&'static str, String))> = vec![
             (
@@ -1182,7 +1182,7 @@ mod tests {
             }
         };
         set(&mut p, "www.example.org");
-        validate(&p, Utc::now()).expect("a borrowed REALITY server name");
+        validate(&p, Timestamp::now()).expect("a borrowed REALITY server name");
         set(&mut p, "not a domain");
         assert_eq!(
             rejection(&p),
@@ -1196,7 +1196,7 @@ mod tests {
     #[test]
     fn sail_ingress_validation_rules() {
         let valid = profile("sail");
-        validate(&valid, Utc::now()).expect("valid sail profile");
+        validate(&valid, Timestamp::now()).expect("valid sail profile");
 
         // Token must be canonical unpadded base64url of 32 bytes (43 chars).
         let canonical = URL_SAFE_NO_PAD.encode([0x11u8; 32]);
@@ -1216,7 +1216,7 @@ mod tests {
             p.nodes[0].ingresses[0].credentials.sail = Some(SailCredentials {
                 token: bad_token.clone(),
             });
-            let err = validate(&p, Utc::now()).expect_err("bad sail token");
+            let err = validate(&p, Timestamp::now()).expect_err("bad sail token");
             assert_eq!(
                 (err.code, err.field.as_deref()),
                 (
@@ -1319,7 +1319,8 @@ mod tests {
             tls.certificate_public_key_sha256 =
                 vec!["47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=".into()];
         }
-        validate(&insecure_spki_pin, Utc::now()).expect("insecure=true with SPKI pin is allowed");
+        validate(&insecure_spki_pin, Timestamp::now())
+            .expect("insecure=true with SPKI pin is allowed");
 
         // tls.insecure = true with certificate_sha256 -> allowed.
         let mut insecure_cert_pin = profile("sail");
@@ -1332,7 +1333,7 @@ mod tests {
             tls.certificate_sha256 =
                 vec!["e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into()];
         }
-        validate(&insecure_cert_pin, Utc::now())
+        validate(&insecure_cert_pin, Timestamp::now())
             .expect("insecure=true with certificate_sha256 pin is allowed");
     }
 }

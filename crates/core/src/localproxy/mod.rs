@@ -25,8 +25,8 @@ use std::io::{self, Write as _};
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 
+use crate::Timestamp;
 use base64::Engine as _;
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::config::LocalProxyConfig;
@@ -231,7 +231,7 @@ impl LocalProxyState {
         self.state.port = port;
         self.save()?;
         Ok(Some(Event::LocalProxyEndpointChanged {
-            at: Utc::now(),
+            at: Timestamp::now(),
             listen: self.listen(),
             port,
         }))
