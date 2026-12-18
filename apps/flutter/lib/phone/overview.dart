@@ -42,7 +42,7 @@ class PhoneOverview extends StatelessWidget {
     valueListenable: app.snapshot,
     builder: (context, snapshot, _) {
       final t = Tokens.of(context);
-      final limited = LimitedAccess.of(snapshot);
+      final limited = LimitedAccess.of(snapshot, onRefresh: app.refreshNodes);
       final loading = snapshot.profile == rust.UiProfile.loading;
       final needsNodes = loading || LoadingNodes.needsRecovery(snapshot);
       // The top of the page in the status colour, fading into the
