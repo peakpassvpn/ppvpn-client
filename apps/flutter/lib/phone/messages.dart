@@ -30,16 +30,39 @@ class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
   @override
   void initState() {
     super.initState();
-    if (!messages.view.value.loaded) unawaited(messages.reload());
-    messages.openRequests.addListener(_requested);
     _session = messages.session.value;
-    WidgetsBinding.instance.addPostFrameCallback((_) => _requested());
+    messages.openRequests.addListener(_requested);
+    // The outgoing inbox can still be listening during its pop animation.
+    // Reloading synchronously here would dirty that route during build.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _session != messages.session.value) return;
+      if (messages.view.value.loading) {
+        messages.view.addListener(_checkSharedPage);
+      } else {
+        unawaited(messages.reload());
+      }
+      _requested();
+    });
   }
 
   @override
   void dispose() {
+    messages.view.removeListener(_checkSharedPage);
     messages.openRequests.removeListener(_requested);
     super.dispose();
+  }
+
+  void _checkSharedPage() {
+    final view = messages.view.value;
+    if (view.loading) return;
+    messages.view.removeListener(_checkSharedPage);
+    // A shared request can predate a new bell count. Recheck only once,
+    // and only if the entire returned list cannot account for the badge.
+    if (!view.loaded || view.failed || view.hasMore) return;
+    final unread = widget.app.snapshot.value.unread;
+    if (unread > view.items.where((message) => !message.read).length) {
+      unawaited(messages.reload());
+    }
   }
 
   void _requested() => unawaited(_openRequested());
@@ -78,6 +101,7 @@ class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
     builder: (context, view, _) {
       final t = Tokens.of(context);
       final s = S.current;
+      final waitingForRows = view.items.isEmpty && view.loading;
       return NotificationListener<ScrollNotification>(
         onNotification: (event) {
           if (event.metrics.extentAfter < 240) unawaited(messages.loadMore());
@@ -112,7 +136,7 @@ class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
                           kind: ButtonKind.text,
                           height: 44,
                           label: s('markAllRead'),
-                          onPress: unread > 0 && view.loaded
+                          onPress: unread > 0 && view.items.isNotEmpty
                               ? () => unawaited(messages.markAllRead())
                               : null,
                         ),
@@ -133,7 +157,7 @@ class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
                   ),
                 ),
               ),
-            if (!view.loaded && !view.failed)
+            if ((!view.loaded || waitingForRows) && !view.failed)
               SliverFillRemaining(
                 hasScrollBody: false,
                 child: Center(child: Spinner(size: 24, color: t.accent)),
