@@ -44,7 +44,8 @@ String logFileName(LogKind kind, LogDay day, DateTime nowUtc) {
 
 /// Follows one file. Each [poll] reads what was appended since the previous
 /// one and returns its complete lines. Bounded: a read takes at most
-/// [maxRead] bytes plus a boundary byte when skipping ahead. A partial line is kept up
+/// [maxRead] new bytes, a boundary byte when skipping ahead and up to
+/// 64 bytes to verify continuity at the cursor. A partial line is kept up
 /// to [maxCarry] bytes, and a line is cut at [maxLine] characters.
 class LogTail {
   LogTail(this.path);
@@ -56,36 +57,63 @@ class LogTail {
   static const maxLine = 2000;
 
   int _offset = 0;
+  // A log may be replaced and already as long as the old one before
+  // the next poll. Compare a bounded sample immediately before the cursor.
+  static const _sampleSize = 64;
+  Uint8List _sample = Uint8List(0);
+  Uint8List _prefix = Uint8List(0);
+
+  Future<bool> _continues(RandomAccessFile file, Uint8List prefix) async {
+    // Rotations can end with the same recurring record. Compare the
+    // beginning as well once the cursor no longer covers the whole file.
+    if (_prefix.isNotEmpty && !listEquals(_prefix, prefix)) return false;
+    if (_sample.isEmpty) return true;
+    await file.setPosition(_offset - _sample.length);
+    return listEquals(_sample, await file.read(_sample.length));
+  }
+
+  void _remember(Uint8List bytes) {
+    final count = math.min(_sampleSize, bytes.length);
+    final keep = math.min(_sample.length, _sampleSize - count);
+    _sample = Uint8List(keep + count)
+      ..setRange(0, keep, _sample, _sample.length - keep)
+      ..setRange(keep, keep + count, bytes, bytes.length - count);
+  }
+
   Uint8List _carry = Uint8List(0);
   // A record that was skipped or already emitted truncated can span polls.
   bool _discardUntilNewline = false;
 
   void _rewind() {
     _offset = 0;
+    _prefix = Uint8List(0);
+    _sample = Uint8List(0);
     _carry = Uint8List(0);
     _discardUntilNewline = false;
   }
 
   /// The lines added since the previous call; [reset] when the file got
-  /// shorter or disappeared: what was shown before is gone.
+  /// shorter, disappeared or changed at the previous cursor.
   Future<({List<String> lines, bool reset})> poll() async {
     const none = <String>[];
     final file = File(path);
     final Uint8List bytes;
+    final Uint8List prefix;
     var reset = false;
     var start = 0;
     var discard = _discardUntilNewline;
     try {
-      final length = await file.length();
-      if (length < _offset) {
-        _rewind();
-        discard = false;
-        reset = true;
-      }
-      if (length == _offset) return (lines: none, reset: reset);
-      start = math.max(_offset, length - maxRead);
       final raf = await file.open();
       try {
+        final length = await raf.length();
+        prefix = length > _sampleSize ? await raf.read(_sampleSize) : Uint8List(0);
+        if (length < _offset || !await _continues(raf, prefix)) {
+          _rewind();
+          discard = false;
+          reset = true;
+        }
+        if (length == _offset) return (lines: none, reset: reset);
+        start = math.max(_offset, length - maxRead);
         if (start > _offset) {
           // The window may start exactly at the start of a record.
           await raf.setPosition(start - 1);
@@ -107,6 +135,8 @@ class LogTail {
       return (lines: none, reset: reset);
     }
     if (start > _offset) _carry = Uint8List(0);
+    _prefix = prefix;
+    _remember(bytes);
     _offset = start + bytes.length;
     var from = 0;
     _discardUntilNewline = discard;
