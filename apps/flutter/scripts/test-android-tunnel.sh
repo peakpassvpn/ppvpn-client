@@ -4,10 +4,18 @@
 set -euo pipefail
 app=$(cd "$(dirname "$0")/.." && pwd)
 work="$app/build/android-tunnel-tests"
+# Use the same Flutter embedding as the app for the plugin's event channel.
+flutter=$(command -v flutter) || { echo "Flutter is required on PATH" >&2; exit 1; }
+flutter=$(realpath "$flutter")
+export PPVPN_TEST_FLUTTER_JAR="${flutter%/*}/cache/artifacts/engine/android-arm64/flutter.jar"
+if [ ! -f "$PPVPN_TEST_FLUTTER_JAR" ]; then
+  echo "Missing $PPVPN_TEST_FLUTTER_JAR. Run flutter precache --android and retry." >&2
+  exit 1
+fi
 main="$work/app/src/main"
 tests="$work/app/src/test/kotlin/com/peakpassvpn/ppvpn"
 mkdir -p "$main/kotlin/com/peakpassvpn/ppvpn/tunnel" "$tests"
-cp "$app/runner/android/app/src/main/kotlin/com/peakpassvpn/ppvpn/TunnelService.kt" \
+cp "$app/runner/android/app/src/main/kotlin/com/peakpassvpn/ppvpn/"{TunnelService,VpnPlugin}.kt \
   "$main/kotlin/com/peakpassvpn/ppvpn/"
 cp "$app/checks/android-tunnel/TunnelHost.kt" "$main/kotlin/com/peakpassvpn/ppvpn/tunnel/"
 cp "$app/checks/android-tunnel/TunnelServiceTest.kt" "$tests/"
@@ -38,6 +46,7 @@ android {
     }
 }
 dependencies {
+    implementation(files(System.getenv("PPVPN_TEST_FLUTTER_JAR")))
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.17")
 }
