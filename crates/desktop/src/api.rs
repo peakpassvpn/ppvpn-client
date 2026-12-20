@@ -533,7 +533,7 @@ mod tests {
     fn account_and_core_supported_protocol_lists_stay_in_sync() {
         assert_eq!(
             ppvpn_account::profile::SUPPORTED_INGRESS_PROTOCOLS,
-            ppvpn_core::profile::SUPPORTED_PROTOCOLS,
+            ppvpn_core::internal::SUPPORTED_PROTOCOLS,
         );
         assert_eq!(
             ppvpn_account::profile::SUPPORTED_PROTOCOLS_QUERY,
