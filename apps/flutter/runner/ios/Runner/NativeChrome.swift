@@ -90,6 +90,10 @@ private final class ChromePlatformView: NSObject, @preconcurrency FlutterPlatfor
       guard let self else { return }
       self.apply(self.config)
     }
+    surface.onWindowAttached = { [weak self] in
+      guard let self else { return }
+      self.reapplyNavigation(rebuildBar: true)
+    }
     surface.navigation.delegate = self
     surface.tabController.delegate = self
     channel.setMethodCallHandler { [weak self] call, result in
@@ -105,6 +109,11 @@ private final class ChromePlatformView: NSObject, @preconcurrency FlutterPlatfor
           self.surface.layoutIfNeeded()
           self.surface.navigation.layoutIfNeeded()
         }
+        result(nil)
+        return
+      }
+      if call.method == "settle" {
+        self.reapplyNavigation(rebuildBar: true)
         result(nil)
         return
       }
@@ -173,10 +182,29 @@ private final class ChromePlatformView: NSObject, @preconcurrency FlutterPlatfor
 
   private func emit(_ action: String) { channel.invokeMethod("action", arguments: action) }
 
+  private func reapplyNavigation(rebuildBar: Bool) {
+    guard surface.kind == "navigation", surface.window != nil,
+      surface.bounds.width > 0, surface.bounds.height > 0 else {
+      applied = false
+      return
+    }
+    UIView.performWithoutAnimation {
+      if rebuildBar {
+        surface.replaceNavigationBar(delegate: self)
+      }
+      applied = false
+      apply(config)
+      surface.layoutNavigation()
+      surface.navigation.setNeedsLayout()
+      surface.navigation.layoutIfNeeded()
+    }
+  }
+
   private func apply(_ next: [String: Any]) {
     let sameSize = layoutSize == surface.bounds.size
     if applied && sameSize && NSDictionary(dictionary: config).isEqual(to: next) { return }
     config = next
+    surface.topInset = CGFloat((next["topInset"] as? NSNumber)?.doubleValue ?? 0)
     guard surface.window != nil, surface.bounds.width > 0, surface.bounds.height > 0,
       surface.kind != "tabs" || surface.tabController.parent != nil else {
       applied = false
@@ -190,7 +218,7 @@ private final class ChromePlatformView: NSObject, @preconcurrency FlutterPlatfor
       green: CGFloat((color >> 8) & 255) / 255, blue: CGFloat(color & 255) / 255, alpha: 1)
     surface.navigation.tintColor = accent
     surface.tabs.tintColor = accent
-    surface.topInset = CGFloat((next["topInset"] as? NSNumber)?.doubleValue ?? 0)
+    surface.layoutNavigation()
     if surface.kind == "tabs" {
       let labels = next["labels"] as? [String] ?? []
       let symbols: [UInt32] = [57381, 57361, 57386]
@@ -253,6 +281,7 @@ private final class ChromePlatformView: NSObject, @preconcurrency FlutterPlatfor
       } else {
         surface.navigation.setItems([item], animated: false)
       }
+      surface.navigation.layoutIfNeeded()
     }
     surface.setNeedsLayout()
   }
@@ -263,6 +292,9 @@ private final class ChromePlatformView: NSObject, @preconcurrency FlutterPlatfor
 
   func navigationBar(_ navigationBar: UINavigationBar, shouldPop item: UINavigationItem) -> Bool {
     emit("back")
+    DispatchQueue.main.async { [weak self] in
+      self?.reapplyNavigation(rebuildBar: false)
+    }
     return false // Flutter owns the route; it disposes this view after popping.
   }
 }
@@ -271,19 +303,33 @@ private final class ChromePlatformView: NSObject, @preconcurrency FlutterPlatfor
 @MainActor
 private final class ChromeSurface: UIView {
   let kind: String
-  let navigation = UINavigationBar()
+  private(set) var navigation = ChromeSurface.makeNavigationBar()
   let tabController = UITabBarController()
   var tabs: UITabBar { tabController.tabBar }
   var topInset: CGFloat = 0
   var onLayout: (() -> Void)?
+  var onWindowAttached: (() -> Void)?
+  private var wasDetached = false
+
+  override var safeAreaInsets: UIEdgeInsets {
+    kind == "navigation" ? .zero : super.safeAreaInsets
+  }
+
+  private static func makeNavigationBar() -> UINavigationBar {
+    let bar = UINavigationBar()
+    bar.isOpaque = false
+    bar.insetsLayoutMarginsFromSafeArea = false
+    bar.preservesSuperviewLayoutMargins = false
+    bar.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16)
+    return bar
+  }
 
   init(frame: CGRect, kind: String) {
     self.kind = kind
     super.init(frame: frame)
     backgroundColor = .clear
     isOpaque = false
-    navigation.isOpaque = false
-    navigation.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16)
+    insetsLayoutMarginsFromSafeArea = false
     // UIKit supplies Liquid Glass. Do not replace its appearance/background.
     // This embedded controller owns only the existing bottom phone tabs.
     tabController.traitOverrides.horizontalSizeClass = .compact
@@ -293,9 +339,41 @@ private final class ChromeSurface: UIView {
   }
   required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
 
+  func layoutNavigation() {
+    guard kind == "navigation" else { return }
+    let target = CGRect(x: 0, y: topInset, width: bounds.width, height: max(0, bounds.height - topInset))
+    if navigation.frame != target {
+      navigation.frame = target
+    }
+  }
+
+  func replaceNavigationBar(delegate: UINavigationBarDelegate) {
+    guard kind == "navigation" else { return }
+    let previous = navigation
+    let fresh = Self.makeNavigationBar()
+    fresh.delegate = delegate
+    fresh.tintColor = previous.tintColor
+    fresh.frame = CGRect(x: 0, y: topInset, width: bounds.width, height: max(0, bounds.height - topInset))
+    navigation = fresh
+    addSubview(fresh)
+    previous.delegate = nil
+    previous.removeFromSuperview()
+  }
+
   override func didMoveToWindow() {
     super.didMoveToWindow()
-    guard kind == "tabs" else { return }
+    if kind == "navigation" {
+      if window == nil {
+        wasDetached = true
+      } else {
+        setNeedsLayout()
+        if wasDetached {
+          wasDetached = false
+          onWindowAttached?()
+        }
+      }
+      return
+    }
     // Flutter detaches platform-view surfaces while a route is covered.
     // Keep the same child controller so UIKit does not replay tab selection.
     if window != nil && tabController.parent == nil {
@@ -317,7 +395,7 @@ private final class ChromeSurface: UIView {
     if kind == "tabs" {
       tabController.view.frame = bounds
     } else {
-      navigation.frame = CGRect(x: 0, y: topInset, width: bounds.width, height: max(0, bounds.height - topInset))
+      layoutNavigation()
     }
     onLayout?()
   }

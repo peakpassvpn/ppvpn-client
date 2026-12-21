@@ -205,9 +205,15 @@ class _PhoneNodesState extends State<PhoneNodes> {
                         : ValueListenableBuilder(
                             valueListenable: app.latency,
                             builder: (context, latency, _) {
-                              Widget rowOf(rust.UiNode node) => _NodeRow(
+                              Widget rowOf(
+                                rust.UiNode node, {
+                                required bool first,
+                                required bool last,
+                              }) => _NodeRow(
                                 node: node,
                                 current: node.id == snapshot.selectedNodeId,
+                                first: first,
+                                last: last,
                                 latency: latency[node.id],
                                 onPress: () =>
                                     unawaited(app.selectNode(node.id)),
@@ -229,7 +235,12 @@ class _PhoneNodesState extends State<PhoneNodes> {
                                     PhoneCard(
                                       inset: 56,
                                       children: [
-                                        for (final node in nodes) rowOf(node),
+                                        for (final (i, node) in nodes.indexed)
+                                          rowOf(
+                                            node,
+                                            first: i == 0,
+                                            last: i == nodes.length - 1,
+                                          ),
                                       ],
                                     ),
                                   ],
@@ -516,6 +527,8 @@ class _NodeRow extends StatelessWidget {
   const _NodeRow({
     required this.node,
     required this.current,
+    required this.first,
+    required this.last,
     required this.latency,
     required this.onPress,
     required this.onLongPress,
@@ -523,6 +536,8 @@ class _NodeRow extends StatelessWidget {
 
   final rust.UiNode node;
   final bool current;
+  final bool first;
+  final bool last;
   final Latency? latency;
   final VoidCallback onPress;
   final VoidCallback onLongPress;
@@ -530,6 +545,11 @@ class _NodeRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = Tokens.of(context);
+    const corner = Radius.circular(Tokens.phoneCardRadius - 1);
+    final radius = BorderRadius.vertical(
+      top: first ? corner : Radius.zero,
+      bottom: last ? corner : Radius.zero,
+    );
     return Pressable(
       key: ValueKey('node-${node.id}'),
       radius: 0,
@@ -548,6 +568,7 @@ class _NodeRow extends StatelessWidget {
               : current
               ? t.accentSoft
               : t.phonePress.withValues(alpha: 0),
+          borderRadius: radius,
           // An inset stroke marks selection without stealing name/tag width.
           border: Border.all(
             color: current

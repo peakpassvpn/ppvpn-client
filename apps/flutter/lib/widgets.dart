@@ -78,6 +78,7 @@ class _PressableState extends State<Pressable> {
   }
 
   void _up() {
+    if (!_pressed || !mounted) return;
     final left = Pressable.minPress - DateTime.now().difference(_pressedAt);
     if (left <= Duration.zero) {
       setState(() => _pressed = false);

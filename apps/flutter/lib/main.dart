@@ -70,7 +70,8 @@ Future<void> main() async {
           : ExternalLibrary.open(_libraryPath()),
     );
     // Before anything reads the app's files.
-    if (mobile) rust.setAppDir(path: (await _app.invokeMethod<String>('filesDir'))!);
+    if (mobile)
+      rust.setAppDir(path: (await _app.invokeMethod<String>('filesDir'))!);
     // Another instance runs (Windows): it took this launch's
     // arguments and shows its window. Before the window and the client.
     if (!rust.claimInstance()) exit(0);
@@ -82,10 +83,14 @@ Future<void> main() async {
     rust.refreshLaunchAtLogin();
     // A silent update downloaded earlier goes to the service before the
     // client starts (#548); the app quits once it is accepted.
-    if (!mobile && rust.launchInstallPending() && await _installAtLaunch(background)) exit(0);
+    if (!mobile &&
+        rust.launchInstallPending() &&
+        await _installAtLaunch(background))
+      exit(0);
     app = AppState(rust.start());
     // Sync hidden tray startup before session restore opens an unread SSE stream.
-    if (!mobile && background) rust.setNotificationForeground(foreground: false);
+    if (!mobile && background)
+      rust.setNotificationForeground(foreground: false);
   }
 
   // A phone or tablet: no window manager or tray. Website Android builds
@@ -104,12 +109,15 @@ Future<void> main() async {
             environment: environment,
           ),
           onOpen: app.openMobileMessage,
-          onForeground: (foreground) => rust.setNotificationForeground(foreground: foreground),
+          onForeground: (foreground) =>
+              rust.setNotificationForeground(foreground: foreground),
         );
         unawaited(push.start());
         void signedIn() {
-          if (app.snapshot.value.auth == rust.UiAuth.signedIn) unawaited(push.requestPermission());
+          if (app.snapshot.value.auth == rust.UiAuth.signedIn)
+            unawaited(push.requestPermission());
         }
+
         app.snapshot.addListener(signedIn);
         signedIn();
       });
@@ -119,8 +127,11 @@ Future<void> main() async {
 
   // Decide before _readyWindow: its callback itself can Show/Focus.
   final installing = samplePage == null && await Updates.installingNow();
-  final updateRelaunch = samplePage == null && await Updates.takeUpdateRelaunch();
-  final deferUpdateWindow = _updateWindowWasDeferred || ((installing || updateRelaunch) && await Updates.promptDeferred());
+  final updateRelaunch =
+      samplePage == null && await Updates.takeUpdateRelaunch();
+  final deferUpdateWindow =
+      _updateWindowWasDeferred ||
+      ((installing || updateRelaunch) && await Updates.promptDeferred());
   final startHidden = background || deferUpdateWindow;
   final visibility = DesktopVisibility(
     initialVisible: !startHidden,
@@ -128,7 +139,10 @@ Future<void> main() async {
         ? (foreground) => rust.setNotificationForeground(foreground: foreground)
         : (_) {},
   );
-  await _readyWindow(startHidden, updateNotice: installing || updateRelaunch || _updateWindowWasDeferred);
+  await _readyWindow(
+    startHidden,
+    updateNotice: installing || updateRelaunch || _updateWindowWasDeferred,
+  );
   await windowManager.setPreventClose(true);
   windowManager.addListener(visibility);
 
@@ -140,10 +154,22 @@ Future<void> main() async {
       exit(0);
     }
 
-    runApp(PrototypeApp(app: app, notice: InstallingNotice(onDone: done)));
+    runApp(
+      PrototypeApp(
+        app: app,
+        notice: InstallingNotice(onDone: done),
+      ),
+    );
     // Its close button quits too, as does the Windows installer's quit.
     windowManager.addListener(_QuitOnClose(done));
-    listenForActivations(onShow: () {}, onPush: (_) {}, onMessages: () {}, onQuit: done, onUserQuit: done, onUpdate: () {});
+    listenForActivations(
+      onShow: () {},
+      onPush: (_) {},
+      onMessages: () {},
+      onQuit: done,
+      onUserQuit: done,
+      onUpdate: () {},
+    );
     if (!await Updates.promptDeferred()) {
       await windowManager.show(inactive: true);
       // Recheck after the asynchronous native show request before focus.
@@ -194,7 +220,9 @@ Future<void> main() async {
       // Nothing connected and no window: only the tray. A minimised
       // window counts as open.
       idle: () async =>
-          _notConnected(app.snapshot.value) && !await windowManager.isVisible() && !await windowManager.isMinimized(),
+          _notConnected(app.snapshot.value) &&
+          !await windowManager.isVisible() &&
+          !await windowManager.isMinimized(),
       quit: () => quit(update: false),
     );
   }
@@ -202,7 +230,9 @@ Future<void> main() async {
     app: app,
     onOpen: () => unawaited(open()),
     onQuit: quit,
-    onCheckForUpdates: Updates.installs ? () => unawaited(Updates.check()) : null,
+    onCheckForUpdates: Updates.installs
+        ? () => unawaited(Updates.check())
+        : null,
   );
   tray = shown;
   windowManager.addListener(_HideOnClose(onHide: visibility.setWindowHidden));
@@ -227,8 +257,10 @@ Future<void> main() async {
         );
         unawaited(push.start());
         void signedIn() {
-          if (app.snapshot.value.auth == rust.UiAuth.signedIn) unawaited(push.requestPermission());
+          if (app.snapshot.value.auth == rust.UiAuth.signedIn)
+            unawaited(push.requestPermission());
         }
+
         app.snapshot.addListener(signedIn);
         signedIn();
       });
@@ -285,7 +317,8 @@ Future<void> _setUpWindow(bool background, {required bool updateNotice}) async {
         return;
       }
       await windowManager.show(inactive: updateNotice);
-      if (!updateNotice || !await Updates.promptDeferred()) await windowManager.focus();
+      if (!updateNotice || !await Updates.promptDeferred())
+        await windowManager.focus();
     },
   );
 }
@@ -352,7 +385,8 @@ class _QuitOnClose with WindowListener {
 /// serve the system proxy or its port after an error.
 bool _notConnected(rust.UiSnapshot snapshot) => switch (snapshot.phase) {
   rust.UiPhase.off => true,
-  rust.UiPhase.error || rust.UiPhase.contended => snapshot.connectionMode == rust.UiConnectionMode.enhanced,
+  rust.UiPhase.error || rust.UiPhase.contended =>
+    snapshot.connectionMode == rust.UiConnectionMode.enhanced,
   _ => false,
 };
 
@@ -408,39 +442,44 @@ class _PrototypeAppState extends State<PrototypeApp> {
       color: Tokens.light.accent,
       debugShowCheckedModeBanner: false,
       // Follows the language setting; the system's while it follows that.
-      locale: Settings.language.value == rust.UiLanguage.system ? null : S.current.locale,
-      localizationsDelegates: FLocalizations.localizationsDelegates,
+      locale: Settings.language.value == rust.UiLanguage.system
+          ? null
+          : S.current.locale,
+      localizationsDelegates: appLocalizationsDelegates,
       supportedLocales: FLocalizations.supportedLocales,
       pageRouteBuilder: <T>(RouteSettings settings, WidgetBuilder builder) =>
-          PageRouteBuilder<T>(settings: settings, pageBuilder: (context, _, _) => builder(context)),
+          PageRouteBuilder<T>(
+            settings: settings,
+            pageBuilder: (context, _, _) => builder(context),
+          ),
+      builder: (context, child) => AppThemeScope(
+        tokens: Tokens.of(context),
+        child: child ?? const SizedBox.shrink(),
+      ),
       home: Builder(
         builder: (context) {
           final t = Tokens.of(context);
-          return FTheme(
-            data: t.forui,
-            child: DefaultTextStyle(
-              style: t.body,
-              // Phones and tablets get the phone layout, on a tablet centred
-              // at Tokens.phoneMaxWidth until the iPad boards are built
-              // (#535); elsewhere below 600 wide too (#448), else the
-              // desktop's.
-              child: ColoredBox(
-                color: t.bg,
-                child: LayoutBuilder(
-                  builder: (context, box) => widget.notice != null
-                      ? widget.notice!
-                      : mobile
-                      ? Center(
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: Tokens.phoneMaxWidth),
-                            child: PhoneShell(app: widget.app!),
-                          ),
-                        )
-                      : box.maxWidth < Tokens.phoneBreakpoint
-                      ? PhoneShell(app: widget.app!)
-                      : Shell(app: widget.app!),
-                ),
-              ),
+          // Phones and tablets get the phone layout, on a tablet centred
+          // at Tokens.phoneMaxWidth until the iPad boards are built
+          // (#535); elsewhere below 600 wide too (#448), else the
+          // desktop's.
+          return ColoredBox(
+            color: t.bg,
+            child: LayoutBuilder(
+              builder: (context, box) => widget.notice != null
+                  ? widget.notice!
+                  : mobile
+                  ? Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(
+                          maxWidth: Tokens.phoneMaxWidth,
+                        ),
+                        child: PhoneShell(app: widget.app!),
+                      ),
+                    )
+                  : box.maxWidth < Tokens.phoneBreakpoint
+                  ? PhoneShell(app: widget.app!)
+                  : Shell(app: widget.app!),
             ),
           );
         },
