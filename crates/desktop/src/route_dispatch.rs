@@ -567,6 +567,20 @@ impl Client {
         }
     }
 
+    /// Seeds the initial physical `NetworkType` detected at desktop startup
+    /// without replacing an already-observed specific network type.
+    pub(crate) fn seed_initial_network_type(&self, network_type: NetworkType) {
+        let mut ctrl = self.route_dispatch_ctrl();
+        if ctrl.network_type == NetworkType::Unknown {
+            ctrl.network_type = network_type;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_route_dispatch_network_type(&self) -> NetworkType {
+        self.route_dispatch_ctrl().network_type
+    }
+
     /// Called when the host reports an OS network change; refreshes
     /// `route-dispatch` asynchronously with the updated `NetworkType`.
     pub(crate) fn on_route_dispatch_network_change(&self, network_type: NetworkType) {
@@ -737,5 +751,22 @@ mod tests {
         assert_eq!(policy.latency_threshold_ms("ep-1"), 110);
         assert_eq!(policy.latency_threshold_ms("ep-2"), 160);
         assert_eq!(policy.latency_threshold_ms("ep-unknown"), 200);
+    }
+
+    #[test]
+    fn mobile_and_desktop_network_events_update_route_dispatch_network_type() {
+        assert_eq!(
+            map_network_kind(Some(ppvpn_core::NetworkKind::Wifi)),
+            NetworkType::Wifi
+        );
+        assert_eq!(
+            map_network_kind(Some(ppvpn_core::NetworkKind::Cellular)),
+            NetworkType::Cellular
+        );
+        assert_eq!(
+            map_network_kind(Some(ppvpn_core::NetworkKind::Ethernet)),
+            NetworkType::Wired
+        );
+        assert_eq!(map_network_kind(None), NetworkType::Unknown);
     }
 }

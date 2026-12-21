@@ -10,6 +10,8 @@ object TunnelHost {
 
     @Volatile var starts = 0
     @Volatile var stops = 0
+    @Volatile var sleeps = 0
+    @Volatile var wakes = 0
     @Volatile var lastSocketPath: String? = null
     @Volatile var lastStateDir: String? = null
     fun settings(): String? = null
@@ -20,5 +22,7 @@ object TunnelHost {
         return null
     }
     fun stop() { stops += 1 }
+    fun sleep() { sleeps += 1 }
+    fun wake() { wakes += 1 }
     fun networkChanged(state: String): String? = null
 }

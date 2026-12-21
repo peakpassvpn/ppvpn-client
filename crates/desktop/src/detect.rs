@@ -303,7 +303,7 @@ fn tunnel_owner(name: &str, interfaces: &[InterfaceInfo]) -> Option<&'static str
 }
 
 /// Looks like a tunnel/virtual adapter rather than Wi-Fi or Ethernet.
-fn is_tunnel_interface(name: &str) -> bool {
+pub(crate) fn is_tunnel_interface(name: &str) -> bool {
     let name = name.to_lowercase();
     [
         "utun",

@@ -131,6 +131,7 @@ pub(crate) struct CoreStatus {
     /// [`CoreStatus::is_serving`].
     pub state: String,
     pub revision: Option<String>,
+    pub routing_mode: Option<crate::RoutingMode>,
     pub selected_node_id: Option<String>,
     pub node_count: u64,
     /// Replica the selected node's failover group currently uses, and the one
@@ -166,6 +167,23 @@ impl CoreStatus {
     /// forwarding; its `reasons` say what is wrong).
     pub(crate) fn is_serving(&self) -> bool {
         matches!(self.state.as_str(), "running" | "degraded")
+    }
+
+    /// Ingress pins reported by `GetStatus.nodes`, sorted by `node_id` to
+    /// match [`crate::ingress::records`]; `None` when `nodes` was omitted.
+    pub(crate) fn pinned_ingresses(&self) -> Option<Vec<crate::IngressPin>> {
+        let nodes = self.nodes.as_ref()?;
+        let mut pins: Vec<crate::IngressPin> = nodes
+            .iter()
+            .filter_map(|node| {
+                Some(crate::IngressPin {
+                    node_id: node.node_id.clone(),
+                    endpoint_key: node.pinned_endpoint_key.clone()?,
+                })
+            })
+            .collect();
+        pins.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        Some(pins)
     }
 }
 
@@ -350,6 +368,9 @@ pub(crate) fn parse_status(data: &Value) -> CoreStatus {
     CoreStatus {
         state: opt_string(status, "state").unwrap_or_default(),
         revision: opt_string(status, "revision"),
+        routing_mode: opt_string(status, "routing_mode")
+            .as_deref()
+            .map(|mode| crate::routing::parse(Some(mode))),
         selected_node_id: opt_string(status, "selected_node_id"),
         node_count: status
             .get("node_count")

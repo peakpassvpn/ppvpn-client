@@ -91,6 +91,14 @@ pub(crate) fn build_cores(
     });
     let weak = this.clone();
     let weak_reset = this.clone();
+    if !PHONE {
+        let weak_net = this.clone();
+        launcher.set_host_network_listener(Arc::new(move |has_default, name, index| {
+            if let Some(client) = ClientRef::upgrade(&weak_net) {
+                client.on_desktop_network_event(has_default, name, index);
+            }
+        }));
+    }
     let standard = StandardCore::with_settings(
         launcher,
         Arc::new(move |state| {
@@ -275,6 +283,33 @@ impl Client {
     /// Stops both cores now (sign-out awaits this).
     pub(crate) async fn stop_cores(&self) {
         self.sync_cores(Trigger::SessionEnded).await;
+    }
+
+    /// Desktop host network event forwarded from `StandardCore`'s Sail network
+    /// monitor (`Event::NetworkChanged`): puts `Enhanced` into its network-settle
+    /// grace window and refreshes `route-dispatch` with the active physical
+    /// interface's [`ppvpn_account::route_dispatch::NetworkType`] (`#1030`).
+    pub(crate) fn on_desktop_network_event(
+        &self,
+        has_default_interface: bool,
+        interface_name: Option<&str>,
+        interface_index: Option<u32>,
+    ) {
+        let net_type = if has_default_interface {
+            crate::net_observer::probe_desktop_network(interface_name, interface_index).network_type
+        } else {
+            ppvpn_account::route_dispatch::NetworkType::Unknown
+        };
+        self.on_desktop_network_or_wake(net_type);
+    }
+
+    /// Invoked on desktop system sleep-wake or physical default-route change.
+    pub(crate) fn on_desktop_network_or_wake(
+        &self,
+        net_type: ppvpn_account::route_dispatch::NetworkType,
+    ) {
+        self.enhanced.network_changed();
+        self.on_route_dispatch_network_change(net_type);
     }
 
     /// The native mobile host supplies the real physical network; sail's
@@ -2162,6 +2197,41 @@ mod tests {
         client.on_profile_changed();
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(*launcher.launches.lock().unwrap(), 1);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn mobile_and_desktop_network_signals_propagate_network_type_to_route_dispatch() {
+        use ppvpn_account::route_dispatch::NetworkType;
+
+        let (client, _, _, data_dir) = signed_in_client();
+        wait_for(&client, |s| {
+            matches!(s.standard, StandardState::Ready { .. })
+        });
+        client
+            .set_mobile_network(
+                r#"{"interface":"rmnet0","type":"cellular","addresses":["10.0.0.2/24"]}"#
+                    .to_string(),
+            )
+            .unwrap();
+        assert_eq!(
+            client.current_route_dispatch_network_type(),
+            NetworkType::Cellular
+        );
+
+        client.on_desktop_network_or_wake(NetworkType::Wired);
+        assert_eq!(
+            client.current_route_dispatch_network_type(),
+            NetworkType::Wired
+        );
+
+        client.set_mobile_network("{}".to_string()).unwrap();
+        assert_eq!(
+            client.current_route_dispatch_network_type(),
+            NetworkType::Unknown
+        );
+
+        client.shutdown();
         let _ = std::fs::remove_dir_all(data_dir);
     }
 }

@@ -19,6 +19,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.util.Log
 import com.peakpassvpn.ppvpn.tunnel.TunnelHost
 import java.io.File
@@ -66,13 +67,28 @@ class TunnelService : VpnService() {
         override fun onReceive(context: Context, intent: Intent) = publish()
     }
 
+    private val idle = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED) return
+            val sleeping = getSystemService(PowerManager::class.java)?.isDeviceIdleMode == true
+            run {
+                if (state == STATE_ON) {
+                    if (sleeping) TunnelHost.sleep() else TunnelHost.wake()
+                }
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         val filter = IntentFilter(ACTION_QUERY)
+        val idleFilter = IntentFilter(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(query, filter, Context.RECEIVER_NOT_EXPORTED)
+            registerReceiver(idle, idleFilter, Context.RECEIVER_NOT_EXPORTED)
         } else {
             registerReceiver(query, filter)
+            registerReceiver(idle, idleFilter)
         }
     }
 
@@ -94,6 +110,7 @@ class TunnelService : VpnService() {
 
     override fun onDestroy() {
         unregisterReceiver(query)
+        unregisterReceiver(idle)
         // Destroyed without a stop first (by the system): the host still
         // goes down before the process may.
         run(::shutDown)
@@ -198,7 +215,11 @@ class TunnelService : VpnService() {
 
     private fun startHost(fd: ParcelFileDescriptor, socket: File): String? {
         tun = fd
-        network = NetworkWatch(this).also { it.start() }
+        network = NetworkWatch(this) { current, netState ->
+            // The tunnel is metered as its network is.
+            setUnderlyingNetworks(current?.let { arrayOf(it) })
+            TunnelHost.networkChanged(netState)?.let { Log.e(TAG, "network: $it") }
+        }.also { it.start(waitForFirst = true) }
         return TunnelHost.start(
             fd.fd,
             socket.path,
@@ -302,8 +323,11 @@ private const val TAG = "PPVPN"
  * there is none. Each change once. [start] returns once the first is in
  * (offline if none comes within a moment), so the host starts with it.
  */
-private class NetworkWatch(private val service: VpnService) {
-    private val connectivity = service.getSystemService(ConnectivityManager::class.java)
+internal class NetworkWatch(
+    context: Context,
+    private val onChanged: (Network?, String) -> Unit,
+) {
+    private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private val thread = HandlerThread("ppvpn-network").apply { start() }
     private val handler = Handler(thread.looper)
     private val first = CountDownLatch(1)
@@ -313,6 +337,7 @@ private class NetworkWatch(private val service: VpnService) {
     private var capabilities: NetworkCapabilities? = null
     private var links: LinkProperties? = null
     private var sent: String? = null
+    @Volatile private var stopped = false
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -345,7 +370,7 @@ private class NetworkWatch(private val service: VpnService) {
         }
     }
 
-    fun start() {
+    fun start(waitForFirst: Boolean = true) {
         val request = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
@@ -356,28 +381,36 @@ private class NetworkWatch(private val service: VpnService) {
         } else {
             connectivity.requestNetwork(request, callback, handler)
         }
-        if (!first.await(FIRST_WAIT_MS, TimeUnit.MILLISECONDS)) {
-            handler.post { push() }
-            first.await()
+        if (waitForFirst) {
+            if (!first.await(FIRST_WAIT_MS, TimeUnit.MILLISECONDS)) {
+                handler.post { push() }
+                first.await()
+            }
+        } else {
+            handler.postDelayed({ if (!stopped && sent == null) push() }, FIRST_WAIT_MS)
         }
     }
 
     fun stop() {
+        stopped = true
         try {
             connectivity.unregisterNetworkCallback(callback)
         } catch (e: IllegalArgumentException) {
             // Never registered.
         }
+        handler.removeCallbacksAndMessages(null)
         thread.quitSafely()
     }
 
     private fun push() {
+        if (stopped) {
+            first.countDown()
+            return
+        }
         val state = json()
         if (state != sent) {
             sent = state
-            // The tunnel is metered as its network is.
-            service.setUnderlyingNetworks(current?.let { arrayOf(it) })
-            TunnelHost.networkChanged(state)?.let { Log.e(TAG, "network: $it") }
+            onChanged(current, state)
         }
         first.countDown()
     }

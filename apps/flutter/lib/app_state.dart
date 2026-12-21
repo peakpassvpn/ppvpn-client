@@ -55,6 +55,8 @@ class AppState with WidgetsBindingObserver {
     if (Platform.isIOS) {
       WidgetsBinding.instance.addObserver(this);
       _observingLifecycle = true;
+    }
+    if (Platform.isIOS || Platform.isAndroid) {
       _network = const EventChannel('com.peakpassvpn.ppvpn/network-state')
           .receiveBroadcastStream()
           .listen(

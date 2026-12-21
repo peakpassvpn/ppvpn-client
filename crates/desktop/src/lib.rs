@@ -36,6 +36,7 @@ mod errors;
 mod ingress;
 mod logging;
 mod monitor;
+mod net_observer;
 mod notifications;
 mod push_shown;
 mod reachability;
@@ -653,14 +654,18 @@ impl Client {
         let launcher: Arc<dyn standard::CoreLauncher> =
             Arc::new(engine::EngineLauncher::new(&config));
         let rule_set_hosts = core_ipc::rule_set_hosts(&config.api_base);
-        Self::with_parts(
+        let client = Self::with_parts(
             config,
             platform,
             listener,
             Arc::new(service::ServiceClient::default().with_rule_set_hosts(rule_set_hosts)),
             launcher,
             sysproxy::platform_writer(),
-        )
+        );
+        if !cores::PHONE {
+            net_observer::spawn_desktop_observer(Arc::downgrade(&client), client.runtime.handle());
+        }
+        client
     }
 
     pub fn snapshot(&self) -> ClientSnapshot {

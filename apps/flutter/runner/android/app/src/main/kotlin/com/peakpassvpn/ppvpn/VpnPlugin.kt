@@ -7,6 +7,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
@@ -20,12 +22,18 @@ import io.flutter.plugin.common.MethodChannel
 //   off / connecting / on / disconnecting. TunnelService runs in its own
 //   process and broadcasts it within the package; a new listener gets off,
 //   then the service's state if it is running.
+// - EventChannel com.peakpassvpn.ppvpn/network-state: physical non-VPN
+//   NetworkState JSON for the UI process's route-dispatch and telemetry (#1030).
 class VpnPlugin(private val activity: Activity, messenger: BinaryMessenger) :
     EventChannel.StreamHandler {
     private val methods = MethodChannel(messenger, "com.peakpassvpn.ppvpn/vpn")
     private val events = EventChannel(messenger, "com.peakpassvpn.ppvpn/vpn-state")
+    private val networkEvents = EventChannel(messenger, "com.peakpassvpn.ppvpn/network-state")
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var pending: MethodChannel.Result? = null
     private var receiver: BroadcastReceiver? = null
+    private var networkSink: EventChannel.EventSink? = null
+    private var networkWatch: NetworkWatch? = null
 
     init {
         methods.setMethodCallHandler { call, result ->
@@ -43,6 +51,19 @@ class VpnPlugin(private val activity: Activity, messenger: BinaryMessenger) :
             }
         }
         events.setStreamHandler(this)
+        networkEvents.setStreamHandler(
+            object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, sink: EventChannel.EventSink) {
+                    stopNetworkWatch()
+                    networkSink = sink
+                    networkWatch = NetworkWatch(activity) { _, state ->
+                        mainHandler.post { networkSink?.success(state) }
+                    }.also { it.start(waitForFirst = false) }
+                }
+
+                override fun onCancel(arguments: Any?) = stopNetworkWatch()
+            },
+        )
     }
 
     private fun prepare(result: MethodChannel.Result) {
@@ -93,10 +114,18 @@ class VpnPlugin(private val activity: Activity, messenger: BinaryMessenger) :
         receiver = null
     }
 
+    private fun stopNetworkWatch() {
+        networkSink = null
+        networkWatch?.stop()
+        networkWatch = null
+    }
+
     fun close() {
         unregister()
+        stopNetworkWatch()
         methods.setMethodCallHandler(null)
         events.setStreamHandler(null)
+        networkEvents.setStreamHandler(null)
         pending?.success(false)
         pending = null
     }
