@@ -359,3 +359,56 @@ async fn an_expired_profile_is_not_rebuilt() {
     }
     assert_eq!(fake.config(), before);
 }
+
+/// Before `/v1/start` on mobile, the OS VPN is already routing default traffic
+/// into the unread TUN fd; initial `/v1/apply` rule-set downloads must invoke
+/// `SocketProtect` rather than falling back to an unprotected `DirectDial`.
+#[cfg(unix)]
+#[tokio::test]
+async fn pre_start_tun_apply_protects_rule_set_download_sockets() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::config::SocketProtect;
+    use crate::rulesets::tests::{tls, RuleSetServer};
+
+    let data = srs();
+    let digest: String = Sha256::digest(&data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let server = RuleSetServer::start(data.clone()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let protected_fds = Arc::new(AtomicUsize::new(0));
+    let seen = protected_fds.clone();
+    let fake = Arc::new(FakeRuntime::default());
+    let engine = Engine::assemble_with_rule_sets(
+        EngineConfig::new(Role::Tun, Platform::Android, tmp.path()).with_socket_protect(
+            SocketProtect::new(move |fd| {
+                assert!(fd >= 0);
+                seen.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+        ),
+        fake,
+        crate::engine::Logs::discard(),
+        crate::rulesets::Options {
+            trust_pem: Some(tls().0.clone()),
+            ..crate::rulesets::Options::default()
+        },
+    )
+    .unwrap();
+    let mut profile: Value = serde_json::from_slice(&with_set(&digest)).unwrap();
+    profile["routing"]["rule_sets"][0]["url"] = format!("https://{}/{SET}.srs", server.host).into();
+    engine
+        .apply(
+            ApplyRequest::new(serde_json::to_vec(&profile).unwrap())
+                .with_allowed_rule_set_hosts(vec![server.host.clone()]),
+        )
+        .await
+        .unwrap();
+    assert!(
+        protected_fds.load(Ordering::SeqCst) >= 1,
+        "pre-start rule-set download did not protect its socket"
+    );
+    assert_eq!(engine.status().rule_sets[0].state, "ready");
+}

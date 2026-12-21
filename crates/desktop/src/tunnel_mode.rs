@@ -259,6 +259,16 @@ impl TunnelMode {
             }
         });
     }
+
+    /// Core API transport of the running mobile tunnel while it is `On`.
+    /// Entrance probes use the tunnel host's socket-protected engine while the
+    /// OS VPN is active so TCP handshakes measure the real physical path
+    /// instead of hitting the local user-space TUN stack.
+    pub(crate) fn active_transport(&self) -> Option<Arc<dyn core_ipc::CoreTransport>> {
+        self.inner
+            .is_on()
+            .then(|| Arc::new(self.inner.transport.clone()) as Arc<dyn core_ipc::CoreTransport>)
+    }
 }
 
 impl Inner {
@@ -813,5 +823,21 @@ mod tests {
         mode.restore().await;
         assert_eq!(mode.state().phase, ConnectionPhase::Off);
         assert!(phases.lock().unwrap().is_empty());
+        assert!(mode.active_transport().is_none());
+    }
+
+    #[tokio::test]
+    async fn active_transport_is_present_only_while_tunnel_is_on() {
+        let dir = socket_dir();
+        let _host = host(dir.path(), "configured");
+        let (mode, _) = mode(dir.path());
+        assert!(mode.active_transport().is_none());
+        mode.set_profile(PROFILE, "r1").await.unwrap();
+        mode.enable().await.unwrap();
+        let active = mode.active_transport().expect("tunnel is on");
+        let status = core_ipc::get_status(active.as_ref()).await.unwrap();
+        assert!(status.is_serving());
+        mode.disable().await.unwrap();
+        assert!(mode.active_transport().is_none());
     }
 }

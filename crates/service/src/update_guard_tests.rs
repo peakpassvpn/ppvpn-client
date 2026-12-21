@@ -495,4 +495,35 @@ mod guard_tests {
         assert!(read_result(&fixture.0).is_none());
         drop(staged);
     }
+
+    #[test]
+    fn status_does_not_block_while_connect_holds_the_update_guard() {
+        let _serial = serial();
+        let fixture = Fixture::new("status-during-connect");
+        std::fs::create_dir_all(&fixture.0.root).unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let connect_staging = fixture.0.clone();
+        let connecting = std::thread::spawn(move || {
+            guard_connect_in(Some(&connect_staging), || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(())
+            })
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let started = std::time::Instant::now();
+        let (progress, last) = status_in(&fixture.0);
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "status_in blocked on Connect: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(progress, None);
+        assert_eq!(last, None);
+
+        release_tx.send(()).unwrap();
+        connecting.join().unwrap().unwrap();
+    }
 }

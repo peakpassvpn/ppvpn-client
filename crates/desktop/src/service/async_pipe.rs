@@ -23,6 +23,148 @@ pub(super) async fn transact(
     .await
 }
 
+/// Follows a long-lived `Watch` stream over an Overlapped Windows named pipe
+/// so dropping/aborting the future immediately cancels pending kernel I/O via
+/// [`OwnedPipe::drop`] (`CancelIoEx`) without pinning a blocking worker thread.
+#[cfg(windows)]
+pub(super) async fn watch(
+    endpoint: &str,
+    body: &[u8],
+    request_id: &str,
+    key: &[u8],
+) -> super::WatchEnd {
+    let pipe = match open_pipe(endpoint).await {
+        Ok(pipe) => pipe,
+        Err(error @ ServiceError::Rejected(_)) => return super::WatchEnd::Refused(error),
+        Err(error) => return super::WatchEnd::Lost(error.detail()),
+    };
+    async_watch_stream(pipe, body, request_id, key).await
+}
+
+#[cfg(any(windows, test))]
+async fn async_watch_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    body: &[u8],
+    request_id: &str,
+    key: &[u8],
+) -> super::WatchEnd {
+    use super::{
+        watch_data, watch_silence_limit, WatchEnd, WATCH_ANSWER_TIMEOUT, WATCH_DEFAULT_KEEPALIVE_MS,
+    };
+
+    let sent = tokio::time::timeout(Duration::from_secs(5), async {
+        stream.write_all(&(body.len() as u32).to_be_bytes()).await?;
+        stream.write_all(body).await?;
+        stream.flush().await
+    })
+    .await;
+    match sent {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => return WatchEnd::Lost(format!("write watch request: {error}")),
+        Err(_) => return WatchEnd::Abandoned("write watch request timed out".to_string()),
+    }
+
+    let answer = match read_watch_frame(&mut stream, WATCH_ANSWER_TIMEOUT).await {
+        WatchRead::Frame(frame) => frame,
+        WatchRead::Eof { clean: true } => return WatchEnd::Unsupported,
+        WatchRead::Eof { clean: false } => {
+            return WatchEnd::Lost("watch answer truncated".to_string())
+        }
+        WatchRead::Silent => return WatchEnd::Abandoned("no answer to Watch".to_string()),
+        WatchRead::Error(error) => return WatchEnd::Lost(format!("read watch answer: {error}")),
+    };
+    let keepalive_ms = match watch_data(&answer, request_id, key) {
+        Ok(data) => data
+            .get("keepalive_ms")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(WATCH_DEFAULT_KEEPALIVE_MS),
+        Err(error @ ServiceError::Failed(_)) => return WatchEnd::Refused(error),
+        Err(error) => return WatchEnd::Abandoned(error.detail()),
+    };
+    let silence = watch_silence_limit(keepalive_ms);
+    loop {
+        let frame = match read_watch_frame(&mut stream, silence).await {
+            WatchRead::Frame(frame) => frame,
+            WatchRead::Eof { .. } => {
+                return WatchEnd::Lost("the service closed the watch connection".to_string())
+            }
+            WatchRead::Silent => {
+                return WatchEnd::Abandoned(format!("no keepalive for {} ms", silence.as_millis()))
+            }
+            WatchRead::Error(error) => return WatchEnd::Lost(format!("read watch event: {error}")),
+        };
+        let data = match watch_data(&frame, request_id, key) {
+            Ok(data) => data,
+            Err(error) => return WatchEnd::Abandoned(error.detail()),
+        };
+        match data.get("event").and_then(serde_json::Value::as_str) {
+            Some("stopping") => return WatchEnd::Stopping,
+            Some("core_stopped") => {
+                let reason = data
+                    .get("reason")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                return WatchEnd::CoreStopped(reason.to_string());
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+enum WatchRead {
+    Frame(Vec<u8>),
+    Eof { clean: bool },
+    Silent,
+    Error(std::io::Error),
+}
+
+#[cfg(any(windows, test))]
+async fn read_watch_frame<R: AsyncRead + Unpin>(reader: &mut R, budget: Duration) -> WatchRead {
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut length = [0u8; 4];
+    match tokio::time::timeout_at(deadline, reader.read(&mut length[..1])).await {
+        Ok(Ok(0)) => return WatchRead::Eof { clean: true },
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+            return WatchRead::Eof { clean: true }
+        }
+        Ok(Err(error)) => return WatchRead::Error(error),
+        Err(_) => return WatchRead::Silent,
+    }
+    match tokio::time::timeout_at(deadline, reader.read_exact(&mut length[1..])).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(error))
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe
+            ) =>
+        {
+            return WatchRead::Eof { clean: false }
+        }
+        Ok(Err(error)) => return WatchRead::Error(error),
+        Err(_) => return WatchRead::Silent,
+    }
+    let length = u32::from_be_bytes(length) as usize;
+    if length > MAX_FRAME_BYTES {
+        return WatchRead::Error(std::io::Error::other(format!("frame too large: {length}")));
+    }
+    let mut body = vec![0u8; length];
+    match tokio::time::timeout_at(deadline, reader.read_exact(&mut body)).await {
+        Ok(Ok(_)) => WatchRead::Frame(body),
+        Ok(Err(error))
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe
+            ) =>
+        {
+            WatchRead::Eof { clean: false }
+        }
+        Ok(Err(error)) => WatchRead::Error(error),
+        Err(_) => WatchRead::Silent,
+    }
+}
+
 async fn within_deadline(
     timeout: Duration,
     operation: impl Future<Output = Result<Vec<u8>, ServiceError>>,
@@ -350,6 +492,111 @@ mod tests {
             response(&too_big, false).await,
             Err(ServiceError::Protocol(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn async_watch_stream_delivers_events_and_notices_silence_and_eof() {
+        use super::super::{tests::sign_response, Response, ServiceError, WatchEnd};
+
+        let key = [5u8; 32];
+        let signed_frame = |id: &str, data: Option<serde_json::Value>, error: Option<&str>| {
+            let resp = sign_response(
+                Response {
+                    id: id.to_string(),
+                    success: error.is_none(),
+                    data,
+                    error: error.map(str::to_string),
+                    signature: String::new(),
+                },
+                &key,
+            );
+            let bytes = serde_json::to_vec(&resp).unwrap();
+            let mut framed = (bytes.len() as u32).to_be_bytes().to_vec();
+            framed.extend_from_slice(&bytes);
+            framed
+        };
+
+        // 1. Keepalive followed by core_stopped.
+        {
+            let (client, mut server) = duplex(4096);
+            let key_copy = key;
+            let service = async move {
+                request(&mut server).await;
+                server
+                    .write_all(&signed_frame(
+                        "req-1",
+                        Some(serde_json::json!({"watching": true, "keepalive_ms": 5_000})),
+                        None,
+                    ))
+                    .await
+                    .unwrap();
+                server
+                    .write_all(&signed_frame(
+                        "req-1",
+                        Some(serde_json::json!({"event": "keepalive", "seq": 1})),
+                        None,
+                    ))
+                    .await
+                    .unwrap();
+                server
+                    .write_all(&signed_frame(
+                        "req-1",
+                        Some(serde_json::json!({"event": "core_stopped", "reason": "crashed", "seq": 2})),
+                        None,
+                    ))
+                    .await
+                    .unwrap();
+            };
+            let (end, ()) = tokio::join!(
+                async_watch_stream(client, b"{}", "req-1", &key_copy),
+                service
+            );
+            assert_eq!(end, WatchEnd::CoreStopped("crashed".into()));
+        }
+
+        // 2. Service refuses Watch with signed error.
+        {
+            let (client, mut server) = duplex(4096);
+            let key_copy = key;
+            let service = async move {
+                request(&mut server).await;
+                server
+                    .write_all(&signed_frame("req-2", None, Some("SERVICE_STOPPING")))
+                    .await
+                    .unwrap();
+            };
+            let (end, ()) = tokio::join!(
+                async_watch_stream(client, b"{}", "req-2", &key_copy),
+                service
+            );
+            assert_eq!(
+                end,
+                WatchEnd::Refused(ServiceError::Failed("SERVICE_STOPPING".into()))
+            );
+        }
+
+        // 3. Silent watch is abandoned past silence window.
+        {
+            let (client, mut server) = duplex(4096);
+            let key_copy = key;
+            let service = async move {
+                request(&mut server).await;
+                server
+                    .write_all(&signed_frame(
+                        "req-3",
+                        Some(serde_json::json!({"watching": true, "keepalive_ms": 50})),
+                        None,
+                    ))
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            };
+            let end = tokio::select! {
+                end = async_watch_stream(client, b"{}", "req-3", &key_copy) => end,
+                () = service => unreachable!(),
+            };
+            assert!(matches!(end, WatchEnd::Abandoned(_)), "{end:?}");
+        }
     }
 
     #[cfg(windows)]

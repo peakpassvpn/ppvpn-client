@@ -136,7 +136,12 @@ impl Client {
         if let Some(node) = selected.as_deref() {
             let fresh = latency_fresh(&self.session_state().latency, node, Instant::now());
             if !fresh {
-                if let Some(transport) = standard.as_ref() {
+                let probe_transport = self
+                    .tunnel
+                    .as_ref()
+                    .and_then(crate::tunnel_mode::TunnelMode::active_transport)
+                    .or_else(|| standard.clone());
+                if let Some(transport) = probe_transport.as_ref() {
                     let ids = [node.to_string()];
                     let measured = core_ipc::probe_entrances(
                         transport.as_ref(),

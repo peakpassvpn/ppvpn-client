@@ -803,7 +803,17 @@ impl Client {
             }
             listener.on_probe_result(result);
         };
-        let result = self.standard.probe(method, node_ids, &deliver).await;
+        let result = match self
+            .tunnel
+            .as_ref()
+            .filter(|_| matches!(method, ProbeMethod::Icmp | ProbeMethod::Tcp))
+            .and_then(tunnel_mode::TunnelMode::active_transport)
+        {
+            Some(transport) => {
+                core_ipc::run_probe(transport, method, node_ids, None, &deliver).await
+            }
+            None => self.standard.probe(method, node_ids, &deliver).await,
+        };
         self.finish_action(result)
     }
 

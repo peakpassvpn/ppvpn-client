@@ -182,6 +182,19 @@ impl Job {
 /// The update this process handles, from the checks until its runner
 /// exits. Taken before `CORE` where both are.
 static ACTIVE: Lazy<Mutex<Option<Job>>> = Lazy::new(|| Mutex::new(None));
+/// In-flight `Connect` operations that have passed the update pre-check;
+/// prevents `InstallUpdate` from staging while a core is starting without
+/// holding `ACTIVE` across slow Wintun / rule-set bring-up (`#1019`).
+static CONNECTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SYSTEM_SETTLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct ConnectInFlightGuard;
+
+impl Drop for ConnectInFlightGuard {
+    fn drop(&mut self) {
+        CONNECTING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
 #[derive(Debug, Clone)]
 struct Staging {
@@ -397,14 +410,24 @@ fn guard_connect_in<T>(
     if active.is_some() {
         anyhow::bail!(IN_PROGRESS);
     }
-    let _reservation = if let Some(staging) = staging {
-        let lock = reservation(staging).map_err(|_| anyhow::anyhow!(IN_PROGRESS))?;
-        settle_locked(staging).map_err(|_| anyhow::anyhow!(IN_PROGRESS))?;
-        lock
-    } else {
-        None
+    let _lock = match staging {
+        Some(staging) => {
+            let lock = reservation(staging).map_err(|_| anyhow::anyhow!(IN_PROGRESS))?;
+            settle_locked(staging).map_err(|_| anyhow::anyhow!(IN_PROGRESS))?;
+            if staging.system && lock.is_some() {
+                SYSTEM_SETTLED.store(true, std::sync::atomic::Ordering::Release);
+            }
+            lock
+        }
+        None => None,
     };
-    connect()
+    CONNECTING.fetch_add(1, std::sync::atomic::Ordering::Release);
+    let _connecting = ConnectInFlightGuard;
+    let result = connect();
+    drop(_connecting);
+    drop(_lock);
+    drop(active);
+    result
 }
 
 /// ACTIVE must be held and empty. Keep the reservation until cleanup ends,
@@ -460,14 +483,36 @@ pub fn status() -> (Option<UpdateProgress>, Option<UpdateResult>) {
 }
 
 fn status_in(staging: &Staging) -> (Option<UpdateProgress>, Option<UpdateResult>) {
-    let progress = {
-        let active = ACTIVE.lock();
-        match active.as_ref() {
-            Some(job) => job.progress(),
-            None => match settle(staging) {
-                Ok(()) => None,
-                Err(_) => read_pending_job(staging).and_then(|job| job.progress()),
-            },
+    // While `guard_connect_in` runs `connect()`, it holds `ACTIVE` (verified
+    // `None`) and the disk reservation after settling stale jobs, and marks
+    // `CONNECTING > 0`. Returning `None` when `ACTIVE` is contended during a
+    // connect avoids blocking `GetVersion` behind slow core startups (#1019)
+    // while keeping the update reservation locked for section 16.3.
+    let progress = match ACTIVE.try_lock() {
+        None if CONNECTING.load(std::sync::atomic::Ordering::Acquire) > 0 => None,
+        guard => {
+            let active = match guard {
+                Some(guard) => guard,
+                None => ACTIVE.lock(),
+            };
+            match active.as_ref() {
+                Some(job) => job.progress(),
+                None if staging.system
+                    && SYSTEM_SETTLED.load(std::sync::atomic::Ordering::Acquire)
+                    && !staging.current().exists() =>
+                {
+                    None
+                }
+                None => match settle(staging) {
+                    Ok(()) => {
+                        if staging.system && staging.root.exists() {
+                            SYSTEM_SETTLED.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        None
+                    }
+                    Err(_) => read_pending_job(staging).and_then(|job| job.progress()),
+                },
+            }
         }
     };
     (progress, read_result(staging))
@@ -556,11 +601,17 @@ fn check_in(
         if active.is_some() {
             return Err(IN_PROGRESS);
         }
+        if CONNECTING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            return Err(BUSY);
+        }
         staging.prepare_root().map_err(|_| UNSUPPORTED)?;
         let _reservation = reservation(&staging).map_err(|_| IN_PROGRESS)?;
         settle_locked(&staging).map_err(|_| IN_PROGRESS)?;
         if busy() {
             return Err(BUSY);
+        }
+        if staging.system {
+            SYSTEM_SETTLED.store(false, std::sync::atomic::Ordering::Release);
         }
         *active = Some(job.clone());
     }

@@ -3,6 +3,7 @@
 
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -72,6 +73,8 @@ pub(crate) struct Shared {
     pub engine: Engine,
     /// `true` once the host stops.
     pub shutdown: watch::Receiver<bool>,
+    /// `true` while the health loop restarts the engine in process (`stop` -> `start`).
+    pub recovering: Arc<AtomicBool>,
     /// Health frames for the watch connections.
     pub health: broadcast::Sender<serde_json::Value>,
     pub signals: mpsc::UnboundedSender<Signal>,
@@ -179,7 +182,15 @@ pub(crate) fn start(
                     let iface = lock(&NETWORK)
                         .as_ref()
                         .and_then(|state| state.interface.clone());
-                    ppvpn_core::bind_ios_socket(fd, iface.as_deref())
+                    match iface.as_deref() {
+                        Some(name) if !name.is_empty() && !name.starts_with("utun") => {
+                            ppvpn_core::bind_ios_socket(fd, Some(name))
+                        }
+                        // Before the initial path snapshot arrives or across a
+                        // momentary Wi-Fi/Cellular handover, rely on XNU's NECP
+                        // PacketTunnel extension scoping instead of failing dials.
+                        _ => Ok(()),
+                    }
                 }));
             }
             config
@@ -256,6 +267,7 @@ pub(crate) fn start_with(
     let shared = Shared {
         engine: engine.clone(),
         shutdown: shutdown_rx,
+        recovering: Arc::new(AtomicBool::new(false)),
         health,
         signals: signals.clone(),
         log: log.clone(),

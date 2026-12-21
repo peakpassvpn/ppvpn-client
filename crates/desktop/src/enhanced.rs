@@ -1632,8 +1632,27 @@ impl Inner {
     ) -> Result<(), ClientErrorInfo> {
         let installed = self.refresh_installed().await;
         if installed {
-            let answer =
+            let mut answer =
                 tokio::time::timeout(Duration::from_secs(5), self.service.get_version()).await;
+            // A running service whose pipe is momentarily busy or slowed by OS
+            // security scanning should get one retry before escalating to a
+            // UAC reinstall prompt (`#1019`); a stopped/absent pipe fails fast
+            // without matching these transient markers.
+            let transient_busy = match &answer {
+                Err(_) => allow_install,
+                Ok(Err(ServiceError::Unavailable(detail))) => {
+                    allow_install
+                        && (detail.contains("timed out") || detail.contains("os error 231"))
+                }
+                _ => false,
+            };
+            if transient_busy {
+                tracing::info!(
+                    "privileged service version query was transiently busy; retrying once before reinstall"
+                );
+                answer =
+                    tokio::time::timeout(Duration::from_secs(5), self.service.get_version()).await;
+            }
             match answer {
                 Ok(Ok(version)) => {
                     // Only here, before a connect: never while connected

@@ -992,6 +992,20 @@ fn prepare_state_dir(state: &Path) -> Result<()> {
 #[cfg(windows)]
 pub(crate) fn harden_permissions(path: &Path) -> Result<()> {
     use anyhow::Context;
+    use std::collections::HashSet;
+    use std::sync::OnceLock;
+
+    static HARDENED_DIRS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if canonical.is_dir()
+        && HARDENED_DIRS
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+            .contains(&canonical)
+    {
+        return Ok(());
+    }
+
     let status = std::process::Command::new("icacls.exe")
         .arg(path)
         .args([
@@ -1008,6 +1022,10 @@ pub(crate) fn harden_permissions(path: &Path) -> Result<()> {
             status.code().unwrap_or(-1)
         ));
     }
+    HARDENED_DIRS
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .insert(canonical);
     Ok(())
 }
 

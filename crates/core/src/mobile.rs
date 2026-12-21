@@ -186,11 +186,17 @@ impl NetworkState {
     }
 }
 
-/// sail's platform over what the host gave: the TUN it opened and its
-/// socket protection. None when it gave neither.
+/// sail's platform over what the host gave: the TUN it opened and, on Android,
+/// its `VpnService.protect` socket protection. On iOS, sail binds outbound
+/// sockets via its own loopback-aware `bind_egress` using the network state
+/// pushed through `set_network_state`, whereas forwarding `IP_BOUND_IF`
+/// through `protect_socket` would bind before sail's loopback exemption and
+/// fail loopback dials with `EADDRNOTAVAIL`.
 pub(crate) fn platform(config: &EngineConfig) -> Option<HostPlatform> {
     let tun_fd = config.tun.as_ref().and_then(|tun| tun.fd);
-    let protect = config.socket_protect.clone();
+    let protect = (config.platform == Platform::Android)
+        .then(|| config.socket_protect.clone())
+        .flatten();
     (tun_fd.is_some() || protect.is_some()).then_some(HostPlatform { tun_fd, protect })
 }
 
@@ -360,6 +366,17 @@ mod tests {
         host.protect_socket(12).unwrap();
         assert!(host.protect_socket(-1).is_err());
         assert_eq!(*seen.lock().unwrap(), [12, -1]);
+
+        // iOS keeps `config.socket_protect` for ppvpn-core's direct probes and
+        // pre-start rule-set fetches, without forwarding it into sail's
+        // pre-loopback `Platform::protect_socket`.
+        let ios_without_tun = EngineConfig::new(Role::Tun, Platform::Ios, "/x")
+            .with_socket_protect(SocketProtect::new(|_| Ok(())));
+        assert!(platform(&ios_without_tun).is_none());
+        let ios_with_tun = ios_without_tun.with_tun(TunConfig::new().with_fd(7));
+        let ios_host = platform(&ios_with_tun).unwrap();
+        assert!(ios_host.opens_tun());
+        assert!(!ios_host.protects_sockets());
     }
 
     #[cfg(unix)]

@@ -778,10 +778,10 @@ fn sail_settings(config: &EngineConfig) -> Option<serde_json::Value> {
     if let Some(max) = config.max_connections {
         overrides.push(format!("inbound.max_connections={max}"));
     }
-    if config.platform == crate::Platform::Ios && config.role == crate::Role::Tun {
+    if crate::mobile::mobile(config.platform) && config.role == crate::Role::Tun {
         // A completed DNS reply marks its UDP mapping expired, but the
         // mapping still holds its session permit until sail's sweep. Ten
-        // seconds let DNS bursts exhaust the extension's 128-session cap.
+        // seconds let DNS bursts exhaust the mobile TUN session cap.
         // Reclaim expired mappings sooner without changing idle timeouts,
         // the connection cap, or the treatment of active streams.
         overrides.push("udp.session_check_interval=1s".into());
@@ -1012,11 +1012,10 @@ mod tests {
         for platform in [Platform::Ios, Platform::Android] {
             assert_eq!(
                 settings(platform, None),
-                Some(if platform == Platform::Ios {
-                    serde_json::json!({"profile": "mobile", "set": ["udp.session_check_interval=1s"]})
-                } else {
-                    serde_json::json!({"profile": "mobile"})
-                })
+                Some(serde_json::json!({
+                    "profile": "mobile",
+                    "set": ["udp.session_check_interval=1s"]
+                }))
             );
         }
         // The host's cap replaces the profile's; 0 lifts it.
@@ -1028,7 +1027,10 @@ mod tests {
         );
         assert_eq!(
             settings(Platform::Android, Some(0)),
-            Some(serde_json::json!({"profile": "mobile", "set": ["inbound.max_connections=0"]}))
+            Some(serde_json::json!({
+                "profile": "mobile",
+                "set": ["inbound.max_connections=0", "udp.session_check_interval=1s"]
+            }))
         );
         assert_eq!(
             settings(Platform::Linux, Some(64)),

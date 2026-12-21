@@ -110,24 +110,74 @@ struct EngineDial {
 #[async_trait]
 impl Dial for EngineDial {
     async fn dial(&self, host: &str, port: u16) -> io::Result<Box<dyn Stream>> {
-        let runtime = self
-            .inner
-            .upgrade()
-            .filter(|inner| inner.config.role == Role::Tun && inner.live().running)
-            .map(|inner| inner.runtime.clone());
-        let Some(runtime) = runtime else {
+        let Some(inner) = self.inner.upgrade() else {
             return DirectDial.dial(host, port).await;
         };
-        let to = match host.parse() {
-            Ok(ip) => Target::Addr(std::net::SocketAddr::new(ip, port)),
-            Err(_) => Target::Domain(host.to_owned(), port),
-        };
-        let stream = runtime
-            .dial_tcp(DIRECT_TAG, to, DIAL_TIMEOUT)
-            .await
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        Ok(Box::new(stream))
+        if inner.config.role == Role::Tun && inner.live().running {
+            let to = match host.parse() {
+                Ok(ip) => Target::Addr(std::net::SocketAddr::new(ip, port)),
+                Err(_) => Target::Domain(host.to_owned(), port),
+            };
+            let stream = inner
+                .runtime
+                .dial_tcp(DIRECT_TAG, to, DIAL_TIMEOUT)
+                .await
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            return Ok(Box::new(stream));
+        }
+        // Before `/v1/start` on mobile, the OS VPN (`VpnService` / `PacketTunnel`)
+        // is already established and routing default traffic into the unread TUN
+        // fd. Protect pre-start rule-set sockets so initial `/v1/apply` does not
+        // stall for the full 10 s `PREPARE_TIMEOUT` inside the own tunnel.
+        #[cfg(unix)]
+        if let Some(protect) = inner.config.socket_protect.clone() {
+            return dial_protected(&protect, inner.config.platform, host, port).await;
+        }
+        DirectDial.dial(host, port).await
     }
+}
+
+#[cfg(unix)]
+async fn dial_protected(
+    protect: &crate::config::SocketProtect,
+    platform: crate::config::Platform,
+    host: &str,
+    port: u16,
+) -> io::Result<Box<dyn Stream>> {
+    use std::os::fd::AsRawFd;
+    tokio::time::timeout(DIAL_TIMEOUT, async {
+        let addrs: Vec<std::net::SocketAddr> = match host.parse::<std::net::IpAddr>() {
+            Ok(ip) => vec![std::net::SocketAddr::new(ip, port)],
+            Err(_) => tokio::net::lookup_host((host, port)).await?.collect(),
+        };
+        if addrs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "no addresses resolved for rule-set host",
+            ));
+        }
+        let mut last_err = None;
+        for addr in addrs {
+            let socket = if addr.is_ipv4() {
+                tokio::net::TcpSocket::new_v4()?
+            } else {
+                tokio::net::TcpSocket::new_v6()?
+            };
+            if !(platform == crate::config::Platform::Ios && addr.ip().is_loopback()) {
+                if let Err(err) = protect.protect(socket.as_raw_fd()) {
+                    last_err = Some(err);
+                    continue;
+                }
+            }
+            match socket.connect(addr).await {
+                Ok(stream) => return Ok(Box::new(stream) as Box<dyn Stream>),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| io::Error::other("rule-set connect failed")))
+    })
+    .await
+    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
 }
 
 /// The sets the configuration of `profile` in `mode` names.
