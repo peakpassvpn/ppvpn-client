@@ -59,6 +59,13 @@ struct Profile {
     revision: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AppliedConfig {
+    revision: String,
+    routing_mode: crate::RoutingMode,
+    choices: ApplyChoices,
+}
+
 #[derive(Default)]
 struct Data {
     state: EnhancedState,
@@ -66,8 +73,9 @@ struct Data {
     /// generation changes nothing.
     generation: u64,
     profile: Option<Arc<Profile>>,
-    /// The revision the host's engine runs.
-    applied: Option<String>,
+    /// The full configuration snapshot (`revision`, `routing_mode`, and
+    /// `ApplyChoices`) known to be running on the host's engine (`#1031`).
+    applied: Option<AppliedConfig>,
     watch: Option<JoinHandle<()>>,
 }
 
@@ -128,9 +136,10 @@ impl TunnelMode {
             revision: revision.to_string(),
         });
         let _operation = self.inner.operation.lock().await;
+        let desired = self.inner.desired_config(revision);
         let stale = self.inner.with_data(|data| {
             data.profile = Some(profile);
-            data.state.phase == ConnectionPhase::On && data.applied.as_deref() != Some(revision)
+            data.state.phase == ConnectionPhase::On && data.applied.as_ref() != Some(&desired)
         });
         if stale {
             self.inner.apply().await?;
@@ -188,7 +197,9 @@ impl TunnelMode {
     }
 
     /// At launch: a tunnel that is already up (the app was closed while
-    /// connected) is attached to, without applying anything.
+    /// connected) is attached to. If a profile is already loaded whose desired
+    /// routing mode, selection, pins, or route-dispatch plan differs from what
+    /// the surviving engine reports, re-applies seamlessly (`#1031`).
     pub(crate) async fn restore(&self) {
         let _operation = self.inner.operation.lock().await;
         let status =
@@ -200,18 +211,28 @@ impl TunnelMode {
         if !status.is_serving() {
             return;
         }
-        let generation = self.inner.with_data(|data| {
+        let host_applied = self.inner.restored_config(&status);
+        let (generation, needs_reapply) = self.inner.with_data(|data| {
             data.generation += 1;
-            data.applied = status.revision.clone();
+            data.applied = host_applied;
             data.state = EnhancedState {
                 phase: ConnectionPhase::On,
                 ..EnhancedState::default()
             };
-            data.generation
+            let stale = data.profile.as_ref().is_some_and(|profile| {
+                let desired = self.inner.desired_config(&profile.revision);
+                data.applied.as_ref() != Some(&desired)
+            });
+            (data.generation, stale)
         });
         tracing::info!("tunnel mode: attached to the running tunnel");
         self.inner.emit();
         self.inner.spawn_watch(generation);
+        if needs_reapply {
+            if let Err(error) = self.inner.apply().await {
+                tracing::warn!("tunnel mode: reapply on restore failed ({error:?})");
+            }
+        }
     }
 
     /// Selects `node_id` in the running engine; a no-op while not on.
@@ -221,7 +242,13 @@ impl TunnelMode {
         }
         core_ipc::select_node(&self.inner.transport, node_id)
             .await
-            .map_err(|error| error.into_client_error(ErrorCode::ConnectFailed))
+            .map_err(|error| error.into_client_error(ErrorCode::ConnectFailed))?;
+        self.inner.with_data(|data| {
+            if let Some(applied) = data.applied.as_mut() {
+                applied.choices.selected_node_id = Some(node_id.to_string());
+            }
+        });
+        Ok(())
     }
 
     /// The running engine's status; `None` while not on.
@@ -321,17 +348,61 @@ impl Inner {
             .with_route_dispatch(rd.ingress_order, rd.policy)
     }
 
+    fn desired_config(&self, revision: &str) -> AppliedConfig {
+        AppliedConfig {
+            revision: revision.to_string(),
+            routing_mode: self.config.routing.get(),
+            choices: self.choices(),
+        }
+    }
+
+    /// Reconstructs what the surviving tunnel engine is currently running from
+    /// `/v1/get-status`. Fields omitted by minimal test mocks fall back to the
+    /// local baseline, while `route_dispatch` (which `get-status` does not
+    /// expose) starts empty so a non-empty cached/refreshed dispatch plan is
+    /// pushed on attach or `set_profile`.
+    fn restored_config(&self, status: &CoreStatus) -> Option<AppliedConfig> {
+        let revision = status.revision.clone()?;
+        let routing_mode = status
+            .routing_mode
+            .unwrap_or_else(|| self.config.routing.get());
+        let selected_node_id = if status.selected_node_id.is_some() || status.node_count > 0 {
+            status.selected_node_id.clone()
+        } else {
+            self.config.selection.get()
+        };
+        let pins = status
+            .pinned_ingresses()
+            .unwrap_or_else(|| crate::ingress::records(&self.config.ingress_pins.get()));
+        Some(AppliedConfig {
+            revision,
+            routing_mode,
+            choices: ApplyChoices {
+                selected_node_id,
+                pins,
+                ingress_order: Default::default(),
+                route_failover_policy: None,
+            },
+        })
+    }
+
     async fn apply_profile(&self, profile: &Profile) -> Result<(), CoreCallError> {
+        let routing_mode = self.config.routing.get();
+        let choices = self.choices();
         core_ipc::apply_profile(
             &self.transport,
             &profile.value,
             Some(&self.config.rule_set_hosts),
-            Some(self.config.routing.get()),
-            &self.choices(),
+            Some(routing_mode),
+            &choices,
         )
         .await?;
-        let revision = profile.revision.clone();
-        self.with_data(|data| data.applied = Some(revision));
+        let applied = AppliedConfig {
+            revision: profile.revision.clone(),
+            routing_mode,
+            choices,
+        };
+        self.with_data(|data| data.applied = Some(applied));
         Ok(())
     }
 
@@ -839,5 +910,119 @@ mod tests {
         assert!(status.is_serving());
         mode.disable().await.unwrap();
         assert!(mode.active_transport().is_none());
+    }
+
+    #[tokio::test]
+    async fn restore_reapplies_when_routing_pins_or_route_dispatch_differ_for_same_revision() {
+        // 1. Routing mode changed locally to Global while surviving tunnel was Rules.
+        {
+            let dir = socket_dir();
+            let listener = UnixListener::bind(dir.path().join(SOCKET_FILE)).unwrap();
+            let applies = Arc::new(Mutex::new(Vec::<Value>::new()));
+            let seen = applies.clone();
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let seen = seen.clone();
+                    tokio::spawn(async move {
+                        let Ok(Some(frame)) = read_frame(&mut stream).await else {
+                            return;
+                        };
+                        let req: Value = serde_json::from_slice(&frame).unwrap();
+                        let reply = match req["path"].as_str().unwrap() {
+                            "/v1/get-status" => json!({
+                                "ok": true,
+                                "data": {
+                                    "state": "running",
+                                    "revision": "r1",
+                                    "routing_mode": "rules",
+                                    "selected_node_id": "hk",
+                                    "node_count": 1,
+                                    "nodes": [{"node_id": "hk", "ingresses": []}]
+                                }
+                            }),
+                            "/v1/apply-profile" => {
+                                seen.lock().unwrap().push(req["body"].clone());
+                                json!({ "ok": true, "data": { "applied": true } })
+                            }
+                            "/v1/watch" => {
+                                let initial = json!({
+                                    "ok": true,
+                                    "data": {
+                                        "kind": "status",
+                                        "status": { "state": "running", "revision": "r1" }
+                                    }
+                                });
+                                let _ =
+                                    write_frame(&mut stream, initial.to_string().as_bytes()).await;
+                                std::future::pending::<()>().await;
+                                unreachable!()
+                            }
+                            _ => json!({ "ok": true, "data": {} }),
+                        };
+                        let _ = write_frame(&mut stream, reply.to_string().as_bytes()).await;
+                    });
+                }
+            });
+
+            let (mode, _) = mode(dir.path());
+            mode.inner.config.routing.set(crate::RoutingMode::Global);
+            mode.inner
+                .config
+                .ingress_pins
+                .set(crate::ingress::Pins::from([("hk".into(), "ep-2".into())]));
+            mode.restore().await;
+            assert_eq!(mode.state().phase, ConnectionPhase::On);
+            assert!(applies.lock().unwrap().is_empty());
+
+            // Same revision "r1", but routing_mode & pins differ from the running tunnel:
+            // `set_profile` must push `/v1/apply-profile` once, then deduplicate an
+            // identical follow-up `set_profile`.
+            mode.set_profile(PROFILE, "r1").await.unwrap();
+            assert_eq!(applies.lock().unwrap().len(), 1);
+            assert_eq!(applies.lock().unwrap()[0]["routing_mode"], "global");
+            assert_eq!(
+                applies.lock().unwrap()[0]["pins"],
+                json!([{"node_id": "hk", "endpoint_key": "ep-2"}])
+            );
+
+            mode.set_profile(PROFILE, "r1").await.unwrap();
+            assert_eq!(applies.lock().unwrap().len(), 1);
+
+            // Updating route_dispatch also makes `set_profile` reapply even on "r1".
+            mode.inner
+                .config
+                .route_dispatch
+                .set(crate::route_dispatch::AppliedRouteDispatch {
+                    ingress_order: std::collections::HashMap::from([(
+                        "hk".into(),
+                        vec!["ep-2".into(), "ep-1".into()],
+                    )]),
+                    policy: None,
+                });
+            mode.set_profile(PROFILE, "r1").await.unwrap();
+            assert_eq!(applies.lock().unwrap().len(), 2);
+        }
+
+        // 2. If `set_profile` ran BEFORE `restore()` with non-default route_dispatch,
+        // `restore()` itself immediately applies on attach.
+        {
+            let dir = socket_dir();
+            let host = host(dir.path(), "running");
+            let (mode, _) = mode(dir.path());
+            mode.inner
+                .config
+                .route_dispatch
+                .set(crate::route_dispatch::AppliedRouteDispatch {
+                    ingress_order: std::collections::HashMap::from([(
+                        "hk".into(),
+                        vec!["ep-b".into(), "ep-a".into()],
+                    )]),
+                    policy: None,
+                });
+            mode.set_profile(PROFILE, "r1").await.unwrap();
+            assert!(!host.paths().contains(&"/v1/apply-profile".to_string()));
+            mode.restore().await;
+            assert!(host.paths().contains(&"/v1/apply-profile".to_string()));
+        }
     }
 }

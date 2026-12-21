@@ -97,6 +97,8 @@ pub(crate) struct Launched {
     pub credentials_reset: bool,
 }
 
+pub(crate) type HostNetworkListener = Arc<dyn Fn(bool, Option<&str>, Option<u32>) + Send + Sync>;
+
 /// Starts one core instance. The production implementation creates the
 /// engine ([`crate::engine::EngineLauncher`]); tests substitute a fake.
 pub(crate) trait CoreLauncher: Send + Sync {
@@ -104,6 +106,7 @@ pub(crate) trait CoreLauncher: Send + Sync {
     fn network_changed(&self, _state: ppvpn_core::NetworkState) -> Result<(), ClientErrorInfo> {
         Ok(())
     }
+    fn set_host_network_listener(&self, _listener: HostNetworkListener) {}
 }
 
 /// Shared with the client.

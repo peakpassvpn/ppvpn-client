@@ -825,7 +825,6 @@ impl Enhanced {
     /// while on, the next health check runs after [`NETWORK_SETTLE`] instead
     /// of at the end of the interval; while reconnecting after a service
     /// failure, the pause ends now. Otherwise nothing (no check is pending).
-    #[cfg(test)]
     pub(crate) fn network_changed(&self) {
         let phase = self.inner.with_data(|data| data.machine.phase);
         if matches!(phase, ConnectionPhase::On | ConnectionPhase::Reconnecting) {
@@ -3272,8 +3271,25 @@ async fn health_loop(inner: Arc<Inner>, session: SessionRef) {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let interval = health.interval(base, Instant::now().into_std());
+        let wall_before = std::time::SystemTime::now();
         tokio::select! {
-            () = tokio::time::sleep(interval) => {}
+            () = tokio::time::sleep(interval) => {
+                if !cfg!(test)
+                    && crate::net_observer::detected_system_wake(
+                        interval,
+                        wall_before.elapsed().ok(),
+                    )
+                {
+                    health.network_changed(Instant::now().into_std());
+                    cadence.reset();
+                    in_alert = true;
+                    tokio::time::sleep(NETWORK_SETTLE).await;
+                    tracing::info!(
+                        generation,
+                        "enhanced health: system wake detected; checking after settle grace"
+                    );
+                }
+            }
             () = inner.network_changed.notified() => {
                 health.network_changed(Instant::now().into_std());
                 cadence.reset();

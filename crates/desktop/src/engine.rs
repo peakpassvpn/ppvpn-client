@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
 use ppvpn_core::{
-    Engine, EngineConfig, EventKind, LocalProxyConfig, LogConfig, LogLevel, LogSink, Platform, Role,
+    Engine, EngineConfig, Event, EventItem, EventKind, LocalProxyConfig, LogConfig, LogLevel,
+    LogSink, Platform, Role,
 };
 use ppvpn_engine_host::ApiError;
 use serde_json::Value;
@@ -17,7 +18,7 @@ use tokio::sync::oneshot;
 
 use crate::core_ipc::{self, BoxFuture, CoreCallError, CoreTransport};
 use crate::errors::{ClientErrorInfo, ErrorCode};
-use crate::standard::{CoreLauncher, Launched};
+use crate::standard::{CoreLauncher, HostNetworkListener, Launched};
 use crate::ClientConfig;
 
 // ---------------------------------------------------------------------------
@@ -39,6 +40,7 @@ pub(crate) struct EngineLauncher {
 struct HostNetwork {
     last: Option<ppvpn_core::NetworkState>,
     active: Weak<Engine>,
+    listener: Option<HostNetworkListener>,
 }
 
 impl EngineLauncher {
@@ -126,6 +128,27 @@ impl EngineLauncher {
             );
         }
         let (stop, stop_rx) = oneshot::channel::<()>();
+        if let Some(listener) = self.network.lock().unwrap().listener.clone() {
+            let mut net_events = engine.subscribe(&[EventKind::NetworkChanged]);
+            tokio::spawn(async move {
+                while let Some(item) = net_events.recv().await {
+                    if let EventItem::Event {
+                        event:
+                            Event::NetworkChanged {
+                                has_default_interface,
+                                interface_name,
+                                interface_index,
+                                ..
+                            },
+                    } = item
+                    {
+                        let name = (!interface_name.is_empty()).then_some(interface_name.as_str());
+                        let index = (interface_index != 0).then_some(interface_index);
+                        listener(has_default_interface, name, index);
+                    }
+                }
+            });
+        }
         let owned = engine.clone();
         let states = engine.subscribe(&[EventKind::StateChanged]);
         // A stop request, a dropped sender or a Fatal state shuts the engine
@@ -178,6 +201,10 @@ impl CoreLauncher for EngineLauncher {
 
     fn launch(&self) -> BoxFuture<'_, Result<Launched, ClientErrorInfo>> {
         Box::pin(self.create())
+    }
+
+    fn set_host_network_listener(&self, listener: HostNetworkListener) {
+        self.network.lock().unwrap().listener = Some(listener);
     }
 }
 

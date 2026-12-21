@@ -1,7 +1,9 @@
 package com.peakpassvpn.ppvpn
 
 import android.content.Intent
+import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import com.peakpassvpn.ppvpn.tunnel.TunnelHost
 import java.io.File
 import java.util.concurrent.CountDownLatch
@@ -127,6 +129,47 @@ class TunnelServiceTest {
             service.onStartCommand(Intent().setAction(TunnelService.ACTION_STOP), 0, 1)
             drain()
             assertTrue("VPN stop must remove foreground notification", shadow.isForegroundStopped)
+        } finally {
+            drain()
+            controller.destroy()
+        }
+    }
+
+    @Test fun dozeIdleBroadcastForwardsSleepAndWakeWhenTunnelIsOn() {
+        val controller = Robolectric.buildService(TunnelService::class.java).create()
+        val service = controller.get()
+        val worker = field(service, "worker") as ExecutorService
+        fun drain() {
+            org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
+            worker.submit {}.get(5, TimeUnit.SECONDS)
+        }
+        try {
+            TunnelHost.sleeps = 0
+            TunnelHost.wakes = 0
+            val power = service.getSystemService(PowerManager::class.java)
+            val shadowPower = org.robolectric.Shadows.shadowOf(power)
+
+            // Idle changes while STATE_OFF must not touch TunnelHost.
+            shadowPower.setIsDeviceIdleMode(true)
+            drain()
+            shadowPower.setIsDeviceIdleMode(false)
+            drain()
+            assertEquals(0, TunnelHost.sleeps)
+            assertEquals(0, TunnelHost.wakes)
+
+            // Once STATE_ON, entering and leaving Doze call sleep() and wake() once per transition.
+            worker.submit { setField(service, "state", TunnelService.STATE_ON) }.get(5, TimeUnit.SECONDS)
+            shadowPower.setIsDeviceIdleMode(true)
+            service.sendBroadcast(Intent(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED))
+            drain()
+            assertEquals(1, TunnelHost.sleeps)
+            assertEquals(0, TunnelHost.wakes)
+
+            shadowPower.setIsDeviceIdleMode(false)
+            service.sendBroadcast(Intent(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED))
+            drain()
+            assertEquals(1, TunnelHost.sleeps)
+            assertEquals(1, TunnelHost.wakes)
         } finally {
             drain()
             controller.destroy()
