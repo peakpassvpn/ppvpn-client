@@ -15,7 +15,6 @@ import 'package:flutter/foundation.dart'
     show defaultTargetPlatform, TargetPlatform, ValueListenable;
 import 'package:flutter/cupertino.dart' show CupertinoPageRoute;
 import 'package:flutter/widgets.dart';
-import 'package:forui/forui.dart';
 
 import '../app_state.dart';
 import '../pages/logs.dart';
@@ -387,6 +386,7 @@ class PhoneScaffold extends StatelessWidget {
                 kind: 'navigation',
                 // Keep one native bar throughout the route transition.
                 frozen: false,
+                settled: settled,
                 configuration: {
                   'title': brand ? s('app') : title,
                   'back': back,
@@ -691,16 +691,14 @@ PageRoute<T> _phoneRoute<T>(
   final openedIn = session?.value;
   Widget themed(BuildContext context) {
     final t = Tokens.of(context);
-    final content = FTheme(
-      data: t.forui,
-      child: DefaultTextStyle(style: t.body, child: page),
-    );
+    final content = AppThemeScope(tokens: t, child: page);
     if (session == null) return content;
     // A popped route can still paint while animating out.
     return ValueListenableBuilder(
       valueListenable: session,
       child: content,
-      builder: (_, current, child) => current == openedIn ? child! : const SizedBox.shrink(),
+      builder: (_, current, child) =>
+          current == openedIn ? child! : const SizedBox.shrink(),
     );
   }
 
@@ -933,8 +931,11 @@ void openMessages(BuildContext context, AppState app) {
   );
   _messageRoutes[navigator] = route;
   unawaited(
-    _pushPhoneRoute<void>(navigator, route, session: app.messages.session).then((_) {
-      if (identical(_messageRoutes[navigator], route)) _messageRoutes[navigator] = null;
-    }),
+    _pushPhoneRoute<void>(navigator, route, session: app.messages.session).then(
+      (_) {
+        if (identical(_messageRoutes[navigator], route))
+          _messageRoutes[navigator] = null;
+      },
+    ),
   );
 }

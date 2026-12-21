@@ -4,7 +4,12 @@
 // DesktopDark, DesktopNodes, DesktopLogin). Pages take everything from
 // here and hard-code none of it.
 
+import 'package:flutter/cupertino.dart' show CupertinoTheme, CupertinoThemeData;
+import 'package:flutter/material.dart'
+    show ColorScheme, TextSelectionThemeData, Theme, ThemeData;
 import 'package:flutter/widgets.dart';
+import 'package:flutter_localizations/flutter_localizations.dart'
+    show GlobalCupertinoLocalizations, GlobalMaterialLocalizations;
 import 'package:forui/forui.dart';
 
 import 'sample.dart' show forcedBrightness;
@@ -146,7 +151,9 @@ class Tokens {
       BoxShadow(color: Color(0x0D0F172A), offset: Offset(0, 1), blurRadius: 2),
       BoxShadow(color: Color(0x120F172A), offset: Offset(0, 8), blurRadius: 24),
     ],
-    navSelectedShadow: [BoxShadow(color: Color(0x0F0F172A), offset: Offset(0, 1), blurRadius: 2)],
+    navSelectedShadow: [
+      BoxShadow(color: Color(0x0F0F172A), offset: Offset(0, 1), blurRadius: 2),
+    ],
     avatar: [Color(0xFF3D63C9), Color(0xFF1F4390)],
     onAvatar: Color(0xFFFFFFFF),
     flagOutline: Color(0x2E000000),
@@ -180,8 +187,12 @@ class Tokens {
     switchOff: Color(0xFF363C46),
     thumbOff: Color(0xFFC9CED6),
     hop: Color(0x0AFFFFFF),
-    cardShadow: [BoxShadow(color: Color(0x59000000), offset: Offset(0, 2), blurRadius: 10)],
-    popoverShadow: [BoxShadow(color: Color(0x73000000), offset: Offset(0, 8), blurRadius: 24)],
+    cardShadow: [
+      BoxShadow(color: Color(0x59000000), offset: Offset(0, 2), blurRadius: 10),
+    ],
+    popoverShadow: [
+      BoxShadow(color: Color(0x73000000), offset: Offset(0, 8), blurRadius: 24),
+    ],
     navSelectedShadow: [],
     avatar: [Color(0xFFB4C5FF), Color(0xFF7F9CF0)],
     onAvatar: Color(0xFF002A78),
@@ -247,7 +258,9 @@ class Tokens {
   static const segmentRadius = 7.0;
 
   /// A segmented control's selected segment.
-  static const segmentShadow = [BoxShadow(color: Color(0x140F172A), offset: Offset(0, 1), blurRadius: 2)];
+  static const segmentShadow = [
+    BoxShadow(color: Color(0x140F172A), offset: Offset(0, 1), blurRadius: 2),
+  ];
   static const segmentHeight = 26.0;
 
   // Settings: a heading above each group's card; the API field's block.
@@ -351,7 +364,12 @@ class Tokens {
   static const pulseLow = 0.35;
 
   // Message center (handoff §8): a page of the main window (#387).
-  static const messagesPadding = EdgeInsets.fromLTRB(pageInset, 0, pageInset, 20);
+  static const messagesPadding = EdgeInsets.fromLTRB(
+    pageInset,
+    0,
+    pageInset,
+    20,
+  );
 
   /// The bars above the list and the detail (unread count, back).
   static const messagesBarHeight = 40.0;
@@ -381,12 +399,23 @@ class Tokens {
   /// Latin from Inter (forui bundles it); Chinese from the system, no CJK
   /// font bundled. Digits are tabular everywhere.
   static const sans = 'packages/forui/Inter';
-  static const cjk = ['PingFang SC', 'Microsoft YaHei UI', 'Noto Sans CJK SC', 'Noto Sans SC'];
+  static const cjk = [
+    'PingFang SC',
+    'Microsoft YaHei UI',
+    'Noto Sans CJK SC',
+    'Noto Sans SC',
+  ];
 
   /// Numbers and addresses (bundled: assets/fonts).
   static const mono = 'JetBrains Mono';
 
-  TextStyle _text(double size, double height, FontWeight weight, Color color, {double tracking = 0}) => TextStyle(
+  TextStyle _text(
+    double size,
+    double height,
+    FontWeight weight,
+    Color color, {
+    double tracking = 0,
+  }) => TextStyle(
     fontFamily: sans,
     fontFamilyFallback: cjk,
     fontSize: size,
@@ -405,13 +434,16 @@ class Tokens {
   TextStyle get rowTitle => _text(14, 20, FontWeight.w500, t1);
 
   /// Content header title, 17/24 · 700.
-  TextStyle get pageTitle => _text(17, 24, FontWeight.w700, t1, tracking: -0.01);
+  TextStyle get pageTitle =>
+      _text(17, 24, FontWeight.w700, t1, tracking: -0.01);
 
   /// The connection card's status, 24/30 · 700.
-  TextStyle get heroTitle => _text(24, 30, FontWeight.w700, t1, tracking: -0.02);
+  TextStyle get heroTitle =>
+      _text(24, 30, FontWeight.w700, t1, tracking: -0.02);
 
   /// Sign-in heading, 26/32 · 700.
-  TextStyle get signInTitle => _text(26, 32, FontWeight.w700, t1, tracking: -0.02);
+  TextStyle get signInTitle =>
+      _text(26, 32, FontWeight.w700, t1, tracking: -0.02);
 
   /// 13 · 500: nav items, dropdowns, buttons.
   TextStyle get control => _text(13, 18, FontWeight.w500, t2);
@@ -432,7 +464,8 @@ class Tokens {
 
   /// Phone: the page title 28/34 · 700, body 16/22, body strong, notes
   /// 13/18, a settings row's title 17.
-  TextStyle get phoneTitle => _text(28, 34, FontWeight.w700, t1, tracking: -0.02);
+  TextStyle get phoneTitle =>
+      _text(28, 34, FontWeight.w700, t1, tracking: -0.02);
   TextStyle get phoneBody => _text(16, 22, FontWeight.w400, t1);
   TextStyle get phoneBodyStrong => _text(16, 22, FontWeight.w600, t1);
   TextStyle get phoneNote => _text(13, 18, FontWeight.w400, t3);
@@ -441,7 +474,12 @@ class Tokens {
   /// Labels and badges, 11/16 · 600.
   TextStyle get label => _text(11, 16, FontWeight.w600, t1);
 
-  TextStyle monoText(double size, {FontWeight weight = FontWeight.w400, Color? color, double? height}) => TextStyle(
+  TextStyle monoText(
+    double size, {
+    FontWeight weight = FontWeight.w400,
+    Color? color,
+    double? height,
+  }) => TextStyle(
     fontFamily: mono,
     fontFamilyFallback: cjk,
     fontSize: size,
@@ -457,11 +495,17 @@ class Tokens {
   TextStyle get logPath => monoText(11, color: t2, height: 16);
 
   /// Rates, 22/28 · 600.
-  TextStyle get rate => monoText(22, weight: FontWeight.w600, height: 28).copyWith(letterSpacing: -0.44);
+  TextStyle get rate => monoText(
+    22,
+    weight: FontWeight.w600,
+    height: 28,
+  ).copyWith(letterSpacing: -0.44);
 
   /// forui's neutral theme on our colours, with CJK fallback matching [Tokens].
   FThemeData get forui {
-    final base = brightness == Brightness.light ? FColors.neutralLight : FColors.neutralDark;
+    final base = brightness == Brightness.light
+        ? FColors.neutralLight
+        : FColors.neutralDark;
     final colors = base.copyWith(
       primary: accent,
       primaryForeground: onAccent,
@@ -489,12 +533,49 @@ class Tokens {
     );
   }
 
+  /// Framework Material theme matching [Tokens] for selection toolbars,
+  /// handles, and adaptive controls inside [WidgetsApp].
+  ThemeData get materialTheme => ThemeData(
+    brightness: brightness,
+    colorScheme:
+        (brightness == Brightness.dark
+                ? const ColorScheme.dark()
+                : const ColorScheme.light())
+            .copyWith(
+              primary: accent,
+              onPrimary: onAccent,
+              surface: card,
+              onSurface: t1,
+              error: bad,
+            ),
+    cardColor: card,
+    canvasColor: card,
+    textSelectionTheme: TextSelectionThemeData(
+      cursorColor: accent,
+      selectionColor: accentSoft,
+      selectionHandleColor: accent,
+    ),
+  );
+
+  /// Framework Cupertino theme matching [Tokens] for iOS selection toolbars
+  /// and refresh controls inside [WidgetsApp].
+  CupertinoThemeData get cupertinoTheme => CupertinoThemeData(
+    brightness: brightness,
+    primaryColor: accent,
+    barBackgroundColor: card,
+    scaffoldBackgroundColor: bg,
+  );
+
   /// The screenshot mode's forced theme, else the settings' appearance,
   /// else the system's. Widgets that call it rebuild when the appearance
   /// changes ([AppearanceScope]).
   static Tokens of(BuildContext context) {
     final appearance =
-        context.dependOnInheritedWidgetOfExactType<AppearanceScope>()?.notifier?.value ?? Settings.appearance.value;
+        context
+            .dependOnInheritedWidgetOfExactType<AppearanceScope>()
+            ?.notifier
+            ?.value ??
+        Settings.appearance.value;
     final brightness =
         forcedBrightness ??
         switch (appearance) {
@@ -506,55 +587,82 @@ class Tokens {
   }
 
   /// A card: radius 12, the 1 px hair outline, the card shadow.
-  BoxDecoration cardDecoration({Color? color, Gradient? gradient}) => BoxDecoration(
-    color: gradient == null ? (color ?? card) : null,
-    gradient: gradient,
-    borderRadius: BorderRadius.circular(cardRadius),
-    border: Border.all(color: hair),
-    boxShadow: cardShadow,
-  );
+  BoxDecoration cardDecoration({Color? color, Gradient? gradient}) =>
+      BoxDecoration(
+        color: gradient == null ? (color ?? card) : null,
+        gradient: gradient,
+        borderRadius: BorderRadius.circular(cardRadius),
+        border: Border.all(color: hair),
+        boxShadow: cardShadow,
+      );
 }
 
 /// Phone values that are not the desktop's.
 extension PhoneTokens on Tokens {
   /// Inset fields on the phone: a shade darker in light.
-  Color get phoneSunk => brightness == Brightness.light ? const Color(0xFFECEFF3) : sunk;
+  Color get phoneSunk =>
+      brightness == Brightness.light ? const Color(0xFFECEFF3) : sunk;
 
   /// The tab bar's fill at 82 % over its blur, and the 0.5 px line on top.
-  Color get phoneBarFill => brightness == Brightness.light ? const Color(0xD1F4F5FA) : const Color(0xD10D0F13);
-  Color get phoneBarLine => brightness == Brightness.light ? const Color(0x1F0F172A) : const Color(0x1FFFFFFF);
+  Color get phoneBarFill => brightness == Brightness.light
+      ? const Color(0xD1F4F5FA)
+      : const Color(0xD10D0F13);
+  Color get phoneBarLine => brightness == Brightness.light
+      ? const Color(0x1F0F172A)
+      : const Color(0x1FFFFFFF);
 
   /// The round 44 buttons of the top bar (the bell): a translucent fill
   /// and the hair ring.
-  Color get phoneRoundFill => brightness == Brightness.light ? const Color(0xB3FFFFFF) : const Color(0x0DFFFFFF);
+  Color get phoneRoundFill => brightness == Brightness.light
+      ? const Color(0xB3FFFFFF)
+      : const Color(0x0DFFFFFF);
 
   /// A row's fill while pressed (t1 at 6 %, 8 % in dark; #535).
-  Color get phonePress => brightness == Brightness.light ? const Color(0x0F14171C) : const Color(0x14E8EAED);
+  Color get phonePress => brightness == Brightness.light
+      ? const Color(0x0F14171C)
+      : const Color(0x14E8EAED);
 
   /// The 0.5 px separators between rows of a card.
-  Color get phoneSeparator => brightness == Brightness.light ? const Color(0x1F0F172A) : const Color(0x1FFFFFFF);
+  Color get phoneSeparator => brightness == Brightness.light
+      ? const Color(0x1F0F172A)
+      : const Color(0x1FFFFFFF);
 
   /// A phone card: [radius] (16, the connection card 28, the account card
   /// 18), the hair outline; in light the card shadow with its second layer
   /// at 0 4px 14px, in dark the desktop's [Tokens.cardShadow].
-  BoxDecoration phoneCardDecoration({double radius = Tokens.phoneCardRadius, Color? color, Gradient? gradient}) =>
-      BoxDecoration(
-        color: gradient == null ? (color ?? card) : null,
-        gradient: gradient,
-        borderRadius: BorderRadius.circular(radius),
-        border: Border.all(color: hair),
-        boxShadow: brightness == Brightness.light
-            ? const [
-                BoxShadow(color: Color(0x0A0F172A), offset: Offset(0, 1), blurRadius: 2),
-                BoxShadow(color: Color(0x0D0F172A), offset: Offset(0, 4), blurRadius: 14),
-              ]
-            : cardShadow,
-      );
+  BoxDecoration phoneCardDecoration({
+    double radius = Tokens.phoneCardRadius,
+    Color? color,
+    Gradient? gradient,
+  }) => BoxDecoration(
+    color: gradient == null ? (color ?? card) : null,
+    gradient: gradient,
+    borderRadius: BorderRadius.circular(radius),
+    border: Border.all(color: hair),
+    boxShadow: brightness == Brightness.light
+        ? const [
+            BoxShadow(
+              color: Color(0x0A0F172A),
+              offset: Offset(0, 1),
+              blurRadius: 2,
+            ),
+            BoxShadow(
+              color: Color(0x0D0F172A),
+              offset: Offset(0, 4),
+              blurRadius: 14,
+            ),
+          ]
+        : cardShadow,
+  );
 }
 
 /// A card ([Tokens.cardDecoration]) around [child].
 class CardBox extends StatelessWidget {
-  const CardBox({super.key, required this.child, this.padding = EdgeInsets.zero});
+  const CardBox({
+    super.key,
+    required this.child,
+    this.padding = EdgeInsets.zero,
+  });
 
   final Widget child;
   final EdgeInsets padding;
@@ -570,6 +678,41 @@ class CardBox extends StatelessWidget {
 
 /// Above the app: [Tokens.of] depends on it, so that every widget that
 /// takes colours rebuilds when the appearance setting changes.
-class AppearanceScope extends InheritedNotifier<ValueNotifier<rust.UiAppearance>> {
-  const AppearanceScope({super.key, required super.notifier, required super.child});
+class AppearanceScope
+    extends InheritedNotifier<ValueNotifier<rust.UiAppearance>> {
+  const AppearanceScope({
+    super.key,
+    required super.notifier,
+    required super.child,
+  });
+}
+
+/// Localization delegates for [WidgetsApp], combining Forui's delegates with
+/// Flutter's Material and Cupertino localizations required by native/adaptive
+/// text selection toolbars (#1057).
+const appLocalizationsDelegates = <LocalizationsDelegate<dynamic>>[
+  ...FLocalizations.localizationsDelegates,
+  GlobalMaterialLocalizations.delegate,
+  GlobalCupertinoLocalizations.delegate,
+];
+
+/// Wraps [child] (including the root [Navigator] and [Overlay]) in matching
+/// Material, Cupertino, Forui, and default text themes (#1057).
+class AppThemeScope extends StatelessWidget {
+  const AppThemeScope({super.key, required this.tokens, required this.child});
+
+  final Tokens tokens;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Theme(
+    data: tokens.materialTheme,
+    child: CupertinoTheme(
+      data: tokens.cupertinoTheme,
+      child: FTheme(
+        data: tokens.forui,
+        child: DefaultTextStyle(style: tokens.body, child: child),
+      ),
+    ),
+  );
 }

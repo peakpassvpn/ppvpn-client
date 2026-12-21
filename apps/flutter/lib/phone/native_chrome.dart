@@ -64,9 +64,11 @@ class NativeChromeView extends StatefulWidget {
     required this.configuration,
     required this.onAction,
     this.frozen = false,
+    this.settled = true,
     this.placeholder,
   });
   final bool frozen;
+  final bool settled;
   final Widget? placeholder;
   final String kind;
   final Map<String, Object?> configuration;
@@ -129,6 +131,7 @@ class _NativeChromeViewState extends State<NativeChromeView> {
     });
     unawaited(_setFrozen());
     unawaited(_update());
+    if (widget.settled && widget.kind == 'navigation') unawaited(_settle());
   }
 
   Future<void> _setFrozen() async {
@@ -138,6 +141,16 @@ class _NativeChromeViewState extends State<NativeChromeView> {
       debugPrint('native chrome visibility: ${error.code}');
     } on MissingPluginException {
       // Older runners still receive Flutter's offstage visibility.
+    }
+  }
+
+  Future<void> _settle() async {
+    try {
+      await _channel?.invokeMethod<void>('settle');
+    } on PlatformException catch (error) {
+      debugPrint('native chrome settle: ${error.code}');
+    } on MissingPluginException {
+      // Older runners ignore explicit settle notifications.
     }
   }
 
@@ -169,6 +182,9 @@ class _NativeChromeViewState extends State<NativeChromeView> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.frozen != widget.frozen) unawaited(_setFrozen());
     unawaited(_update());
+    if (!oldWidget.settled && widget.settled && widget.kind == 'navigation') {
+      unawaited(_settle());
+    }
     if (oldWidget.frozen && !widget.frozen) {
       if (widget.kind == 'tabs') _warmSnapshot();
     }

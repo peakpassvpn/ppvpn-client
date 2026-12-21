@@ -12,6 +12,8 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
+  flutter_localizations:
+    sdk: flutter
   flutter_rust_bridge: 2.13.0
   flutter_svg: 2.3.0
   forui: 0.27.6

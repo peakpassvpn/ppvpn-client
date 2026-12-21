@@ -29,6 +29,7 @@ void main() {
       final messenger =
           TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
       final ids = <int>[];
+      final settles = <int>[];
       messenger.setMockMethodCallHandler(SystemChannels.platform_views, (
         call,
       ) async {
@@ -39,6 +40,7 @@ void main() {
             MethodChannel('com.peakpassvpn.ppvpn/native-chrome/$id'),
             (call) async {
               if (call.method == 'snapshot') return pending.future;
+              if (call.method == 'settle') settles.add(id);
               return null;
             },
           );
@@ -113,6 +115,16 @@ void main() {
       expect(find.text('Detail'), findsNothing);
       pending.complete(null);
       await tester.pumpAndSettle();
+      // Both root and detail bars settle once push completes; popping back to
+      // the root page triggers another settle on the root navigation bar (#1058).
+      final rootBarId = ids.first;
+      final beforePop = settles.where((id) => id == rootBarId).length;
+      Navigator.of(tester.element(find.text('detail content'))).pop();
+      await tester.pumpAndSettle();
+      expect(
+        settles.where((id) => id == rootBarId).length,
+        greaterThan(beforePop),
+      );
       await tester.pumpWidget(const SizedBox());
       NativeChrome.enabled = false;
       debugDefaultTargetPlatformOverride = null;
