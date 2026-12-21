@@ -13,14 +13,17 @@
 
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Duration;
 
-use ppvpn_core::{EventItem, EventKind};
+use ppvpn_core::{EngineState, EventItem, EventKind};
 use ppvpn_engine_host::ApiError;
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::Semaphore;
 
 use crate::host::{Shared, Signal};
 use crate::{api_error, request_invalid};
@@ -30,6 +33,10 @@ pub(crate) const MAX_FRAME: usize = 16 << 20;
 const MAX_SOCKET_PATH: usize = 104;
 /// How long a connection may take to send its request.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long writing a response or watch frame may block before the socket is dropped.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound on concurrent client connections inside the tunnel extension.
+const MAX_INFLIGHT_CONNECTIONS: usize = 64;
 
 /// Binds `path`, replacing a stale socket file. A path too long for
 /// `sun_path` is bound relative to its directory, the process's working
@@ -58,11 +65,20 @@ pub(crate) fn bind(path: &Path) -> Result<UnixListener, ApiError> {
 
 pub(crate) async fn serve(listener: UnixListener, shared: Shared) {
     let mut shutdown = shared.shutdown.clone();
+    let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT_CONNECTIONS));
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
-                    tokio::spawn(connection(stream, shared.clone()));
+                    let Ok(permit) = inflight.clone().try_acquire_owned() else {
+                        shared.log.line("accept: inflight connection limit reached; dropping stream");
+                        continue;
+                    };
+                    let shared = shared.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        connection(stream, shared).await;
+                    });
                 }
                 Err(error) => {
                     shared.log.line(&format!("accept: {error}"));
@@ -140,7 +156,12 @@ async fn watch(stream: UnixStream, shared: Shared) {
     loop {
         let frame = tokio::select! {
             item = states.recv() => match item {
-                Some(EventItem::Event { .. } | EventItem::Lagged { .. }) => status_frame(&shared).await,
+                Some(EventItem::Event { .. } | EventItem::Lagged { .. }) => {
+                    if suppress_recovery_transition(&shared) {
+                        continue;
+                    }
+                    status_frame(&shared).await
+                }
                 Some(_) => continue,
                 // The engine shut down.
                 None => return,
@@ -161,6 +182,18 @@ async fn watch(stream: UnixStream, shared: Shared) {
             return;
         }
     }
+}
+
+/// Suppresses the transient `Configured` / `Stopped` status frame while the
+/// in-process health loop restarts the engine (`stop` -> `start`), so the UI
+/// controller does not mistake the recovery bounce for a dead tunnel and tear
+/// down the system VPN.
+fn suppress_recovery_transition(shared: &Shared) -> bool {
+    shared.recovering.load(Ordering::Acquire)
+        && !matches!(
+            shared.engine.status().state,
+            EngineState::Running | EngineState::Degraded { .. } | EngineState::Fatal { .. }
+        )
 }
 
 async fn status_frame(shared: &Shared) -> Value {
@@ -196,6 +229,14 @@ pub(crate) async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     value: &Value,
 ) -> std::io::Result<()> {
+    write_frame_within(writer, value, WRITE_TIMEOUT).await
+}
+
+async fn write_frame_within<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    value: &Value,
+    timeout: Duration,
+) -> std::io::Result<()> {
     let body = serde_json::to_vec(value)?;
     if body.len() > MAX_FRAME {
         return Err(std::io::Error::new(
@@ -203,9 +244,13 @@ pub(crate) async fn write_frame<W: AsyncWrite + Unpin>(
             "frame too large",
         ));
     }
-    writer.write_all(&(body.len() as u32).to_be_bytes()).await?;
-    writer.write_all(&body).await?;
-    writer.flush().await
+    tokio::time::timeout(timeout, async {
+        writer.write_all(&(body.len() as u32).to_be_bytes()).await?;
+        writer.write_all(&body).await?;
+        writer.flush().await
+    })
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "socket write timed out"))?
 }
 
 #[cfg(test)]
@@ -242,5 +287,58 @@ mod tests {
 
         drop(a);
         assert!(read_frame(&mut b).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn blocked_frame_write_times_out() {
+        let (mut a, _b) = tokio::io::duplex(4);
+        let payload = json!({ "padding": "x".repeat(64) });
+        let err = write_frame_within(&mut a, &payload, Duration::from_millis(40))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn watch_suppresses_configured_state_during_in_process_recovery() {
+        use ppvpn_core::{Engine, EngineConfig, Platform, Role};
+        use std::sync::atomic::AtomicBool;
+        use tokio::sync::{broadcast, mpsc, watch as tokio_watch};
+
+        let dir = std::env::temp_dir().join(format!(
+            "ppvpn-th-rec-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Engine::new(EngineConfig::new(
+            Role::Standard,
+            Platform::Linux,
+            dir.join("state"),
+        ))
+        .await
+        .unwrap();
+        let (_shutdown_tx, shutdown_rx) = tokio_watch::channel(false);
+        let (health_tx, _) = broadcast::channel(16);
+        let (signals_tx, _signals_rx) = mpsc::unbounded_channel();
+        let shared = Shared {
+            engine: engine.clone(),
+            shutdown: shutdown_rx,
+            recovering: Arc::new(AtomicBool::new(false)),
+            health: health_tx,
+            signals: signals_tx,
+            log: Arc::new(crate::log::HostLog::open(&dir.join("host.log"))),
+        };
+        assert!(!suppress_recovery_transition(&shared));
+        shared.recovering.store(true, Ordering::SeqCst);
+        // Stopped / Configured is suppressed while `recovering` is active.
+        assert!(suppress_recovery_transition(&shared));
+        shared.recovering.store(false, Ordering::SeqCst);
+        assert!(!suppress_recovery_transition(&shared));
+        engine.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

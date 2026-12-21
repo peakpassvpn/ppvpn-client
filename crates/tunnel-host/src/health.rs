@@ -20,6 +20,8 @@
 //! `{"kind": "health", "state": "healthy" | "settling" | "rechecking" |
 //! "recovering" | "failed", "detail"?}`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use ppvpn_core::{EngineState, EventItem, EventKind, ProbeEntrancesRequest, ProbeMethod};
@@ -36,6 +38,21 @@ const ENTRANCE_TIMEOUT_MS: u64 = 5_000;
 /// While the network settles: a quicker answer.
 const SETTLING_ENTRANCE_TIMEOUT_MS: u64 = 2_000;
 
+struct RecoveringGuard(Arc<AtomicBool>);
+
+impl RecoveringGuard {
+    fn enter(flag: &Arc<AtomicBool>) -> Self {
+        flag.store(true, Ordering::SeqCst);
+        Self(flag.clone())
+    }
+}
+
+impl Drop for RecoveringGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 pub(crate) async fn run(
     shared: Shared,
     mut signals: mpsc::UnboundedReceiver<Signal>,
@@ -45,16 +62,21 @@ pub(crate) async fn run(
     let mut states = shared.engine.subscribe(&[EventKind::StateChanged]);
     let mut health = Health::new(HealthTiming::default());
     let mut episode = RecoveryEpisode::default();
+    let mut last_published: Option<&'static str> = None;
     let mut next = Instant::now() + INTERVAL;
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(next) => {}
             signal = signals.recv() => {
                 match signal {
-                    Some(Signal::Network) => health.network_changed(std::time::Instant::now()),
+                    Some(Signal::Network) => {
+                        health.network_changed(std::time::Instant::now());
+                        last_published = None;
+                    }
                     Some(Signal::UserStart) => {
                         episode.reset();
                         health = Health::new(HealthTiming::default());
+                        last_published = None;
                     }
                     None => return,
                 }
@@ -84,25 +106,46 @@ pub(crate) async fn run(
             continue;
         };
         if health.in_grace(round, now) {
-            publish(&shared, "settling", None);
+            if last_published != Some("settling") {
+                publish(&shared, "settling", None);
+                last_published = Some("settling");
+            }
             next = Instant::now() + health.interval(INTERVAL, std::time::Instant::now());
             continue;
         }
         match health.judge(round) {
             Verdict::Healthy { .. } | Verdict::ApiUnreachable { .. } => {
                 episode.note_health_success();
-                publish(&shared, "healthy", None);
+                if last_published != Some("healthy") {
+                    publish(&shared, "healthy", None);
+                    last_published = Some("healthy");
+                }
             }
-            Verdict::Recheck => publish(&shared, "rechecking", None),
+            Verdict::Recheck => {
+                publish(&shared, "rechecking", None);
+                last_published = Some("rechecking");
+            }
             Verdict::Recover if episode.claim() => {
                 publish(&shared, "recovering", None);
+                last_published = Some("recovering");
                 shared.log.line("health: restarting the engine");
-                let restarted = async {
-                    shared.engine.stop().await?;
-                    shared.engine.start().await
-                }
-                .await;
+                let restarted = {
+                    let _recovering = RecoveringGuard::enter(&shared.recovering);
+                    async {
+                        shared.engine.stop().await?;
+                        shared.engine.start().await
+                    }
+                    .await
+                };
                 if let Err(error) = restarted {
+                    if let Ok(status) =
+                        ppvpn_engine_host::dispatch(&shared.engine, "/v1/get-status", json!({}))
+                            .await
+                    {
+                        let _ = shared
+                            .health
+                            .send(json!({ "kind": "status", "status": status }));
+                    }
                     let detail = format!("{}: {}", error.code, error.message);
                     give_up(&shared, &mut exit, "TUNNEL_HEALTH_FAILED", &detail);
                     return;

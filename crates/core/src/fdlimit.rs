@@ -8,21 +8,38 @@
 //! per-process cap allow, up to [`TARGET`]; the hard limit is never touched.
 //! iOS sandboxes may cap `setrlimit` below `TARGET` without exposing
 //! `kern.maxfilesperproc`, so [`raise`] steps down through smaller caps when
-//! the first request is rejected. Android hosts keep their own limits.
+//! the first request is rejected. Android's Zygote defaults to a 1024 soft
+//! limit against a higher hard cap, so raising it avoids `EMFILE` under mobile
+//! session bursts.
 
 /// The soft limit asked for: far above any connection count an instance
 /// sees, and within every hard limit a desktop ships with.
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "android"
+))]
 const TARGET: libc::rlim_t = 65_536;
 
 /// Fallback soft limits tried in descending order when the kernel rejects
 /// `TARGET` (for example inside an iOS extension sandbox).
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "android"
+))]
 const FALLBACK_TARGETS: [libc::rlim_t; 5] = [10_240, 4_096, 2_560, 2_048, 1_024];
 
 /// The soft limit before and after [`raise`] (equal when it was already
 /// high enough).
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "android"
+))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Raised {
     pub before: libc::rlim_t,
@@ -31,7 +48,12 @@ pub(crate) struct Raised {
 
 /// The soft limit to set: `TARGET` within `hard` and the kernel's cap, and
 /// never below `current`.
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "android"
+))]
 fn target(current: libc::rlim_t, hard: libc::rlim_t, cap: Option<libc::rlim_t>) -> libc::rlim_t {
     TARGET
         .min(hard)
@@ -62,15 +84,20 @@ fn kernel_cap() -> Option<libc::rlim_t> {
     libc::rlim_t::try_from(value).ok().filter(|cap| *cap > 0)
 }
 
-/// Linux bounds the hard limit by `fs.nr_open` already.
-#[cfg(target_os = "linux")]
+/// Linux and Android bound the hard limit by `fs.nr_open` already.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn kernel_cap() -> Option<libc::rlim_t> {
     None
 }
 
 /// Raises the soft open-file limit (see the module docs). Idempotent;
 /// `Err` carries the OS error of a failed call.
-#[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "android"
+))]
 pub(crate) fn raise() -> Result<Raised, String> {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
@@ -118,7 +145,12 @@ pub(crate) fn raise() -> Result<Raised, String> {
 /// [`raise`], logged: the line to look for when connections fail with
 /// "Too many open files". Other platforms keep the limit they start with.
 pub(crate) fn raise_and_log() {
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))]
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "linux",
+        target_os = "android"
+    ))]
     match raise() {
         Ok(Raised { before, after }) => {
             tracing::info!(before, after, "open file limit");
@@ -127,7 +159,15 @@ pub(crate) fn raise_and_log() {
     }
 }
 
-#[cfg(all(test, any(target_os = "macos", target_os = "ios", target_os = "linux")))]
+#[cfg(all(
+    test,
+    any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "linux",
+        target_os = "android"
+    )
+))]
 mod tests {
     use super::*;
 
