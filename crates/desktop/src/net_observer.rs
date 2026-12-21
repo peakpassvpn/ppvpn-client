@@ -379,9 +379,7 @@ mod os {
     };
     use windows_sys::Win32::Networking::WinSock::AF_INET;
 
-    use super::{
-        classify_windows_if_type, is_virtual_or_tunnel_name, DesktopNetworkSnapshot, NetworkType,
-    };
+    use super::{classify_windows_if_type, is_virtual_or_tunnel_name, DesktopNetworkSnapshot};
 
     const OPER_STATUS_UP: i32 = 1;
     // IF_TYPE_PROP_VIRTUAL (53), IF_TYPE_TUNNEL (131), IF_TYPE_SOFTWARE_LOOPBACK (24)
