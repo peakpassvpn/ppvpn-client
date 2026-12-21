@@ -758,7 +758,7 @@ const _: () = {
 };
 
 #[cfg(windows)]
-struct PipeHandle(winapi::shared::ntdef::HANDLE);
+pub(crate) struct PipeHandle(winapi::shared::ntdef::HANDLE);
 
 // SAFETY: a Win32 kernel named-pipe handle is process-wide and safe to move
 // across threads between async suspension points and blocking workers.

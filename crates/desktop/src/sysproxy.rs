@@ -52,7 +52,7 @@ pub(crate) fn points_at(proxies: &[(String, u16)], host: &str, port: u16) -> boo
 /// The data of a `reg query` line `    <name>    <REG_TYPE>    <data>`,
 /// kept exactly (inner and trailing spaces included, only the line end
 /// stripped).
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn parse_reg_value_line(line: &str, name: &str) -> Option<String> {
     let rest = line.trim_start().strip_prefix(name)?;
     if !rest.starts_with(char::is_whitespace) {
@@ -611,8 +611,11 @@ mod os {
                 }
                 REG_SZ | REG_EXPAND_SZ => {
                     let mut words: Vec<u16> = buf
-                        .chunks_exact(2)
-                        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(u16::from_le_bytes)
                         .collect();
                     if words.last() == Some(&0) {
                         words.pop();

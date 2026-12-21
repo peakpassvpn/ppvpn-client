@@ -11,12 +11,12 @@
 //! Installing and uninstalling the service is platform work and lives in
 //! [`crate::PlatformHooks`]; this module only talks to a running service.
 
-#[cfg(any(not(windows), test))]
+#[cfg(not(windows))]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(any(not(windows), test))]
+#[cfg(not(windows))]
 use std::sync::Arc;
 use std::sync::Mutex;
-#[cfg(any(not(windows), test))]
+#[cfg(not(windows))]
 use std::time::Instant;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -403,6 +403,7 @@ pub(crate) enum WatchEnd {
     /// anything, so only the lease renewal decides.
     Abandoned(String),
     /// Stopped from this side (the watching task was cancelled).
+    #[cfg_attr(windows, allow(dead_code))]
     Cancelled,
 }
 
