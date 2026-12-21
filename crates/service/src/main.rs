@@ -201,14 +201,19 @@ mod service_module {
     static STATUS: OnceLock<ServiceStatusHandle> = OnceLock::new();
     static STOPPING: AtomicBool = AtomicBool::new(false);
 
-    fn report(state: ServiceState, controls: ServiceControlAccept, wait_hint: Duration) {
+    fn report_with_checkpoint(
+        state: ServiceState,
+        controls: ServiceControlAccept,
+        wait_hint: Duration,
+        checkpoint: u32,
+    ) {
         if let Some(handle) = STATUS.get() {
             let status = ServiceStatus {
                 service_type: SERVICE_TYPE,
                 current_state: state,
                 controls_accepted: controls,
                 exit_code: ServiceExitCode::Win32(0),
-                checkpoint: 0,
+                checkpoint,
                 wait_hint,
                 process_id: None,
             };
@@ -218,21 +223,96 @@ mod service_module {
         }
     }
 
+    /// Disables Windows EcoQoS / background execution-speed power throttling
+    /// so the in-process Wintun data plane, watchdog, and IPC server get the
+    /// same scheduling class as macOS `ProcessType=Interactive`.
+    fn disable_power_throttling() {
+        use std::ffi::{c_char, c_void};
+        use winapi::shared::minwindef::{BOOL, DWORD, LPVOID};
+        use winapi::um::processthreadsapi::GetCurrentProcess;
+        use winapi::um::winnt::HANDLE;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetModuleHandleA(module_name: *const c_char) -> *mut c_void;
+            fn GetProcAddress(module: *mut c_void, proc_name: *const c_char) -> *mut c_void;
+        }
+
+        #[repr(C)]
+        struct ProcessPowerThrottlingState {
+            version: DWORD,
+            control_mask: DWORD,
+            state_mask: DWORD,
+        }
+
+        type SetProcessInformationFn =
+            unsafe extern "system" fn(HANDLE, DWORD, LPVOID, DWORD) -> BOOL;
+
+        const PROCESS_POWER_THROTTLING: DWORD = 4;
+        const PROCESS_POWER_THROTTLING_CURRENT_VERSION: DWORD = 1;
+        const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: DWORD = 0x1;
+
+        unsafe {
+            let module = GetModuleHandleA(c"kernel32.dll".as_ptr());
+            if module.is_null() {
+                return;
+            }
+            let proc = GetProcAddress(module, c"SetProcessInformation".as_ptr());
+            if proc.is_null() {
+                return;
+            }
+            let set_info: SetProcessInformationFn = std::mem::transmute(proc);
+            let mut state = ProcessPowerThrottlingState {
+                version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                state_mask: 0,
+            };
+            let _ = set_info(
+                GetCurrentProcess(),
+                PROCESS_POWER_THROTTLING,
+                (&mut state as *mut ProcessPowerThrottlingState).cast(),
+                std::mem::size_of::<ProcessPowerThrottlingState>() as DWORD,
+            );
+        }
+    }
+
     /// Off the control handler's thread: the handler answers SCM at once
     /// (exiting inside it left `sc stop` with "109: The pipe has been
     /// ended" although the service stopped fine), and SCM hears
-    /// STOP_PENDING, then STOPPED before the process exits.
-    fn stop_and_exit() {
-        report(
+    /// STOP_PENDING with advancing checkpoints, then STOPPED before exit.
+    fn stop_and_exit() -> ! {
+        use std::sync::Arc;
+        let done = Arc::new(AtomicBool::new(false));
+        report_with_checkpoint(
             ServiceState::StopPending,
             ServiceControlAccept::empty(),
             STOP_WAIT_HINT,
+            1,
         );
+        let heartbeat_done = done.clone();
+        std::thread::spawn(move || {
+            let mut step = 2u32;
+            while !heartbeat_done.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_secs(2));
+                if heartbeat_done.load(Ordering::Acquire) {
+                    break;
+                }
+                report_with_checkpoint(
+                    ServiceState::StopPending,
+                    ServiceControlAccept::empty(),
+                    STOP_WAIT_HINT,
+                    step,
+                );
+                step = step.saturating_add(1);
+            }
+        });
         super::stop_data_plane();
-        report(
+        done.store(true, Ordering::Release);
+        report_with_checkpoint(
             ServiceState::Stopped,
             ServiceControlAccept::empty(),
             Duration::default(),
+            0,
         );
         log::logger().flush();
         std::process::exit(0)
@@ -251,6 +331,7 @@ mod service_module {
     }
 
     fn run_service() -> Result<()> {
+        disable_power_throttling();
         let handle = service_control_handler::register(
             SERVICE_NAME,
             |event| -> ServiceControlHandlerResult {
@@ -262,7 +343,7 @@ mod service_module {
                         // process exits, so Windows gets its previous
                         // network state back. Once, whatever SCM sends.
                         if !STOPPING.swap(true, Ordering::SeqCst) {
-                            std::thread::spawn(stop_and_exit);
+                            std::thread::spawn(|| stop_and_exit());
                         }
                         ServiceControlHandlerResult::NoError
                     }
@@ -270,8 +351,6 @@ mod service_module {
                 }
             },
         )?;
-        let _ = STATUS.set(handle);
-        std::thread::spawn(super::update::settle_at_start);
         handle.set_service_status(ServiceStatus {
             service_type: SERVICE_TYPE,
             current_state: ServiceState::Running,
@@ -281,17 +360,25 @@ mod service_module {
             wait_hint: Duration::default(),
             process_id: None,
         })?;
+        let _ = STATUS.set(handle);
+        std::thread::spawn(super::update::settle_at_start);
 
         info!("service entering IPC loop");
 
-        if let Ok(rt) = tokio::runtime::Runtime::new() {
-            rt.block_on(async {
-                if let Err(e) = ipc::run_ipc_server().await {
-                    error!("ipc server error: {e}");
-                }
-            });
+        match tokio::runtime::Runtime::new() {
+            Ok(rt) => {
+                rt.block_on(async {
+                    if let Err(e) = ipc::run_ipc_server().await {
+                        error!("ipc server error: {e}");
+                    }
+                });
+            }
+            Err(e) => error!("cannot create tokio runtime for IPC server: {e}"),
         }
 
+        if !STOPPING.swap(true, Ordering::SeqCst) {
+            stop_and_exit();
+        }
         Ok(())
     }
 }

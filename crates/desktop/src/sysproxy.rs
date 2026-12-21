@@ -175,15 +175,10 @@ pub(crate) fn platform_writer() -> Arc<dyn SystemProxyWriter> {
     Arc::new(os::OsWriter)
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(target_os = "macos")]
 fn run(program: &str, args: &[&str]) -> Result<String, String> {
     let mut command = std::process::Command::new(program);
     command.args(args);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
     let output = command
         .output()
         .map_err(|error| format!("{program}: {error}"))?;
@@ -482,31 +477,173 @@ pub(crate) mod wininet {
 #[cfg(windows)]
 mod os {
     use super::wininet::{self, Step, ENABLE, OVERRIDE, SERVER};
-    use super::{run, SystemProxyWriter};
+    use super::SystemProxyWriter;
     use serde_json::{json, Value};
+    use std::ffi::{c_void, OsStr};
+    use std::os::windows::ffi::OsStrExt;
 
-    const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+    const SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+    const HKEY_CURRENT_USER: isize = -2147483647i32 as isize; // 0x80000001
+    const KEY_READ: u32 = 0x20019;
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+    const REG_DWORD: u32 = 4;
+    const ERROR_SUCCESS: u32 = 0;
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
     const INTERNET_OPTION_REFRESH: u32 = 37;
     const INTERNET_OPTION_SETTINGS_CHANGED: u32 = 39;
 
     #[link(name = "wininet")]
     extern "system" {
         fn InternetSetOptionW(
-            internet: *mut core::ffi::c_void,
+            internet: *mut c_void,
             option: u32,
-            buffer: *mut core::ffi::c_void,
+            buffer: *mut c_void,
             length: u32,
         ) -> i32;
     }
 
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: isize,
+            subkey: *const u16,
+            options: u32,
+            sam: u32,
+            result: *mut isize,
+        ) -> u32;
+        fn RegCreateKeyExW(
+            hkey: isize,
+            subkey: *const u16,
+            reserved: u32,
+            class: *const u16,
+            options: u32,
+            sam: u32,
+            security: *const c_void,
+            result: *mut isize,
+            disposition: *mut u32,
+        ) -> u32;
+        fn RegQueryValueExW(
+            hkey: isize,
+            value_name: *const u16,
+            reserved: *const u32,
+            kind: *mut u32,
+            data: *mut u8,
+            data_len: *mut u32,
+        ) -> u32;
+        fn RegSetValueExW(
+            hkey: isize,
+            value_name: *const u16,
+            reserved: u32,
+            kind: u32,
+            data: *const u8,
+            data_len: u32,
+        ) -> u32;
+        fn RegDeleteValueW(hkey: isize, value_name: *const u16) -> u32;
+        fn RegCloseKey(hkey: isize) -> u32;
+    }
+
+    struct RegKeyGuard(isize);
+    impl Drop for RegKeyGuard {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe {
+                    RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
+    fn wide_nul(text: &str) -> Vec<u16> {
+        OsStr::new(text)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
     pub(crate) struct OsWriter;
 
-    /// `reg query` value data, `None` when the value is absent.
+    /// Direct Win32 registry read (microseconds, zero `reg.exe` subprocesses),
+    /// returning `0x<hex>` for `REG_DWORD` and exact UTF-16 string data for
+    /// `REG_SZ` / `REG_EXPAND_SZ`.
     fn query(name: &str) -> Option<String> {
-        let output = run("reg", &["query", KEY, "/v", name]).ok()?;
-        output
-            .lines()
-            .find_map(|line| super::parse_reg_value_line(line, name))
+        let subkey = wide_nul(SUBKEY);
+        let value_name = wide_nul(name);
+        unsafe {
+            let mut key: isize = 0;
+            if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut key)
+                != ERROR_SUCCESS
+            {
+                return None;
+            }
+            let _guard = RegKeyGuard(key);
+            let mut kind = 0u32;
+            let mut len = 0u32;
+            if RegQueryValueExW(
+                key,
+                value_name.as_ptr(),
+                std::ptr::null(),
+                &mut kind,
+                std::ptr::null_mut(),
+                &mut len,
+            ) != ERROR_SUCCESS
+            {
+                return None;
+            }
+            let mut buf = vec![0u8; len as usize];
+            if RegQueryValueExW(
+                key,
+                value_name.as_ptr(),
+                std::ptr::null(),
+                &mut kind,
+                buf.as_mut_ptr(),
+                &mut len,
+            ) != ERROR_SUCCESS
+            {
+                return None;
+            }
+            buf.truncate(len as usize);
+            match kind {
+                REG_DWORD if buf.len() >= 4 => {
+                    let val = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                    Some(format!("0x{val:x}"))
+                }
+                REG_SZ | REG_EXPAND_SZ => {
+                    let mut words: Vec<u16> = buf
+                        .chunks_exact(2)
+                        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                        .collect();
+                    if words.last() == Some(&0) {
+                        words.pop();
+                    }
+                    Some(String::from_utf16_lossy(&words))
+                }
+                _ => None,
+            }
+        }
+    }
+
+    fn open_write_key() -> Result<RegKeyGuard, String> {
+        let subkey = wide_nul(SUBKEY);
+        unsafe {
+            let mut key: isize = 0;
+            let rc = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                KEY_SET_VALUE,
+                std::ptr::null(),
+                &mut key,
+                std::ptr::null_mut(),
+            );
+            if rc != ERROR_SUCCESS {
+                return Err(format!("RegCreateKeyExW Internet Settings failed: {rc}"));
+            }
+            Ok(RegKeyGuard(key))
+        }
     }
 
     fn refresh() {
@@ -529,12 +666,58 @@ mod os {
 
     fn exec(step: &Step) -> Result<(), String> {
         match step {
-            Step::Set { name, kind, data } => run(
-                "reg",
-                &["add", KEY, "/v", name, "/t", kind, "/d", data, "/f"],
-            )
-            .map(|_| ()),
-            Step::Delete(name) => run("reg", &["delete", KEY, "/v", name, "/f"]).map(|_| ()),
+            Step::Set { name, kind, data } => {
+                let key = open_write_key()?;
+                let value_name = wide_nul(name);
+                let rc = match *kind {
+                    "REG_DWORD" => {
+                        let parsed = data
+                            .strip_prefix("0x")
+                            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                            .or_else(|| data.parse::<u32>().ok())
+                            .ok_or_else(|| format!("invalid REG_DWORD for {name}: {data}"))?;
+                        let bytes = parsed.to_le_bytes();
+                        unsafe {
+                            RegSetValueExW(
+                                key.0,
+                                value_name.as_ptr(),
+                                0,
+                                REG_DWORD,
+                                bytes.as_ptr(),
+                                bytes.len() as u32,
+                            )
+                        }
+                    }
+                    "REG_SZ" => {
+                        let words = wide_nul(data);
+                        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                        unsafe {
+                            RegSetValueExW(
+                                key.0,
+                                value_name.as_ptr(),
+                                0,
+                                REG_SZ,
+                                bytes.as_ptr(),
+                                bytes.len() as u32,
+                            )
+                        }
+                    }
+                    other => return Err(format!("unsupported registry value kind {other}")),
+                };
+                if rc != ERROR_SUCCESS {
+                    return Err(format!("RegSetValueExW {name}: win32 error {rc}"));
+                }
+                Ok(())
+            }
+            Step::Delete(name) => {
+                let key = open_write_key()?;
+                let value_name = wide_nul(name);
+                let rc = unsafe { RegDeleteValueW(key.0, value_name.as_ptr()) };
+                if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND {
+                    return Err(format!("RegDeleteValueW {name}: win32 error {rc}"));
+                }
+                Ok(())
+            }
             Step::Notify => {
                 refresh();
                 Ok(())

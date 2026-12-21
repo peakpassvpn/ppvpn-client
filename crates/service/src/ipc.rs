@@ -3,8 +3,6 @@
 //! enforced before an operation reaches the core manager.
 
 use crate::core::CORE;
-#[cfg(windows)]
-use crate::protocol::IPC_PIPE_NAME;
 use crate::protocol::{
     Command, ConnectPayload, CoreApiPayload, HandshakePayload, HandshakeResponse,
     InstallUpdatePayload, Request, Response, SessionRef, UpdateProfilePayload, VersionInfo,
@@ -361,6 +359,7 @@ fn handle_with(req: Request, caller: &Caller, stopping: bool) -> Result<Response
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 /// A client connection, as far as a watch needs it (see [`crate::watch`]).
+#[cfg(any(unix, test))]
 pub(crate) trait Connection: std::io::Read + std::io::Write {
     /// Prepares the connection for a watch and returns what forces it
     /// closed even while a write to it is blocked.
@@ -425,7 +424,7 @@ impl Connection for std::os::unix::net::UnixStream {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 impl Connection for std::fs::File {
     fn watch_closer(&self) -> Option<crate::watch::Closer> {
         use std::os::windows::io::AsRawHandle;
@@ -470,6 +469,7 @@ const WATCH_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// except `Watch`, which keeps the connection open (see [`serve_watch`]),
 /// and `InstallUpdate`, which needs it (see [`serve_install_update`]).
 /// Uses only `read_exact`, so it works however the client split its writes.
+#[cfg(any(unix, test))]
 fn serve_connection<S: Connection>(
     stream: &mut S,
     caller: &Caller,
@@ -507,6 +507,7 @@ fn serve_connection<S: Connection>(
     write_frame(stream, &resp)
 }
 
+#[cfg(any(unix, test))]
 fn write_frame<S: std::io::Write>(stream: &mut S, response: &Response) -> Result<()> {
     use anyhow::Context;
     let body = serde_json::to_vec(response)?;
@@ -523,6 +524,7 @@ fn write_frame<S: std::io::Write>(stream: &mut S, response: &Response) -> Result
 /// session's core stops, the service stops, or the client goes away. Holds
 /// neither `core` nor the hub while it waits or writes. Every frame is a
 /// [`Response`] with the request's id, signed with the session key.
+#[cfg(any(unix, test))]
 fn serve_watch<S: Connection>(
     stream: &mut S,
     req: Request,
@@ -601,6 +603,7 @@ fn serve_watch<S: Connection>(
 /// wait on that process is opened while the client still holds the
 /// connection, so a reused pid is never taken for it; a client gone before
 /// the answer gets nothing installed and nothing recorded.
+#[cfg(any(unix, test))]
 fn serve_install_update<S: Connection>(
     stream: &mut S,
     req: Request,
@@ -786,19 +789,37 @@ impl Drop for PipeHandle {
 /// [`PIPE_CLIENT_ACCESS`]). When `first_instance` is `true`, passes
 /// `FILE_FLAG_FIRST_PIPE_INSTANCE` so creation fails if another process has
 /// pre-created or still holds an instance of the same pipe name.
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 fn create_pipe_instance(
     pipe_name: &str,
     first_instance: bool,
 ) -> std::result::Result<PipeHandle, u32> {
-    create_pipe_instance_with_client_access(pipe_name, first_instance, PIPE_CLIENT_ACCESS)
+    create_pipe_instance_with_options(pipe_name, first_instance, PIPE_CLIENT_ACCESS, false)
 }
 
 #[cfg(windows)]
+pub(crate) fn create_overlapped_pipe_instance(
+    pipe_name: &str,
+    first_instance: bool,
+) -> std::result::Result<PipeHandle, u32> {
+    create_pipe_instance_with_options(pipe_name, first_instance, PIPE_CLIENT_ACCESS, true)
+}
+
+#[cfg(all(windows, test))]
 fn create_pipe_instance_with_client_access(
     pipe_name: &str,
     first_instance: bool,
     client_access: u32,
+) -> std::result::Result<PipeHandle, u32> {
+    create_pipe_instance_with_options(pipe_name, first_instance, client_access, false)
+}
+
+#[cfg(windows)]
+fn create_pipe_instance_with_options(
+    pipe_name: &str,
+    first_instance: bool,
+    client_access: u32,
+    overlapped: bool,
 ) -> std::result::Result<PipeHandle, u32> {
     use std::ffi::OsStr;
     use std::mem;
@@ -817,8 +838,9 @@ fn create_pipe_instance_with_client_access(
         SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
     };
     use winapi::um::winbase::{
-        LocalFree, FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, PIPE_READMODE_BYTE,
-        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        LocalFree, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+        PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
+        PIPE_WAIT,
     };
     use winapi::um::winnt::{
         DOMAIN_ALIAS_RID_ADMINS, GENERIC_ALL, PACL, PSID, SECURITY_AUTHENTICATED_USER_RID,
@@ -974,7 +996,8 @@ fn create_pipe_instance_with_client_access(
                 FILE_FLAG_FIRST_PIPE_INSTANCE
             } else {
                 0
-            };
+            }
+            | if overlapped { FILE_FLAG_OVERLAPPED } else { 0 };
         let handle = CreateNamedPipeW(
             wide.as_ptr(),
             open_mode,
@@ -996,166 +1019,12 @@ fn create_pipe_instance_with_client_access(
 }
 
 #[cfg(windows)]
-async fn acquire_first_pipe_instance() -> PipeHandle {
-    loop {
-        match create_pipe_instance(IPC_PIPE_NAME, true) {
-            Ok(pipe) => return pipe,
-            Err(err) => {
-                log::error!(
-                    "CreateNamedPipeW (first instance) on {IPC_PIPE_NAME} failed (win32 error {err}); \
-                     refusing to share an existing pipe instance, retrying in 200ms"
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            }
-        }
-    }
-}
+#[path = "windows_ipc.rs"]
+mod windows_ipc;
 
 #[cfg(windows)]
 pub async fn run_ipc_server() -> Result<()> {
-    use log::{error, info};
-    use std::fs::File;
-    use std::os::windows::io::FromRawHandle;
-    use std::ptr;
-    use tokio::task::spawn_blocking;
-    use winapi::shared::winerror::ERROR_PIPE_CONNECTED;
-    use winapi::um::errhandlingapi::GetLastError;
-    use winapi::um::namedpipeapi::ConnectNamedPipe;
-
-    // Claim the initial instance exclusively (`FILE_FLAG_FIRST_PIPE_INSTANCE`)
-    // and always create the successor listener before releasing the current
-    // handle so the kernel pipe object never drops to zero server instances.
-    let mut listening = acquire_first_pipe_instance().await;
-    info!("IPC server listening on {IPC_PIPE_NAME}");
-
-    loop {
-        let connect = unsafe { ConnectNamedPipe(listening.0, ptr::null_mut()) };
-        let last_err = unsafe { GetLastError() };
-
-        // Create the replacement listener while `listening` is still open.
-        let next_listening = match create_pipe_instance(IPC_PIPE_NAME, false) {
-            Ok(next) => Some(next),
-            Err(err) => {
-                error!("CreateNamedPipeW (next instance) failed: {err}");
-                None
-            }
-        };
-
-        let connected = listening;
-        if connect == 0 && last_err != ERROR_PIPE_CONNECTED {
-            error!("ConnectNamedPipe failed: {last_err}");
-            drop(connected);
-            listening = match next_listening {
-                Some(next) => next,
-                None => acquire_first_pipe_instance().await,
-            };
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            continue;
-        }
-
-        let caller = match validate_windows_client(connected.0) {
-            Ok(caller) => caller,
-            Err(error) => {
-                error!("reject named-pipe client: {error}");
-                drop(connected);
-                listening = match next_listening {
-                    Some(next) => next,
-                    None => acquire_first_pipe_instance().await,
-                };
-                continue;
-            }
-        };
-
-        let mut pipe = unsafe { File::from_raw_handle(connected.into_raw() as _) };
-        spawn_blocking(move || {
-            if let Err(error) = serve_connection(&mut pipe, &caller, None) {
-                error!(
-                    "IPC request from pid {} failed (protocol): {error:#}",
-                    caller.pid
-                );
-            }
-        });
-
-        listening = match next_listening {
-            Some(next) => next,
-            None => acquire_first_pipe_instance().await,
-        };
-    }
-}
-
-#[cfg(windows)]
-fn validate_windows_client(pipe_handle: winapi::shared::ntdef::HANDLE) -> Result<Caller> {
-    use anyhow::{anyhow, Context};
-    use std::path::PathBuf;
-    use winapi::um::handleapi::CloseHandle;
-    use winapi::um::processthreadsapi::{OpenProcess, ProcessIdToSessionId};
-    use winapi::um::winbase::{GetNamedPipeClientProcessId, QueryFullProcessImageNameW};
-    use winapi::um::winnt::PROCESS_QUERY_LIMITED_INFORMATION;
-
-    let mut process_id = 0u32;
-    if unsafe { GetNamedPipeClientProcessId(pipe_handle, &mut process_id) } == 0 || process_id == 0
-    {
-        return Err(anyhow!("CLIENT_PID_UNAVAILABLE"));
-    }
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id) };
-    if process.is_null() {
-        return Err(anyhow!("CLIENT_PROCESS_UNAVAILABLE"));
-    }
-    let mut session_id = 0u32;
-    let session_ok = unsafe { ProcessIdToSessionId(process_id, &mut session_id) } != 0;
-    let mut buffer = vec![0u16; 32_768];
-    let mut length = buffer.len() as u32;
-    let query_ok =
-        unsafe { QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut length) } != 0;
-    let user = windows_process_user(process);
-    unsafe { CloseHandle(process) };
-    if !session_ok || !query_ok || length == 0 {
-        return Err(anyhow!("CLIENT_IDENTITY_UNAVAILABLE"));
-    }
-
-    let image = PathBuf::from(String::from_utf16(&buffer[..length as usize])?);
-    let image_name = image
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if !matches!(image_name.as_str(), "ppvpn.exe" | "ppvpn-desktop.exe") {
-        return Err(anyhow!("CLIENT_IMAGE_NOT_ALLOWED"));
-    }
-    let image_parent = image
-        .parent()
-        .ok_or_else(|| anyhow!("CLIENT_IMAGE_DIRECTORY_INVALID"))?
-        .canonicalize()
-        .context("resolve client image directory")?;
-    let service_parent = std::env::current_exe()
-        .context("resolve service image")?
-        .parent()
-        .ok_or_else(|| anyhow!("SERVICE_IMAGE_DIRECTORY_INVALID"))?
-        .canonicalize()
-        .context("resolve service image directory")?;
-    if image_parent != service_parent {
-        return Err(anyhow!("CLIENT_IMAGE_OUTSIDE_INSTALL_DIRECTORY"));
-    }
-    if allow_unsigned_windows_client() {
-        // Temporary web-distribution mode: Program Files remains admin-write
-        // protected, and the client must still have the exact executable name,
-        // share the service install directory, connect locally, and complete
-        // the PID-bound short-lived HMAC session handshake.
-        static UNSIGNED_MODE_WARNING: std::sync::Once = std::sync::Once::new();
-        UNSIGNED_MODE_WARNING.call_once(|| {
-            log::warn!(
-                "Windows Authenticode enforcement is disabled at build time; \
-                 accepting the expected client only from the protected install directory"
-            );
-        });
-    } else {
-        verify_authenticode(&image)?;
-    }
-    log::debug!("accepted named-pipe client pid={process_id} session={session_id}");
-    Ok(Caller {
-        pid: process_id,
-        user,
-    })
+    windows_ipc::run_ipc_server().await
 }
 
 /// User SID (`S-1-5-...`) of an open Windows client process handle.
@@ -1499,16 +1368,16 @@ unsafe fn certificate_ekus(
     Ok(ekus)
 }
 
-/// Concurrent Unix IPC connections in validation or request handling. Watch
+/// Concurrent IPC connections in validation or request handling. Watch
 /// connections drop their admission permit once registered in `watch::HUB`
 /// (capped separately by `MAX_WATCHERS`), keeping slots free for short RPCs.
-#[cfg(unix)]
-const MAX_INFLIGHT_CONNECTIONS: usize = 64;
+#[cfg(any(unix, windows))]
+pub(crate) const MAX_INFLIGHT_CONNECTIONS: usize = 64;
 
-/// Bounds how long an accepted Unix socket may stall reading its request frame
-/// or writing its response, preventing idle peers from pinning worker threads.
-#[cfg(unix)]
-const REQUEST_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// Bounds how long an accepted IPC stream may stall reading its request frame
+/// or writing its response, preventing idle peers from pinning worker tasks.
+#[cfg(any(unix, windows))]
+pub(crate) const REQUEST_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[cfg(unix)]
 fn spawn_unix_connection<P, V>(
@@ -1660,24 +1529,41 @@ fn peer_macos_credentials(stream: &std::os::unix::net::UnixStream) -> Result<Mac
 }
 
 #[cfg(target_os = "macos")]
+static VERIFIED_MACOS_PEERS: Lazy<Mutex<HashMap<[u32; 8], std::time::Instant>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(target_os = "macos")]
+const MACOS_PEER_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[cfg(target_os = "macos")]
 fn validate_macos_peer(peer: &MacosPeer) -> Result<Caller> {
     use anyhow::anyhow;
 
-    // The audit token names the peer process itself (pid, pid version, and
-    // euid), so both signature verification and OS-user ownership bind to the
-    // kernel-authenticated peer captured at accept time.
+    // The audit token names the peer process instance itself (pid, pidversion,
+    // and euid), so both signature verification, caching, and OS-user ownership
+    // bind to the kernel-authenticated peer captured at accept time.
     let pid = peer.pid;
     let caller = Caller {
         pid: pid as u32,
         user: Some(peer.euid.to_string()),
     };
+    {
+        let now = std::time::Instant::now();
+        let mut cache = VERIFIED_MACOS_PEERS.lock();
+        cache.retain(|_, verified_at| {
+            now.saturating_duration_since(*verified_at) < MACOS_PEER_CACHE_TTL
+        });
+        if cache.contains_key(&peer.audit_token) {
+            return Ok(caller);
+        }
+    }
     let bytes: Vec<u8> = peer
         .audit_token
         .iter()
         .flat_map(|word| word.to_ne_bytes())
         .collect();
     let requirement = crate::macsign::client_requirement(crate::macsign::team_id())?;
-    match crate::macsign::check_process(&bytes, &requirement) {
+    let verified = match crate::macsign::check_process(&bytes, &requirement) {
         Ok(()) => Ok(caller),
         // A debug service also takes an ad-hoc signed debug app, from the
         // fixed paths only (macos_client_path_allowed).
@@ -1693,7 +1579,15 @@ fn validate_macos_peer(peer: &MacosPeer) -> Result<Caller> {
             Ok(path) => anyhow!("{error}:{path}"),
             Err(_) => error,
         }),
+    }?;
+    {
+        let mut cache = VERIFIED_MACOS_PEERS.lock();
+        if cache.len() >= 32 {
+            cache.clear();
+        }
+        cache.insert(peer.audit_token, std::time::Instant::now());
     }
+    Ok(verified)
 }
 
 #[cfg(target_os = "macos")]

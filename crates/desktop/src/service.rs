@@ -401,20 +401,22 @@ pub(crate) enum WatchEnd {
     Cancelled,
 }
 
-/// How often a blocked watch read checks for cancellation and silence.
+/// How often a blocked Unix watch read checks for cancellation and silence.
+#[cfg(unix)]
 const WATCH_POLL: Duration = Duration::from_millis(100);
 /// How long the service may take to answer a `Watch`.
-const WATCH_ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const WATCH_ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 /// Keepalive pause assumed when the answer names none.
-const WATCH_DEFAULT_KEEPALIVE_MS: u64 = 5_000;
+pub(super) const WATCH_DEFAULT_KEEPALIVE_MS: u64 = 5_000;
 
 /// Silence after which a watch is abandoned: three missed keepalives.
-fn watch_silence_limit(keepalive_ms: u64) -> Duration {
+pub(super) fn watch_silence_limit(keepalive_ms: u64) -> Duration {
     Duration::from_millis(keepalive_ms.clamp(100, 60_000).saturating_mul(3))
         + Duration::from_secs(1)
 }
 
 /// Reads that return `Ok(None)` when nothing arrived within a poll interval.
+#[cfg(unix)]
 trait PollRead {
     fn poll_read(&mut self, buf: &mut [u8]) -> std::io::Result<Option<usize>>;
 }
@@ -439,63 +441,8 @@ impl PollRead for std::os::unix::net::UnixStream {
     }
 }
 
-/// A named pipe read only when `PeekNamedPipe` reports data, so the reader
-/// never blocks and notices cancellation.
-#[cfg(windows)]
-struct PolledPipe(std::fs::File);
-
-#[cfg(windows)]
-impl PollRead for PolledPipe {
-    fn poll_read(&mut self, buf: &mut [u8]) -> std::io::Result<Option<usize>> {
-        use std::io::Read;
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
-        const ERROR_BROKEN_PIPE: i32 = 109;
-        const ERROR_PIPE_NOT_CONNECTED: i32 = 233;
-        let mut available = 0u32;
-        // SAFETY: a valid pipe handle; only the byte count is written.
-        let peeked = unsafe {
-            PeekNamedPipe(
-                self.0.as_raw_handle() as _,
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null_mut(),
-                &mut available,
-                std::ptr::null_mut(),
-            )
-        };
-        if peeked == 0 {
-            let error = std::io::Error::last_os_error();
-            return match error.raw_os_error() {
-                // The service closed its end: EOF.
-                Some(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED) => Ok(Some(0)),
-                _ => Err(error),
-            };
-        }
-        if available == 0 {
-            std::thread::sleep(WATCH_POLL);
-            return Ok(None);
-        }
-        let wanted = buf.len().min(available as usize);
-        match self.0.read(&mut buf[..wanted]) {
-            Ok(read) => Ok(Some(read)),
-            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(Some(0)),
-            Err(error) => Err(error),
-        }
-    }
-}
-
-#[cfg(windows)]
-impl std::io::Write for PolledPipe {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.write(buf)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.0.flush()
-    }
-}
-
-/// One frame of a watch connection.
+/// One frame of a Unix watch connection.
+#[cfg(unix)]
 enum Polled {
     Frame(Vec<u8>),
     /// Closed; `clean`: before any byte of a frame.
@@ -506,6 +453,7 @@ enum Polled {
     Cancelled,
 }
 
+#[cfg(unix)]
 fn fill<R: PollRead>(
     reader: &mut R,
     buf: &mut [u8],
@@ -528,6 +476,7 @@ fn fill<R: PollRead>(
 }
 
 /// Reads one `[u32 BE length][body]` frame before `deadline`.
+#[cfg(unix)]
 fn poll_frame<R: PollRead>(
     reader: &mut R,
     cancel: &AtomicBool,
@@ -555,7 +504,11 @@ fn poll_frame<R: PollRead>(
 }
 
 /// A frame's verified `data` (request id and signature checked).
-fn watch_data(frame: &[u8], request_id: &str, key: &[u8]) -> Result<Value, ServiceError> {
+pub(super) fn watch_data(
+    frame: &[u8],
+    request_id: &str,
+    key: &[u8],
+) -> Result<Value, ServiceError> {
     let response: Response = serde_json::from_slice(frame)
         .map_err(|error| ServiceError::Protocol(format!("parse watch frame: {error}")))?;
     verify_response(response, request_id, key)
@@ -563,6 +516,7 @@ fn watch_data(frame: &[u8], request_id: &str, key: &[u8]) -> Result<Value, Servi
 
 /// Sends a `Watch` request on `stream` and follows the connection until it
 /// ends. Blocking; returns within [`WATCH_POLL`] of `cancel` being set.
+#[cfg(unix)]
 fn run_watch<S: PollRead + std::io::Write>(
     stream: &mut S,
     body: &[u8],
@@ -644,30 +598,17 @@ fn blocking_watch(
     run_watch(&mut stream, body, request_id, key, cancel)
 }
 
-#[cfg(windows)]
-fn blocking_watch(
-    endpoint: &str,
-    body: &[u8],
-    request_id: &str,
-    key: &[u8],
-    cancel: &AtomicBool,
-) -> WatchEnd {
-    match open_pipe(endpoint) {
-        Ok(pipe) => run_watch(&mut PolledPipe(pipe), body, request_id, key, cancel),
-        Err(error @ ServiceError::Rejected(_)) => WatchEnd::Refused(error),
-        Err(error) => WatchEnd::Lost(error.detail()),
-    }
-}
-
 #[cfg(not(any(unix, windows)))]
 fn blocking_watch(_: &str, _: &[u8], _: &str, _: &[u8], _: &AtomicBool) -> WatchEnd {
     WatchEnd::Unsupported
 }
 
 /// Sets the flag when dropped: the watching future was dropped (its task
-/// aborted), so the blocking reader stops and closes the connection.
+/// aborted), so the blocking Unix reader stops and closes the connection.
+#[cfg(not(windows))]
 struct CancelOnDrop(Arc<AtomicBool>);
 
+#[cfg(not(windows))]
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.0.store(true, Ordering::SeqCst);
@@ -754,6 +695,9 @@ struct IpcAuth {
 pub(crate) struct ServiceClient {
     endpoint: String,
     auth: Mutex<Option<IpcAuth>>,
+    /// Coalesces concurrent `Handshake` calls when the cached token is absent
+    /// or entering its 15 s renewal window (`#1019`).
+    handshake_lock: tokio::sync::Mutex<()>,
     /// `allowed_rule_set_hosts` sent with every Connect / UpdateProfile.
     rule_set_hosts: Vec<String>,
 }
@@ -769,6 +713,7 @@ impl ServiceClient {
         Self {
             endpoint: endpoint.into(),
             auth: Mutex::new(None),
+            handshake_lock: tokio::sync::Mutex::new(()),
             rule_set_hosts: Vec::new(),
         }
     }
@@ -797,6 +742,10 @@ impl ServiceClient {
     }
 
     async fn ipc_auth(&self) -> Result<IpcAuth, ServiceError> {
+        if let Some(auth) = self.cached_auth() {
+            return Ok(auth);
+        }
+        let _guard = self.handshake_lock.lock().await;
         if let Some(auth) = self.cached_auth() {
             return Ok(auth);
         }
@@ -1208,15 +1157,20 @@ impl ServiceApi for ServiceClient {
                     Ok(body) => body,
                     Err(error) => return WatchEnd::Abandoned(format!("encode request: {error}")),
                 };
-                let cancel = Arc::new(AtomicBool::new(false));
-                let _cancel_on_drop = CancelOnDrop(cancel.clone());
-                let endpoint = self.endpoint.clone();
-                let key = auth.key;
-                let end = tokio::task::spawn_blocking(move || {
-                    blocking_watch(&endpoint, &body, &request.id, &key, &cancel)
-                })
-                .await
-                .unwrap_or_else(|error| WatchEnd::Abandoned(format!("watch task: {error}")));
+                #[cfg(windows)]
+                let end = async_pipe::watch(&self.endpoint, &body, &request.id, &key).await;
+                #[cfg(not(windows))]
+                let end = {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let _cancel_on_drop = CancelOnDrop(cancel.clone());
+                    let endpoint = self.endpoint.clone();
+                    let key = auth.key;
+                    tokio::task::spawn_blocking(move || {
+                        blocking_watch(&endpoint, &body, &request.id, &key, &cancel)
+                    })
+                    .await
+                    .unwrap_or_else(|error| WatchEnd::Abandoned(format!("watch task: {error}")))
+                };
                 match end {
                     WatchEnd::Refused(ServiceError::Failed(error))
                         if error == "AUTH_SESSION_INVALID" && attempt == 0 =>
@@ -1309,8 +1263,8 @@ const _: () = {
 
 /// Opens a named pipe, retrying while every server instance is busy, and
 /// verifies that the kernel pipe object is owned by `SYSTEM` or `Administrators`.
-#[cfg(windows)]
-fn open_pipe(name: &str) -> Result<std::fs::File, ServiceError> {
+#[cfg(all(windows, test))]
+pub(super) fn open_pipe(name: &str) -> Result<std::fs::File, ServiceError> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
@@ -1486,7 +1440,7 @@ mod tests {
         assert_eq!(last.finished_at_ms, 1_700_000_000_000);
     }
 
-    fn sign_response(mut response: Response, key: &[u8]) -> Response {
+    pub(super) fn sign_response(mut response: Response, key: &[u8]) -> Response {
         response.signature = String::new();
         let canonical = serde_json::to_string(&response).unwrap();
         response.signature = sign_with(key, &canonical).unwrap();
@@ -2073,6 +2027,91 @@ mod tests {
             assert!(dropped.elapsed() < Duration::from_secs(2), "still open");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_calls_coalesce_into_a_single_handshake() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!(
+            "ph-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("s.sock").to_string_lossy().to_string();
+        let listener = UnixListener::bind(&socket).unwrap();
+        let handshakes = Arc::new(AtomicUsize::new(0));
+        let hs_counter = handshakes.clone();
+        std::thread::spawn(move || {
+            let key = vec![9u8; 32];
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let hs = hs_counter.clone();
+                let key = key.clone();
+                std::thread::spawn(move || {
+                    let mut length = [0u8; 4];
+                    if stream.read_exact(&mut length).is_err() {
+                        return;
+                    }
+                    let mut body = vec![0u8; u32::from_be_bytes(length) as usize];
+                    if stream.read_exact(&mut body).is_err() {
+                        return;
+                    }
+                    let request: Value = serde_json::from_slice(&body).unwrap();
+                    let id = request["id"].as_str().unwrap().to_string();
+                    let response = match request["command"].as_str() {
+                        Some("Handshake") => {
+                            hs.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(60));
+                            Response {
+                                id,
+                                success: true,
+                                data: Some(serde_json::json!({
+                                    "auth_token": "tok-1",
+                                    "auth_key": hex::encode(&key),
+                                    "expires_at": now_epoch() + 120,
+                                })),
+                                error: None,
+                                signature: String::new(),
+                            }
+                        }
+                        Some("GetVersion") => sign_response(
+                            Response {
+                                id,
+                                success: true,
+                                data: Some(serde_json::json!({
+                                    "service": "PPVPN Service",
+                                    "version": "0.8.2",
+                                })),
+                                error: None,
+                                signature: String::new(),
+                            },
+                            &key,
+                        ),
+                        other => panic!("unexpected command: {other:?}"),
+                    };
+                    let bytes = serde_json::to_vec(&response).unwrap();
+                    let _ = stream.write_all(&(bytes.len() as u32).to_be_bytes());
+                    let _ = stream.write_all(&bytes);
+                });
+            }
+        });
+
+        let client = Arc::new(ServiceClient::new(socket));
+        let mut tasks = Vec::new();
+        for _ in 0..12 {
+            let client = client.clone();
+            tasks.push(tokio::spawn(async move { client.get_version().await }));
+        }
+        for task in tasks {
+            let info = task.await.unwrap().unwrap();
+            assert_eq!(info.version, "0.8.2");
+        }
+        assert_eq!(handshakes.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

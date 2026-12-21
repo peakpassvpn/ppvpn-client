@@ -477,6 +477,7 @@ pub(crate) fn display_competitor(report: &ConflictReport) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 /// Reads processes, interfaces and the internet route of this machine.
+#[cfg(test)]
 pub(crate) fn gather() -> Inputs {
     let mut processes = processes();
     // Stable order (the process table is a hash map).
@@ -492,9 +493,59 @@ pub(crate) fn gather() -> Inputs {
     }
 }
 
-/// Runs detection on this machine (blocking).
+/// Runs detection on this machine (blocking). Checks lightweight network
+/// signals first so normal connects without any foreign tunnel/fake-IP signal
+/// avoid scanning every process on the system (`ProcessesToUpdate::All`).
 pub(crate) fn detect_now() -> ConflictReport {
-    evaluate(&gather())
+    let (interfaces, route_interface, default_routes, resolvers) = os::network();
+    let has_network_signal = {
+        let probe = Inputs {
+            processes: Vec::new(),
+            interfaces: interfaces.clone(),
+            route_interface: route_interface.clone(),
+            default_routes: default_routes.clone(),
+            resolvers: resolvers.clone(),
+            own_pid: std::process::id(),
+        };
+        let quick = evaluate(&probe);
+        !quick.fake_ip_interfaces.is_empty()
+            || quick.foreign_default_route.is_some()
+            || !quick.fake_ip_dns.is_empty()
+    };
+    let mut processes = if has_network_signal {
+        processes()
+    } else {
+        Vec::new()
+    };
+    processes.sort_by_key(|process| process.pid);
+    evaluate(&Inputs {
+        processes,
+        interfaces,
+        route_interface,
+        default_routes,
+        resolvers,
+        own_pid: std::process::id(),
+    })
+}
+
+fn process_by_pid(target_pid: u32) -> Option<ProcessInfo> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let pid = Pid::from_u32(target_pid);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::new().with_exe(UpdateKind::OnlyIfNotSet),
+    );
+    let process = system.process(pid)?;
+    Some(ProcessInfo {
+        pid: target_pid,
+        name: process.name().to_string_lossy().into_owned(),
+        exe: process
+            .exe()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    })
 }
 
 fn processes() -> Vec<ProcessInfo> {
@@ -524,15 +575,10 @@ fn processes() -> Vec<ProcessInfo> {
 #[cfg(any(target_os = "macos", windows))]
 const PROBE_DESTINATION: &str = "1.1.1.1";
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(target_os = "macos")]
 fn command_output(program: &str, args: &[&str]) -> Option<String> {
     let mut command = std::process::Command::new(program);
     command.args(args);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
     let output = command.output().ok()?;
     output
         .status
@@ -941,12 +987,11 @@ mod os {
 /// known app (best effort; `None` when it cannot be told).
 pub(crate) fn loopback_listener(port: u16) -> Option<String> {
     let pid = listener_pid(port)?;
-    let processes = processes();
-    let process = processes.iter().find(|process| process.pid == pid)?;
+    let process = process_by_pid(pid)?;
     Some(
-        classify(process)
+        classify(&process)
             .map(|known| known.label.to_string())
-            .unwrap_or_else(|| process.name.clone()),
+            .unwrap_or_else(|| process.name),
     )
 }
 
@@ -963,16 +1008,75 @@ fn listener_pid(port: u16) -> Option<u32> {
 
 #[cfg(windows)]
 fn listener_pid(port: u16) -> Option<u32> {
-    let script = format!(
-        "(Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1).OwningProcess"
-    );
-    command_output(
-        "powershell",
-        &["-NoProfile", "-NonInteractive", "-Command", &script],
-    )?
-    .trim()
-    .parse()
-    .ok()
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCP6TABLE_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
+        TCP_TABLE_OWNER_PID_LISTENER,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+    let wanted_be = u32::from(port.to_be());
+
+    // Query IPv4 and IPv6 listener tables directly via IP Helper (<0.5 ms, zero
+    // PowerShell subprocess cold-start).
+    unsafe {
+        let mut size: u32 = 4096;
+        for _ in 0..3 {
+            let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+            let rc = GetExtendedTcpTable(
+                buf.as_mut_ptr().cast(),
+                &mut size,
+                0,
+                u32::from(AF_INET),
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            );
+            if rc == NO_ERROR {
+                let table = &*(buf.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>());
+                let rows =
+                    std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+                if let Some(row) = rows
+                    .iter()
+                    .find(|row| (row.dwLocalPort & 0xFFFF) == wanted_be && row.dwOwningPid != 0)
+                {
+                    return Some(row.dwOwningPid);
+                }
+                break;
+            }
+            if rc != ERROR_INSUFFICIENT_BUFFER {
+                break;
+            }
+        }
+
+        let mut size6: u32 = 4096;
+        for _ in 0..3 {
+            let mut buf = vec![0u64; (size6 as usize).div_ceil(8)];
+            let rc = GetExtendedTcpTable(
+                buf.as_mut_ptr().cast(),
+                &mut size6,
+                0,
+                u32::from(AF_INET6),
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            );
+            if rc == NO_ERROR {
+                let table = &*(buf.as_ptr().cast::<MIB_TCP6TABLE_OWNER_PID>());
+                let rows =
+                    std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+                if let Some(row) = rows
+                    .iter()
+                    .find(|row| (row.dwLocalPort & 0xFFFF) == wanted_be && row.dwOwningPid != 0)
+                {
+                    return Some(row.dwOwningPid);
+                }
+                break;
+            }
+            if rc != ERROR_INSUFFICIENT_BUFFER {
+                break;
+            }
+        }
+    }
+    None
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
