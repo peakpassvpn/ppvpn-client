@@ -151,12 +151,13 @@ class TunnelServiceTest {
 
             // Idle changes while STATE_OFF must not touch TunnelHost.
             shadowPower.setIsDeviceIdleMode(true)
-            service.sendBroadcast(Intent(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED))
+            drain()
+            shadowPower.setIsDeviceIdleMode(false)
             drain()
             assertEquals(0, TunnelHost.sleeps)
             assertEquals(0, TunnelHost.wakes)
 
-            // Once STATE_ON, entering and leaving Doze call sleep() and wake().
+            // Once STATE_ON, entering and leaving Doze call sleep() and wake() once per transition.
             worker.submit { setField(service, "state", TunnelService.STATE_ON) }.get(5, TimeUnit.SECONDS)
             shadowPower.setIsDeviceIdleMode(true)
             service.sendBroadcast(Intent(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED))

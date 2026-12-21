@@ -62,6 +62,8 @@ class TunnelService : VpnService() {
     private var network: NetworkWatch? = null
     // Worker-owned. A queued native exit must not stop a newer tunnel.
     private var generation = 0L
+    // Worker-owned. Tracks whether TunnelHost is currently in Doze sleep.
+    private var deviceIdle = false
 
     private val query = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) = publish()
@@ -72,7 +74,8 @@ class TunnelService : VpnService() {
             if (intent.action != PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED) return
             val sleeping = getSystemService(PowerManager::class.java)?.isDeviceIdleMode == true
             run {
-                if (state == STATE_ON) {
+                if (state == STATE_ON && sleeping != deviceIdle) {
+                    deviceIdle = sleeping
                     if (sleeping) TunnelHost.sleep() else TunnelHost.wake()
                 }
             }
@@ -167,6 +170,7 @@ class TunnelService : VpnService() {
             return
         }
         generation += 1
+        deviceIdle = false
         set(STATE_CONNECTING)
         val failure = try {
             open()
@@ -258,6 +262,7 @@ class TunnelService : VpnService() {
      */
     private fun shutDown() {
         generation += 1
+        deviceIdle = false
         network?.stop()
         network = null
         TunnelHost.stop()
