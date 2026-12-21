@@ -3,9 +3,11 @@
 //! enforced before an operation reaches the core manager.
 
 use crate::core::CORE;
+#[cfg(any(unix, test))]
+use crate::protocol::InstallUpdatePayload;
 use crate::protocol::{
-    Command, ConnectPayload, CoreApiPayload, HandshakePayload, HandshakeResponse,
-    InstallUpdatePayload, Request, Response, SessionRef, UpdateProfilePayload, VersionInfo,
+    Command, ConnectPayload, CoreApiPayload, HandshakePayload, HandshakeResponse, Request,
+    Response, SessionRef, UpdateProfilePayload, VersionInfo,
 };
 use anyhow::Result;
 use once_cell::sync::Lazy;

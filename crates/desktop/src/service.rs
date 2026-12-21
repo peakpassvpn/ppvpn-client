@@ -11,9 +11,14 @@
 //! Installing and uninstalling the service is platform work and lives in
 //! [`crate::PlatformHooks`]; this module only talks to a running service.
 
+#[cfg(any(not(windows), test))]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(any(not(windows), test))]
+use std::sync::Arc;
+use std::sync::Mutex;
+#[cfg(any(not(windows), test))]
+use std::time::Instant;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
@@ -1158,7 +1163,7 @@ impl ServiceApi for ServiceClient {
                     Err(error) => return WatchEnd::Abandoned(format!("encode request: {error}")),
                 };
                 #[cfg(windows)]
-                let end = async_pipe::watch(&self.endpoint, &body, &request.id, &key).await;
+                let end = async_pipe::watch(&self.endpoint, &body, &request.id, &auth.key).await;
                 #[cfg(not(windows))]
                 let end = {
                     let cancel = Arc::new(AtomicBool::new(false));

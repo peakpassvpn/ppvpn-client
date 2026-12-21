@@ -17,7 +17,7 @@
 //!   calling synchronous `FlushFileBuffers`.
 
 use std::collections::HashMap;
-use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
@@ -423,13 +423,15 @@ async fn serve_windows_watch(
     let closer: crate::watch::Closer = Box::new(move || {
         let _ = close_tx.send(true);
     });
-    let registration = match CORE
-        .lock()
-        .watch(&session, caller.user.as_deref(), Some(closer))
-    {
+    let registered = {
+        CORE.lock()
+            .watch(&session, caller.user.as_deref(), Some(closer))
+            .map_err(|error| error.to_string())
+    };
+    let registration = match registered {
         Ok(reg) => reg,
         Err(error) => {
-            let response = signed_error(req.id, error.to_string(), &auth.key)?;
+            let response = signed_error(req.id, error, &auth.key)?;
             let _ = write_timed_frame(&mut pipe.0, &response, REQUEST_IO_TIMEOUT).await;
             drain_until_client_closes(&mut pipe.0).await;
             return Ok(());
@@ -552,9 +554,14 @@ async fn serve_windows_install_update(
                 return Ok(());
             }
         };
-    let raw_handle = pipe.0.as_raw_handle() as winapi::shared::ntdef::HANDLE;
-    let client = crate::update::client_of_pipe(raw_handle);
-    if !pipe_connected(raw_handle) {
+    let (client, connected) = {
+        let raw_handle = pipe.0.as_raw_handle() as winapi::shared::ntdef::HANDLE;
+        (
+            crate::update::client_of_pipe(raw_handle),
+            pipe_connected(raw_handle),
+        )
+    };
+    if !connected {
         staged.discard("the client went away");
         return Ok(());
     }
