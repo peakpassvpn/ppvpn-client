@@ -37,15 +37,15 @@ class PhoneMe extends StatelessWidget {
     valueListenable: app.snapshot,
     builder: (context, snapshot, _) {
       final s = S.current;
-      return ListView(
-        padding: phoneScrollPadding(context),
+      final tablet = MobileLayoutScope.isTabletOf(context);
+      final accountCard = ValueListenableBuilder(
+        valueListenable: app.teamSession,
+        builder: (_, session, _) =>
+            _AccountCard(key: ValueKey(session), app: app, snapshot: snapshot),
+      );
+      final thisDeviceSection = Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // Cancel old presses even if a logout and same-name login are
-          // coalesced into an identical snapshot.
-          ValueListenableBuilder(
-            valueListenable: app.teamSession,
-            builder: (_, session, _) => _AccountCard(key: ValueKey(session), app: app, snapshot: snapshot),
-          ),
           PhoneCaption(text: s('thisDevice')),
           PhoneCard(
             inset: 58,
@@ -53,11 +53,16 @@ class PhoneMe extends StatelessWidget {
               _Row(
                 icon: AppIcons.split,
                 title: s('routing'),
-                value: snapshot.routingMode == rust.UiRoutingMode.rules ? s('rules') : s('global'),
+                value: snapshot.routingMode == rust.UiRoutingMode.rules
+                    ? s('rules')
+                    : s('global'),
                 onPress: () => pushPhoneChoice<rust.UiRoutingMode>(
                   context,
                   title: s('routing'),
-                  options: [(rust.UiRoutingMode.rules, s('rules')), (rust.UiRoutingMode.global, s('global'))],
+                  options: [
+                    (rust.UiRoutingMode.rules, s('rules')),
+                    (rust.UiRoutingMode.global, s('global')),
+                  ],
                   value: snapshot.routingMode,
                   onChanged: (mode) => unawaited(app.setRoutingMode(mode)),
                 ),
@@ -66,7 +71,14 @@ class PhoneMe extends StatelessWidget {
                 icon: AppIcons.list,
                 title: s('logs'),
                 onPress: () => unawaited(
-                  pushPhonePage<void>(context, PhoneScaffold(title: s('logs'), back: true, child: const LogsPage())),
+                  pushPhonePage<void>(
+                    context,
+                    PhoneScaffold(
+                      title: s('logs'),
+                      back: true,
+                      child: const LogsPage(),
+                    ),
+                  ),
                 ),
               ),
               ValueListenableBuilder(
@@ -133,7 +145,10 @@ class PhoneMe extends StatelessWidget {
                       back: true,
                       child: const SingleChildScrollView(
                         padding: EdgeInsets.fromLTRB(16, 8, 16, 24),
-                        child: DiagnosticsView(),
+                        child: TabletContentBox(
+                          maxWidth: 720,
+                          child: DiagnosticsView(),
+                        ),
                       ),
                     ),
                   ),
@@ -141,6 +156,11 @@ class PhoneMe extends StatelessWidget {
               ),
             ],
           ),
+        ],
+      );
+      final accountHelpSection = Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
           PhoneCaption(text: s('accountHelp'), trailing: s('openInWeb')),
           PhoneCard(
             inset: 58,
@@ -173,7 +193,12 @@ class PhoneMe extends StatelessWidget {
                 onPress: () => _open('/account/delete'),
               ),
               if (externalPurchases)
-                _Row(icon: AppIcons.info, title: s('about'), web: true, onPress: () => _open('')),
+                _Row(
+                  icon: AppIcons.info,
+                  title: s('about'),
+                  web: true,
+                  onPress: () => _open(''),
+                ),
               if (Updates.installs)
                 _Row(
                   icon: AppIcons.download,
@@ -191,17 +216,71 @@ class PhoneMe extends StatelessWidget {
                 ),
             ],
           ),
-          const SizedBox(height: 18),
-          _SignOut(onPress: () => unawaited(confirmSignOut(context, app))),
-          if (Settings.version.isNotEmpty)
-            Padding(
+        ],
+      );
+      final signOut = _SignOut(onPress: () => unawaited(confirmSignOut(context, app)));
+      final version = Settings.version.isNotEmpty
+          ? Padding(
               padding: const EdgeInsets.only(top: 14),
               child: Text(
                 '${s('app')} ${Settings.version}',
                 textAlign: TextAlign.center,
-                style: Tokens.of(context).monoText(11, color: Tokens.of(context).t3, height: 16),
+                style: Tokens.of(context).monoText(
+                  11,
+                  color: Tokens.of(context).t3,
+                  height: 16,
+                ),
               ),
+            )
+          : null;
+      return ListView(
+        padding: phoneScrollPadding(context),
+        children: [
+          TabletContentBox(
+            child: LayoutBuilder(
+              builder: (context, box) {
+                if (tablet && box.maxWidth >= Tokens.tabletTwoColumnMinWidth) {
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      accountCard,
+                      const SizedBox(height: 6),
+                      Row(
+                        key: const ValueKey('tablet-me-two-column'),
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Expanded(child: thisDeviceSection),
+                          const SizedBox(width: 16),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                accountHelpSection,
+                                const SizedBox(height: 18),
+                                signOut,
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                      ?version,
+                    ],
+                  );
+                }
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    accountCard,
+                    thisDeviceSection,
+                    accountHelpSection,
+                    const SizedBox(height: 18),
+                    signOut,
+                    ?version,
+                  ],
+                );
+              },
             ),
+          ),
         ],
       );
     },
@@ -392,7 +471,12 @@ class _AccountCard extends StatelessWidget {
               }
               return ListView(
                 padding: phoneScrollPadding(context),
-                children: [_TeamChoices(app: app, teams: teams, current: current)],
+                children: [
+                  TabletContentBox(
+                    maxWidth: 640,
+                    child: _TeamChoices(app: app, teams: teams, current: current),
+                  ),
+                ],
               );
             },
           ),

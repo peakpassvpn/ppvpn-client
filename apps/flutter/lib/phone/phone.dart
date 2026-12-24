@@ -29,8 +29,60 @@ import 'nodes.dart';
 import 'native_chrome.dart';
 import 'overview.dart';
 import 'sign_in.dart';
+import 'tablet_sidebar.dart';
 
-enum _Tab { overview, nodes, me }
+/// Top-level mobile destinations. The first three indices (0, 1, 2) match the
+/// compact bottom tab bar and iOS NativeChrome tab order.
+enum PhoneTab { overview, nodes, me, messages }
+
+/// Communicates whether [PhoneShell] is currently presenting its wide tablet
+/// sidebar layout (`>= Tokens.tabletBreakpoint`) or the compact phone layout.
+class MobileLayoutScope extends InheritedWidget {
+  const MobileLayoutScope({
+    super.key,
+    required this.isTablet,
+    required super.child,
+  });
+
+  final bool isTablet;
+
+  static bool isTabletOf(BuildContext context) =>
+      context
+          .dependOnInheritedWidgetOfExactType<MobileLayoutScope>()
+          ?.isTablet ??
+      false;
+
+  @override
+  bool updateShouldNotify(MobileLayoutScope oldWidget) =>
+      oldWidget.isTablet != isTablet;
+}
+
+/// Centers content within [maxWidth] when displayed in tablet or wide mode.
+class TabletContentBox extends StatelessWidget {
+  const TabletContentBox({
+    super.key,
+    required this.child,
+    this.maxWidth = Tokens.tabletContentMaxWidth,
+  });
+
+  final Widget child;
+  final double maxWidth;
+
+  @override
+  Widget build(BuildContext context) {
+    final wide =
+        MobileLayoutScope.isTabletOf(context) ||
+        MediaQuery.sizeOf(context).width >= Tokens.tabletBreakpoint;
+    if (!wide) return child;
+    return Align(
+      alignment: Alignment.topCenter,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: maxWidth),
+        child: child,
+      ),
+    );
+  }
+}
 
 class PhoneShell extends StatefulWidget {
   const PhoneShell({super.key, required this.app});
@@ -43,11 +95,24 @@ class PhoneShell extends StatefulWidget {
 
 class _PhoneShellState extends State<PhoneShell> {
   // The screenshot mode's page (sample.dart): 节点, or 我的 for settings.
-  _Tab _tab = switch (samplePage) {
-    'nodes' => _Tab.nodes,
-    'settings' => _Tab.me,
-    _ => _Tab.overview,
+  PhoneTab _tab = switch (samplePage) {
+    'nodes' => PhoneTab.nodes,
+    'settings' => PhoneTab.me,
+    _ => PhoneTab.overview,
   };
+  PhoneTab _lastCompactTab = switch (samplePage) {
+    'nodes' => PhoneTab.nodes,
+    'settings' => PhoneTab.me,
+    _ => PhoneTab.overview,
+  };
+  bool _isTablet = false;
+
+  void _selectTab(PhoneTab tab) {
+    setState(() {
+      _tab = tab;
+      if (tab != PhoneTab.messages) _lastCompactTab = tab;
+    });
+  }
 
   @override
   void initState() {
@@ -57,7 +122,13 @@ class _PhoneShellState extends State<PhoneShell> {
     if (samplePage case 'messages' || 'logs') {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
-        if (samplePage == 'messages') return openMessages(context, widget.app);
+        if (samplePage == 'messages') {
+          if (_isTablet) {
+            _selectTab(PhoneTab.messages);
+            return;
+          }
+          return openMessages(context, widget.app);
+        }
         final title = S.current('logs');
         unawaited(
           pushPhonePage<void>(
@@ -84,82 +155,131 @@ class _PhoneShellState extends State<PhoneShell> {
       return;
     switch (request.page) {
       case WindowPage.messages:
-        openMessages(context, widget.app);
+        if (_isTablet) {
+          _selectTab(PhoneTab.messages);
+        } else {
+          openMessages(context, widget.app);
+        }
       case WindowPage.settings:
-        setState(() => _tab = _Tab.me);
+        _selectTab(PhoneTab.me);
     }
   }
 
   @override
-  Widget build(BuildContext context) => ValueListenableBuilder(
-    valueListenable: widget.app.snapshot,
-    builder: (context, snapshot, _) {
-      final app = widget.app;
-      if (snapshot.auth == rust.UiAuth.restoring)
-        return const RestoringSession();
-      if (snapshot.auth != rust.UiAuth.signedIn) {
-        return MediaQuery.withClampedTextScaling(
-          maxScaleFactor: Tokens.phoneTextMax,
-          child: PhoneSignIn(app: app),
-        );
-      }
-      final s = S.current;
-      final session = app.messages.session.value;
-      final bell = PhoneBell(
-        unread: snapshot.unread,
-        onPress: () {
-          if (session == app.messages.session.value) openMessages(context, app);
-        },
-      );
-      final page = switch (_tab) {
-        _Tab.overview => PhoneOverview(
-          app: app,
-          bell: bell,
-          onNodes: () => setState(() => _tab = _Tab.nodes),
-        ),
-        // A replacement account can arrive without an intervening sign-in
-        // screen. Keep search text and region filters within this session.
-        _Tab.nodes => PhoneNodes(key: ValueKey(session), app: app),
-        _Tab.me => PhoneScaffold(
-          title: s('me'),
-          trailing: bell,
-          child: PhoneMe(app: app),
-        ),
-      };
-      final media = MediaQuery.of(context);
-      return MediaQuery.withClampedTextScaling(
-        maxScaleFactor: Tokens.phoneTextMax,
-        child: Stack(
-          children: [
-            // The pages scroll under the translucent tab bar: their bottom
-            // padding includes it.
-            Positioned.fill(
-              child: MediaQuery(
-                data: media.copyWith(
-                  padding: media.padding.copyWith(
-                    bottom: media.padding.bottom + Tokens.phoneTabBar,
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, box) {
+      final isTablet = box.maxWidth >= Tokens.tabletBreakpoint;
+      _isTablet = isTablet;
+      return ValueListenableBuilder(
+        valueListenable: widget.app.snapshot,
+        builder: (context, snapshot, _) {
+          final app = widget.app;
+          if (snapshot.auth == rust.UiAuth.restoring)
+            return const RestoringSession();
+          if (snapshot.auth != rust.UiAuth.signedIn) {
+            return MobileLayoutScope(
+              isTablet: isTablet,
+              child: MediaQuery.withClampedTextScaling(
+                maxScaleFactor: Tokens.phoneTextMax,
+                child: PhoneSignIn(app: app),
+              ),
+            );
+          }
+          final s = S.current;
+          final session = app.messages.session.value;
+          final bell = isTablet
+              ? null
+              : PhoneBell(
+                  unread: snapshot.unread,
+                  onPress: () {
+                    if (session == app.messages.session.value)
+                      openMessages(context, app);
+                  },
+                );
+          final activeTab = isTablet
+              ? _tab
+              : (_tab == PhoneTab.messages ? _lastCompactTab : _tab);
+          final page = switch (activeTab) {
+            PhoneTab.overview => PhoneOverview(
+              app: app,
+              bell: bell,
+              onNodes: () => _selectTab(PhoneTab.nodes),
+            ),
+            // A replacement account can arrive without an intervening sign-in
+            // screen. Keep search text and region filters within this session.
+            PhoneTab.nodes => PhoneNodes(key: ValueKey(session), app: app),
+            PhoneTab.messages => PhoneScaffold(
+              title: s('msgCenter'),
+              child: PhoneMessagesPage(key: ValueKey(session), app: app),
+            ),
+            PhoneTab.me => PhoneScaffold(
+              title: s('me'),
+              trailing: bell,
+              child: PhoneMe(app: app),
+            ),
+          };
+          if (isTablet) {
+            return MobileLayoutScope(
+              isTablet: true,
+              child: MediaQuery.withClampedTextScaling(
+                maxScaleFactor: Tokens.phoneTextMax,
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    TabletSidebar(
+                      app: app,
+                      snapshot: snapshot,
+                      tab: activeTab,
+                      onTab: _selectTab,
+                    ),
+                    Expanded(
+                      child: MediaQuery.removePadding(
+                        context: context,
+                        removeLeft: true,
+                        child: _TabSwitch(tab: activeTab, child: page),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          }
+          final media = MediaQuery.of(context);
+          return MobileLayoutScope(
+            isTablet: false,
+            child: MediaQuery.withClampedTextScaling(
+              maxScaleFactor: Tokens.phoneTextMax,
+              child: Stack(
+                children: [
+                  // The pages scroll under the translucent tab bar: their bottom
+                  // padding includes it.
+                  Positioned.fill(
+                    child: MediaQuery(
+                      data: media.copyWith(
+                        padding: media.padding.copyWith(
+                          bottom: media.padding.bottom + Tokens.phoneTabBar,
+                        ),
+                      ),
+                      // The cap inside: this MediaQuery is built from the one above.
+                      child: MediaQuery.withClampedTextScaling(
+                        maxScaleFactor: Tokens.phoneTextMax,
+                        child: _TabSwitch(tab: activeTab, child: page),
+                      ),
+                    ),
                   ),
-                ),
-                // The cap inside: this MediaQuery is built from the one above.
-                child: MediaQuery.withClampedTextScaling(
-                  maxScaleFactor: Tokens.phoneTextMax,
-                  child: _TabSwitch(tab: _tab, child: page),
-                ),
+                  Positioned(
+                    left: 0,
+                    right: 0,
+                    bottom: 0,
+                    child: MediaQuery.withNoTextScaling(
+                      child: _TabBar(tab: activeTab, onTab: _selectTab),
+                    ),
+                  ),
+                ],
               ),
             ),
-            Positioned(
-              left: 0,
-              right: 0,
-              bottom: 0,
-              child: MediaQuery.withNoTextScaling(
-                child: _TabBar(
-                  tab: _tab,
-                  onTab: (tab) => setState(() => _tab = tab),
-                ),
-              ),
-            ),
-          ],
-        ),
+          );
+        },
       );
     },
   );
@@ -171,7 +291,7 @@ class _PhoneShellState extends State<PhoneShell> {
 class _TabSwitch extends StatelessWidget {
   const _TabSwitch({required this.tab, required this.child});
 
-  final _Tab tab;
+  final PhoneTab tab;
   final Widget child;
 
   @override
@@ -203,8 +323,8 @@ class _TabSwitch extends StatelessWidget {
 class _TabBar extends StatelessWidget {
   const _TabBar({required this.tab, required this.onTab});
 
-  final _Tab tab;
-  final ValueChanged<_Tab> onTab;
+  final PhoneTab tab;
+  final ValueChanged<PhoneTab> onTab;
 
   @override
   Widget build(BuildContext context) => RouteChrome(builder: _buildChrome);
@@ -212,7 +332,8 @@ class _TabBar extends StatelessWidget {
   Widget _buildChrome(BuildContext context, bool settled) {
     final t = Tokens.of(context);
     final s = S.current;
-    final bottom = MediaQuery.paddingOf(context).bottom;
+    final pad = MediaQuery.paddingOf(context);
+    final bottom = pad.bottom;
     if (NativeChrome.enabled) {
       return SizedBox(
         height: Tokens.phoneTabBar + bottom,
@@ -229,13 +350,13 @@ class _TabBar extends StatelessWidget {
           onAction: (action) {
             if (!action.startsWith('tab:')) return;
             final index = int.tryParse(action.substring(4));
-            if (index != null && index >= 0 && index < _Tab.values.length)
-              onTab(_Tab.values[index]);
+            if (index != null && index >= 0 && index < 3)
+              onTab(PhoneTab.values[index]);
           },
         ),
       );
     }
-    Widget item(_Tab value, String label) {
+    Widget item(PhoneTab value, String label) {
       final on = value == tab;
       final color = on ? t.accent : t.t3;
       return Expanded(
@@ -279,16 +400,21 @@ class _TabBar extends StatelessWidget {
         filter: ImageFilter.blur(sigmaX: 24, sigmaY: 24),
         child: Container(
           height: Tokens.phoneTabBar + bottom,
-          padding: EdgeInsets.only(bottom: bottom, left: 8, right: 8),
+          padding: EdgeInsets.fromLTRB(
+            8 + pad.left,
+            0,
+            8 + pad.right,
+            bottom,
+          ),
           decoration: BoxDecoration(
             color: t.phoneBarFill,
             border: Border(top: BorderSide(color: t.phoneBarLine, width: 0.5)),
           ),
           child: Row(
             children: [
-              item(_Tab.overview, s('overview')),
-              item(_Tab.nodes, s('nodes')),
-              item(_Tab.me, s('me')),
+              item(PhoneTab.overview, s('overview')),
+              item(PhoneTab.nodes, s('nodes')),
+              item(PhoneTab.me, s('me')),
             ],
           ),
         ),
@@ -352,11 +478,13 @@ class PhoneScaffold extends StatelessWidget {
 
   Widget _buildChrome(BuildContext context, bool settled) {
     final t = Tokens.of(context);
-    final top = MediaQuery.paddingOf(context).top;
+    final pad = MediaQuery.paddingOf(context);
+    final top = pad.top;
+    final tabletPane = MobileLayoutScope.isTabletOf(context) && !back;
     final bell = trailing is PhoneBell ? trailing as PhoneBell : null;
     final supportsActions =
         trailing == null || bell != null || nativeActions != null;
-    if (NativeChrome.enabled && supportsActions) {
+    if (NativeChrome.enabled && supportsActions && !tabletPane) {
       final s = S.current;
       final actions =
           nativeActions ??
@@ -424,7 +552,7 @@ class PhoneScaffold extends StatelessWidget {
         ),
       );
     }
-    final Widget heading = brand
+    final Widget heading = brand && !tabletPane
         ? Row(
             children: [
               const BrandMark(size: 28),
@@ -457,13 +585,18 @@ class PhoneScaffold extends StatelessWidget {
           Container(
             height:
                 top +
-                (NativeChrome.enabled && supportsActions
+                (NativeChrome.enabled && supportsActions && !tabletPane
                     ? (back || brand ? 44 : 96)
                     : Tokens.phoneTopBar),
             padding: EdgeInsets.fromLTRB(
-              back ? 4 : Tokens.phoneBarStart,
+              pad.left +
+                  (back
+                      ? 4
+                      : tabletPane
+                      ? Tokens.tabletPadding
+                      : Tokens.phoneBarStart),
               top,
-              Tokens.phoneBarEnd,
+              pad.right + (tabletPane ? Tokens.tabletPadding : Tokens.phoneBarEnd),
               0,
             ),
             child: MediaQuery.withClampedTextScaling(
@@ -474,7 +607,7 @@ class PhoneScaffold extends StatelessWidget {
                   Expanded(
                     child: Semantics(
                       header: true,
-                      label: brand ? title : null,
+                      label: brand && !tabletPane ? title : null,
                       child: heading,
                     ),
                   ),
@@ -568,14 +701,21 @@ class _TransitionTabs extends StatelessWidget {
   }
 }
 
-/// The scroll padding of a phone page: the page padding, and at the bottom
-/// the safe area (with the tab bar, PhoneShell) as well.
-EdgeInsets phoneScrollPadding(BuildContext context) => EdgeInsets.fromLTRB(
-  Tokens.phonePadding,
-  4,
-  Tokens.phonePadding,
-  Tokens.phonePadding + MediaQuery.paddingOf(context).bottom,
-);
+/// The scroll padding of a phone or tablet page: horizontal margin plus
+/// horizontal safe areas, and at the bottom the safe area (with the tab bar
+/// in compact PhoneShell).
+EdgeInsets phoneScrollPadding(BuildContext context) {
+  final pad = MediaQuery.paddingOf(context);
+  final horizontal = MobileLayoutScope.isTabletOf(context)
+      ? Tokens.tabletPadding
+      : Tokens.phonePadding;
+  return EdgeInsets.fromLTRB(
+    horizontal + pad.left,
+    4,
+    horizontal + pad.right,
+    horizontal + pad.bottom,
+  );
+}
 
 /// A pushed page's back control (44, the chevron in the accent colour).
 class PhoneBack extends StatelessWidget {
@@ -769,36 +909,45 @@ void pushPhoneChoice<T>(
           return ListView(
             padding: phoneScrollPadding(context),
             children: [
-              PhoneCard(
-                children: [
-                  for (final (option, text) in options)
-                    Pressable(
-                      radius: 0,
-                      selected: option == value,
-                      label: text,
-                      onPress: () {
-                        onChanged(option);
-                        unawaited(Navigator.of(context).maybePop());
-                      },
-                      builder: (context, pressed) => Container(
-                        color: pressed ? t.phonePress : null,
-                        constraints: const BoxConstraints(
-                          minHeight: Tokens.phoneRow,
-                        ),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 16,
-                          vertical: 8,
-                        ),
-                        child: Row(
-                          children: [
-                            Expanded(child: Text(text, style: t.phoneRowTitle)),
-                            if (option == value)
-                              Icon(AppIcons.check, size: 18, color: t.accent),
-                          ],
+              TabletContentBox(
+                maxWidth: 640,
+                child: PhoneCard(
+                  children: [
+                    for (final (option, text) in options)
+                      Pressable(
+                        radius: 0,
+                        selected: option == value,
+                        label: text,
+                        onPress: () {
+                          onChanged(option);
+                          unawaited(Navigator.of(context).maybePop());
+                        },
+                        builder: (context, pressed) => Container(
+                          color: pressed ? t.phonePress : null,
+                          constraints: const BoxConstraints(
+                            minHeight: Tokens.phoneRow,
+                          ),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 16,
+                            vertical: 8,
+                          ),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Text(text, style: t.phoneRowTitle),
+                              ),
+                              if (option == value)
+                                Icon(
+                                  AppIcons.check,
+                                  size: 18,
+                                  color: t.accent,
+                                ),
+                            ],
+                          ),
                         ),
                       ),
-                    ),
-                ],
+                  ],
+                ),
               ),
             ],
           );
