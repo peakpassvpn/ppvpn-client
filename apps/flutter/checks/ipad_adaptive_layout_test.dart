@@ -241,7 +241,8 @@ void main() {
         find.byKey(const ValueKey('tablet-messages-split')),
         findsOneWidget,
       );
-      expect(find.text(firstMessage.content), findsOneWidget);
+      // Both the left list preview and the right detail pane display the message.
+      expect(find.text(firstMessage.content), findsNWidgets(2));
 
       // Me uses two-column layout.
       await tester.tap(find.byKey(const ValueKey('tablet-nav-me')));
@@ -255,6 +256,8 @@ void main() {
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
+      NativeChrome.enabled = false;
+      debugDefaultTargetPlatformOverride = null;
     },
   );
 
@@ -372,6 +375,8 @@ void main() {
 
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
+      NativeChrome.enabled = false;
+      debugDefaultTargetPlatformOverride = null;
     },
   );
 }
