@@ -176,10 +176,12 @@ final class PPVPNPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
       sheet.addAction(UIAlertAction(title: index == selected ? "✓ " + label : label, style: .default) { _ in result(index) })
     }
     sheet.addAction(UIAlertAction(title: args["cancel"] as? String, style: .cancel) { _ in result(nil) })
-    // UIAlertController uses a popover on iPad; provide a valid source anchor.
+    // UIAlertController uses a popover on iPad; anchor safely inside the view
+    // without an arrow so rotation or Split View cannot trigger a popover crash.
     if let popover = sheet.popoverPresentationController {
       popover.sourceView = top.view
-      popover.sourceRect = CGRect(x: top.view.bounds.midX, y: top.view.bounds.maxY - top.view.safeAreaInsets.bottom, width: 1, height: 1)
+      popover.sourceRect = CGRect(x: top.view.bounds.midX, y: top.view.bounds.midY, width: 1, height: 1)
+      popover.permittedArrowDirections = []
     }
     top.present(sheet, animated: true)
   }
@@ -189,13 +191,20 @@ final class PPVPNPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
     guard ["http", "https"].contains(url.scheme?.lowercased() ?? ""), let top = Self.topController() else {
       return UIApplication.shared.open(url) { ok in result(ok) }
     }
-    browser?.dismiss(animated: false)
+    let presenter = (top === browser ? browser?.presentingViewController : top) ?? top
     let page = SFSafariViewController(url: url)
     page.dismissButtonStyle = .close
     // A sheet, the app showing above it (the canvas's 手机 · 登录：授权页).
     page.modalPresentationStyle = .pageSheet
-    top.present(page, animated: true)
-    browser = page
+    let presentPage = {
+      presenter.present(page, animated: true)
+      self.browser = page
+    }
+    if let existing = browser, existing.presentingViewController != nil {
+      existing.dismiss(animated: false, completion: presentPage)
+    } else {
+      presentPage()
+    }
     result(true)
   }
 
@@ -237,10 +246,12 @@ final class PPVPNPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
 
   /// The controller on top of the app's key window, to present over.
   private static func topController() -> UIViewController? {
-    let window = UIApplication.shared.connectedScenes
-      .compactMap { $0 as? UIWindowScene }
+    let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+    let window = scenes
+      .filter { $0.activationState == .foregroundActive }
       .flatMap(\.windows)
       .first(where: \.isKeyWindow)
+      ?? scenes.flatMap(\.windows).first(where: \.isKeyWindow)
     var top = window?.rootViewController
     while let presented = top?.presentedViewController { top = presented }
     return top

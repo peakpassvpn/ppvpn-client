@@ -133,6 +133,9 @@ class _PhoneNodesState extends State<PhoneNodes> {
                     (node.exitRegion ?? '').toLowerCase().contains(query)))
               node,
         ];
+        final tablet = MobileLayoutScope.isTabletOf(context);
+        final pad = MediaQuery.paddingOf(context);
+        final hPad = tablet ? Tokens.tabletPadding : Tokens.phonePadding;
         final padding = phoneScrollPadding(context);
         final keyboard = MediaQuery.viewInsetsOf(context).bottom;
         // Keep every node in its original region and position.
@@ -149,28 +152,34 @@ class _PhoneNodesState extends State<PhoneNodes> {
           children: [
             MediaQuery.withClampedTextScaling(
               maxScaleFactor: Tokens.phoneChromeTextMax,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(
-                      Tokens.phonePadding,
-                      4,
-                      Tokens.phonePadding,
-                      12,
+              child: TabletContentBox(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Padding(
+                      padding: EdgeInsets.fromLTRB(
+                        hPad + pad.left,
+                        4,
+                        hPad + pad.right,
+                        12,
+                      ),
+                      child: _SearchField(
+                        controller: _search,
+                        onChanged: (_) => setState(() {}),
+                      ),
                     ),
-                    child: _SearchField(
-                      controller: _search,
-                      onChanged: (_) => setState(() {}),
-                    ),
-                  ),
-                  if (regions.length > 1)
-                    _RegionChips(
-                      regions: regions,
-                      selected: _region,
-                      onSelect: (region) => setState(() => _region = region),
-                    ),
-                ],
+                    if (regions.length > 1)
+                      _RegionChips(
+                        regions: regions,
+                        selected: _region,
+                        horizontalPadding: EdgeInsets.only(
+                          left: hPad + pad.left,
+                          right: hPad + pad.right,
+                        ),
+                        onSelect: (region) => setState(() => _region = region),
+                      ),
+                  ],
+                ),
               ),
             ),
             Expanded(
@@ -220,31 +229,108 @@ class _PhoneNodesState extends State<PhoneNodes> {
                                 onLongPress: () =>
                                     openNodeLines(context, app, node),
                               );
-                              return SliverList.list(
-                                children: [
-                                  for (final MapEntry(key: region, value: nodes)
-                                      in groups.entries) ...[
-                                    PhoneCaption(
-                                      text: region.isEmpty
-                                          ? s('allRegions')
-                                          : region,
-                                      trailing: s('nodesCount', {
-                                        'n': '${counts[region]}',
-                                      }),
-                                    ),
-                                    PhoneCard(
-                                      inset: 56,
-                                      children: [
-                                        for (final (i, node) in nodes.indexed)
-                                          rowOf(
-                                            node,
-                                            first: i == 0,
-                                            last: i == nodes.length - 1,
+                              return SliverLayoutBuilder(
+                                builder: (context, constraints) {
+                                  final usableWidth = math.min(
+                                    constraints.crossAxisExtent,
+                                    Tokens.tabletContentMaxWidth,
+                                  );
+                                  final twoColumns =
+                                      tablet && usableWidth >= 700;
+                                  return SliverList.list(
+                                    children: [
+                                      for (final MapEntry(
+                                            key: region,
+                                            value: regionNodes,
+                                          )
+                                          in groups.entries) ...[
+                                        TabletContentBox(
+                                          child: PhoneCaption(
+                                            text: region.isEmpty
+                                                ? s('allRegions')
+                                                : region,
+                                            trailing: s('nodesCount', {
+                                              'n': '${counts[region]}',
+                                            }),
+                                          ),
+                                        ),
+                                        if (twoColumns)
+                                          TabletContentBox(
+                                            child: Column(
+                                              key: ValueKey(
+                                                'tablet-nodes-grid-$region',
+                                              ),
+                                              crossAxisAlignment:
+                                                  CrossAxisAlignment.stretch,
+                                              children: [
+                                                for (
+                                                  var i = 0;
+                                                  i < regionNodes.length;
+                                                  i += 2
+                                                ) ...[
+                                                  if (i > 0)
+                                                    const SizedBox(height: 10),
+                                                  Row(
+                                                    crossAxisAlignment:
+                                                        CrossAxisAlignment
+                                                            .start,
+                                                    children: [
+                                                      Expanded(
+                                                        child: PhoneCard(
+                                                          children: [
+                                                            rowOf(
+                                                              regionNodes[i],
+                                                              first: true,
+                                                              last: true,
+                                                            ),
+                                                          ],
+                                                        ),
+                                                      ),
+                                                      const SizedBox(width: 12),
+                                                      Expanded(
+                                                        child:
+                                                            i + 1 <
+                                                                regionNodes
+                                                                    .length
+                                                            ? PhoneCard(
+                                                                children: [
+                                                                  rowOf(
+                                                                    regionNodes[i +
+                                                                        1],
+                                                                    first: true,
+                                                                    last: true,
+                                                                  ),
+                                                                ],
+                                                              )
+                                                            : const SizedBox.shrink(),
+                                                      ),
+                                                    ],
+                                                  ),
+                                                ],
+                                              ],
+                                            ),
+                                          )
+                                        else
+                                          TabletContentBox(
+                                            child: PhoneCard(
+                                              inset: 56,
+                                              children: [
+                                                for (final (i, node)
+                                                    in regionNodes.indexed)
+                                                  rowOf(
+                                                    node,
+                                                    first: i == 0,
+                                                    last:
+                                                        i ==
+                                                        regionNodes.length - 1,
+                                                  ),
+                                              ],
+                                            ),
                                           ),
                                       ],
-                                    ),
-                                  ],
-                                ],
+                                    ],
+                                  );
+                                },
                               );
                             },
                           ),
@@ -463,11 +549,15 @@ class _RegionChips extends StatelessWidget {
     required this.regions,
     required this.selected,
     required this.onSelect,
+    this.horizontalPadding = const EdgeInsets.symmetric(
+      horizontal: Tokens.phonePadding,
+    ),
   });
 
   final List<String> regions;
   final String? selected;
   final ValueChanged<String?> onSelect;
+  final EdgeInsets horizontalPadding;
 
   @override
   Widget build(BuildContext context) {
@@ -511,7 +601,7 @@ class _RegionChips extends StatelessWidget {
       height: Tokens.phoneControl,
       child: ListView(
         scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: Tokens.phonePadding),
+        padding: horizontalPadding,
         children: [
           for (final (i, region) in <String?>[null, ...regions].indexed) ...[
             if (i > 0) const SizedBox(width: 8),

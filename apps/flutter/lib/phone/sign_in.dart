@@ -9,6 +9,7 @@
 import '../icons.dart';
 
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_svg/flutter_svg.dart';
@@ -35,89 +36,208 @@ class PhoneSignIn extends StatelessWidget {
     final t = Tokens.of(context);
     final s = S.current;
     const white = Color(0xFFFFFFFF);
-    final top = MediaQuery.paddingOf(context).top;
-    final bottom = MediaQuery.paddingOf(context).bottom;
-    // The brand, then the panel filling the rest of the screen, or
-    // scrolling when the text is large (SliverFillRemaining).
-    return ColoredBox(
-      color: t.card,
-      child: CustomScrollView(
-        slivers: [
-          SliverToBoxAdapter(
-            child: Container(
-              decoration: const BoxDecoration(gradient: Tokens.brandGradient),
-              child: Stack(
-                children: [
-                  Positioned(
-                    left: 0,
-                    right: 0,
-                    bottom: 0,
-                    child: ExcludeSemantics(
-                      child: SvgPicture.string(_mountains, height: 210, fit: BoxFit.cover),
-                    ),
-                  ),
-                  // The panel's rounded top, rising 28 over the brand (a
-                  // viewport paints its earlier slivers on top, so the
-                  // panel itself cannot reach up here).
-                  Positioned(
-                    left: 0,
-                    right: 0,
-                    bottom: 0,
-                    height: 28,
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: t.card,
-                        borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
+    final pad = MediaQuery.paddingOf(context);
+    final top = pad.top;
+    final bottom = pad.bottom;
+    return LayoutBuilder(
+      builder: (context, box) {
+        final wide =
+            MobileLayoutScope.isTabletOf(context) ||
+            box.maxWidth >= Tokens.tabletBreakpoint;
+        if (wide) {
+          final brandWidth = math.min(420.0, math.max(300.0, box.maxWidth * 0.42));
+          return ColoredBox(
+            key: const ValueKey('tablet-sign-in'),
+            color: t.card,
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Container(
+                  width: brandWidth,
+                  decoration: const BoxDecoration(gradient: Tokens.brandGradient),
+                  child: Stack(
+                    children: [
+                      Positioned(
+                        left: 0,
+                        right: 0,
+                        bottom: 0,
+                        child: ExcludeSemantics(
+                          child: SvgPicture.string(
+                            _mountains,
+                            height: 210,
+                            fit: BoxFit.cover,
+                          ),
+                        ),
                       ),
-                    ),
-                  ),
-                  Padding(
-                    padding: EdgeInsets.fromLTRB(24, top + 40, 24, 120),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
+                      Padding(
+                        padding: EdgeInsets.fromLTRB(
+                          pad.left + 32,
+                          top + 48,
+                          32,
+                          bottom + 48,
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const BrandMark(size: 48, onBrand: true),
-                            const SizedBox(width: 12),
+                            Row(
+                              children: [
+                                const BrandMark(size: 48, onBrand: true),
+                                const SizedBox(width: 12),
+                                Flexible(
+                                  child: Text(
+                                    s('app'),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: t.phoneTitle.copyWith(
+                                      fontSize: 22,
+                                      height: 28 / 22,
+                                      color: white,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 40),
+                            Semantics(
+                              header: true,
+                              child: Text(
+                                s('signInTitle'),
+                                style: t.phoneTitle.copyWith(color: white),
+                              ),
+                            ),
+                            const SizedBox(height: 12),
                             Text(
-                              s('app'),
-                              style: t.phoneTitle.copyWith(fontSize: 22, height: 28 / 22, color: white),
+                              s('phoneSignInLine'),
+                              style: t.phoneBody.copyWith(
+                                fontSize: 15,
+                                color: const Color(0xCCFFFFFF),
+                              ),
                             ),
                           ],
                         ),
-                        const SizedBox(height: 36),
-                        Semantics(
-                          header: true,
-                          child: Text(s('signInTitle'), style: t.phoneTitle.copyWith(color: white)),
-                        ),
-                        const SizedBox(height: 10),
-                        ConstrainedBox(
-                          constraints: const BoxConstraints(maxWidth: 300),
-                          child: Text(
-                            s('phoneSignInLine'),
-                            style: t.phoneBody.copyWith(fontSize: 15, color: const Color(0xCCFFFFFF)),
+                      ),
+                    ],
+                  ),
+                ),
+                Expanded(
+                  child: CustomScrollView(
+                    slivers: [
+                      SliverFillRemaining(
+                        hasScrollBody: false,
+                        child: Padding(
+                          padding: EdgeInsets.fromLTRB(
+                            32,
+                            top + 48,
+                            pad.right + 32,
+                            bottom + 16,
+                          ),
+                          child: Center(
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 420),
+                              child: ValueListenableBuilder(
+                                valueListenable: app.snapshot,
+                                builder: (context, snapshot, _) =>
+                                    _Panel(app: app, snapshot: snapshot),
+                              ),
+                            ),
                           ),
                         ),
-                      ],
-                    ),
+                      ),
+                    ],
                   ),
-                ],
-              ),
+                ),
+              ],
             ),
-          ),
-          SliverFillRemaining(
-            hasScrollBody: false,
-            child: Padding(
-              padding: EdgeInsets.fromLTRB(Tokens.phonePadding, 0, Tokens.phonePadding, bottom + 6),
-              child: ValueListenableBuilder(
-                valueListenable: app.snapshot,
-                builder: (context, snapshot, _) => _Panel(app: app, snapshot: snapshot),
+          );
+        }
+        // The brand, then the panel filling the rest of the screen, or
+        // scrolling when the text is large (SliverFillRemaining).
+        return ColoredBox(
+          color: t.card,
+          child: CustomScrollView(
+            slivers: [
+              SliverToBoxAdapter(
+                child: Container(
+                  decoration: const BoxDecoration(gradient: Tokens.brandGradient),
+                  child: Stack(
+                    children: [
+                      Positioned(
+                        left: 0,
+                        right: 0,
+                        bottom: 0,
+                        child: ExcludeSemantics(
+                          child: SvgPicture.string(_mountains, height: 210, fit: BoxFit.cover),
+                        ),
+                      ),
+                      // The panel's rounded top, rising 28 over the brand (a
+                      // viewport paints its earlier slivers on top, so the
+                      // panel itself cannot reach up here).
+                      Positioned(
+                        left: 0,
+                        right: 0,
+                        bottom: 0,
+                        height: 28,
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            color: t.card,
+                            borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
+                          ),
+                        ),
+                      ),
+                      Padding(
+                        padding: EdgeInsets.fromLTRB(pad.left + 24, top + 40, pad.right + 24, 120),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                const BrandMark(size: 48, onBrand: true),
+                                const SizedBox(width: 12),
+                                Text(
+                                  s('app'),
+                                  style: t.phoneTitle.copyWith(fontSize: 22, height: 28 / 22, color: white),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 36),
+                            Semantics(
+                              header: true,
+                              child: Text(s('signInTitle'), style: t.phoneTitle.copyWith(color: white)),
+                            ),
+                            const SizedBox(height: 10),
+                            ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 300),
+                              child: Text(
+                                s('phoneSignInLine'),
+                                style: t.phoneBody.copyWith(fontSize: 15, color: const Color(0xCCFFFFFF)),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               ),
-            ),
+              SliverFillRemaining(
+                hasScrollBody: false,
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(
+                    Tokens.phonePadding + pad.left,
+                    0,
+                    Tokens.phonePadding + pad.right,
+                    bottom + 6,
+                  ),
+                  child: ValueListenableBuilder(
+                    valueListenable: app.snapshot,
+                    builder: (context, snapshot, _) => _Panel(app: app, snapshot: snapshot),
+                  ),
+                ),
+              ),
+            ],
           ),
-        ],
-      ),
+        );
+      },
     );
   }
 

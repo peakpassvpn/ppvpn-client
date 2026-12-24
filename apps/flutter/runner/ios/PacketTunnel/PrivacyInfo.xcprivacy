@@ -3,8 +3,8 @@
 <!-- Privacy manifest (#535). No tracking. Required-reason APIs our Rust
      code reaches: file timestamps (the rule sets' cache age, inside the
      container) and the system's uptime clock (Rust's Instant, elapsed time
-     within the app). Collected data types are declared with the App Store
-     privacy answers. -->
+     within the app). The PacketTunnel extension does not persist or upload
+     user identity data; app-level collected data is declared by Runner. -->
 <plist version="1.0">
 <dict>
 	<key>NSPrivacyTracking</key>

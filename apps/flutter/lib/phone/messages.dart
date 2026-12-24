@@ -27,6 +27,9 @@ class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
   MessagesState get messages => widget.app.messages;
   late final int _session;
   int _navigation = 0;
+  bool _isSplit = false;
+  int? _selectedId;
+  rust.UiMessage? _selectedReadOnly;
 
   @override
   void initState() {
@@ -64,6 +67,13 @@ class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
     if (ModalRoute.of(context)?.isCurrent == false) return;
     _navigation++;
     if (!readOnly) unawaited(messages.setRead(message, true));
+    if (_isSplit) {
+      setState(() {
+        _selectedId = message.id;
+        _selectedReadOnly = readOnly ? message : null;
+      });
+      return;
+    }
     unawaited(
       pushPhonePage<void>(
         context,
@@ -78,189 +88,279 @@ class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
   }
 
   @override
-  Widget build(BuildContext context) => ValueListenableBuilder(
-    valueListenable: messages.view,
-    builder: (context, view, _) {
-      final t = Tokens.of(context);
-      final s = S.current;
-      return NotificationListener<ScrollNotification>(
-        onNotification: (event) {
-          if (event.metrics.extentAfter < 240) unawaited(messages.loadMore());
-          return false;
-        },
-        child: CustomScrollView(
-          physics: const AlwaysScrollableScrollPhysics(
-            parent: BouncingScrollPhysics(),
-          ),
-          slivers: [
-            CupertinoSliverRefreshControl(onRefresh: messages.reload),
-            SliverPadding(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-              sliver: _inboxHeader(
-                ValueListenableBuilder(
-                  valueListenable: widget.app.snapshot,
-                  builder: (context, snapshot, _) {
-                    final unread = widget.app.fixed
-                        ? view.items.where((m) => !m.read).length
-                        : snapshot.unread;
-                    return Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            unread > 0
-                                ? s('unreadShort', {'n': '$unread'})
-                                : s('allRead'),
-                            style: t.phoneNote,
-                          ),
-                        ),
-                        Button(
-                          kind: ButtonKind.text,
-                          height: 44,
-                          label: s('markAllRead'),
-                          onPress: unread > 0 && view.loaded
-                              ? () => unawaited(messages.markAllRead())
-                              : null,
-                        ),
-                      ],
-                    );
-                  },
-                ),
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, box) {
+      final tablet = MobileLayoutScope.isTabletOf(context);
+      final isSplit = tablet && box.maxWidth >= 680;
+      _isSplit = isSplit;
+      return ValueListenableBuilder(
+        valueListenable: messages.view,
+        builder: (context, view, _) {
+          final t = Tokens.of(context);
+          final s = S.current;
+          final pad = MediaQuery.paddingOf(context);
+          final hPad = isSplit
+              ? Tokens.phonePadding
+              : (tablet ? Tokens.tabletPadding : Tokens.phonePadding);
+          final leftInset = isSplit ? hPad : hPad + pad.left;
+          final rightInset = isSplit ? hPad : hPad + pad.right;
+          final list = NotificationListener<ScrollNotification>(
+            onNotification: (event) {
+              if (event.metrics.extentAfter < 240) {
+                unawaited(messages.loadMore());
+              }
+              return false;
+            },
+            child: CustomScrollView(
+              physics: const AlwaysScrollableScrollPhysics(
+                parent: BouncingScrollPhysics(),
               ),
-            ),
-            if (view.failed)
-              SliverToBoxAdapter(
-                child: Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: Button(
-                    kind: ButtonKind.secondary,
-                    label: s('retry'),
-                    onPress: () => unawaited(messages.retry()),
-                  ),
-                ),
-              ),
-            if (!view.loaded && !view.failed)
-              SliverFillRemaining(
-                hasScrollBody: false,
-                child: Center(child: Spinner(size: 24, color: t.accent)),
-              )
-            else if (view.items.isEmpty)
-              SliverFillRemaining(
-                hasScrollBody: false,
-                child: Center(child: Text(s('allRead'), style: t.phoneNote)),
-              )
-            else
-              SliverPadding(
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-                sliver: SliverList.builder(
-                  itemCount: view.items.length,
-                  itemBuilder: (context, index) {
-                    final message = view.items[index];
-                    return Padding(
-                      padding: const EdgeInsets.only(bottom: 8),
-                      child: Pressable(
-                        key: ValueKey(message.id),
-                        label: message.title,
-                        onPress: () => _open(message),
-                        radius: Tokens.phoneCardRadius,
-                        builder: (context, pressed) => Container(
-                          decoration: t.phoneCardDecoration(
-                            color: pressed ? t.sunk : t.card,
-                          ),
-                          padding: const EdgeInsets.all(14),
-                          child: Row(
-                            crossAxisAlignment: CrossAxisAlignment.start,
+              slivers: [
+                CupertinoSliverRefreshControl(onRefresh: messages.reload),
+                SliverPadding(
+                  padding: EdgeInsets.fromLTRB(leftInset, 8, rightInset, 12),
+                  sliver: _inboxHeader(
+                    TabletContentBox(
+                      maxWidth: isSplit ? double.infinity : 760,
+                      child: ValueListenableBuilder(
+                        valueListenable: widget.app.snapshot,
+                        builder: (context, snapshot, _) {
+                          final unread = widget.app.fixed
+                              ? view.items.where((m) => !m.read).length
+                              : snapshot.unread;
+                          return Row(
                             children: [
-                              Container(
-                                width: 36,
-                                height: 36,
-                                decoration: BoxDecoration(
-                                  color: t.accentSoft,
-                                  borderRadius: BorderRadius.circular(11),
-                                ),
-                                child: Icon(
-                                  message.category ==
-                                          rust.UiMessageCategory.announcement
-                                      ? AppIcons.megaphone
-                                      : AppIcons.inbox,
-                                  size: 20,
-                                  color: t.accent,
+                              Expanded(
+                                child: Text(
+                                  unread > 0
+                                      ? s('unreadShort', {'n': '$unread'})
+                                      : s('allRead'),
+                                  style: t.phoneNote,
                                 ),
                               ),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: Column(
+                              Button(
+                                kind: ButtonKind.text,
+                                height: 44,
+                                label: s('markAllRead'),
+                                onPress: unread > 0 && view.loaded
+                                    ? () => unawaited(messages.markAllRead())
+                                    : null,
+                              ),
+                            ],
+                          );
+                        },
+                      ),
+                    ),
+                  ),
+                ),
+                if (view.failed)
+                  SliverToBoxAdapter(
+                    child: Padding(
+                      padding: EdgeInsets.fromLTRB(
+                        leftInset,
+                        16,
+                        rightInset,
+                        16,
+                      ),
+                      child: TabletContentBox(
+                        maxWidth: isSplit ? double.infinity : 760,
+                        child: Button(
+                          kind: ButtonKind.secondary,
+                          label: s('retry'),
+                          onPress: () => unawaited(messages.retry()),
+                        ),
+                      ),
+                    ),
+                  ),
+                if (!view.loaded && !view.failed)
+                  SliverFillRemaining(
+                    hasScrollBody: false,
+                    child: Center(child: Spinner(size: 24, color: t.accent)),
+                  )
+                else if (view.items.isEmpty)
+                  SliverFillRemaining(
+                    hasScrollBody: false,
+                    child: Center(child: Text(s('allRead'), style: t.phoneNote)),
+                  )
+                else
+                  SliverPadding(
+                    padding: EdgeInsets.fromLTRB(leftInset, 0, rightInset, 0),
+                    sliver: SliverList.builder(
+                      itemCount: view.items.length,
+                      itemBuilder: (context, index) {
+                        final message = view.items[index];
+                        final selected = isSplit && message.id == _selectedId;
+                        return TabletContentBox(
+                          maxWidth: isSplit ? double.infinity : 760,
+                          child: Padding(
+                            padding: const EdgeInsets.only(bottom: 8),
+                            child: Pressable(
+                              key: ValueKey(message.id),
+                              label: message.title,
+                              selected: selected,
+                              onPress: () => _open(message),
+                              radius: Tokens.phoneCardRadius,
+                              builder: (context, pressed) => Container(
+                                decoration: t
+                                    .phoneCardDecoration(
+                                      color: pressed
+                                          ? t.sunk
+                                          : selected
+                                          ? t.accentSoft
+                                          : t.card,
+                                    )
+                                    .copyWith(
+                                      border: Border.all(
+                                        color: selected
+                                            ? t.accent.withValues(alpha: 0.35)
+                                            : t.hair,
+                                      ),
+                                    ),
+                                padding: const EdgeInsets.all(14),
+                                child: Row(
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
-                                    Row(
-                                      children: [
-                                        Expanded(
-                                          child: Text(
-                                            message.title,
+                                    Container(
+                                      width: 36,
+                                      height: 36,
+                                      decoration: BoxDecoration(
+                                        color: t.accentSoft,
+                                        borderRadius: BorderRadius.circular(11),
+                                      ),
+                                      child: Icon(
+                                        message.category ==
+                                                rust
+                                                    .UiMessageCategory
+                                                    .announcement
+                                            ? AppIcons.megaphone
+                                            : AppIcons.inbox,
+                                        size: 20,
+                                        color: t.accent,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 12),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Row(
+                                            children: [
+                                              Expanded(
+                                                child: Text(
+                                                  message.title,
+                                                  maxLines: 2,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                  style: t.phoneBody.copyWith(
+                                                    fontWeight: message.read
+                                                        ? FontWeight.w500
+                                                        : FontWeight.w600,
+                                                  ),
+                                                ),
+                                              ),
+                                              if (!message.read) ...[
+                                                const SizedBox(width: 8),
+                                                Container(
+                                                  width: 7,
+                                                  height: 7,
+                                                  decoration: BoxDecoration(
+                                                    color: t.accent,
+                                                    shape: BoxShape.circle,
+                                                  ),
+                                                ),
+                                              ],
+                                            ],
+                                          ),
+                                          const SizedBox(height: 5),
+                                          Text(
+                                            message.content,
                                             maxLines: 2,
                                             overflow: TextOverflow.ellipsis,
-                                            style: t.phoneBody.copyWith(
-                                              fontWeight: message.read
-                                                  ? FontWeight.w500
-                                                  : FontWeight.w600,
-                                            ),
+                                            style: t.phoneNote,
                                           ),
-                                        ),
-                                        if (!message.read) ...[
-                                          const SizedBox(width: 8),
-                                          Container(
-                                            width: 7,
-                                            height: 7,
-                                            decoration: BoxDecoration(
-                                              color: t.accent,
-                                              shape: BoxShape.circle,
+                                          const SizedBox(height: 8),
+                                          Text(
+                                            relativeTime(
+                                              DateTime.tryParse(
+                                                message.createdAt,
+                                              )?.toLocal(),
+                                              DateTime.now(),
                                             ),
+                                            style: t.note.copyWith(color: t.t3),
                                           ),
                                         ],
-                                      ],
-                                    ),
-                                    const SizedBox(height: 5),
-                                    Text(
-                                      message.content,
-                                      maxLines: 2,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: t.phoneNote,
-                                    ),
-                                    const SizedBox(height: 8),
-                                    Text(
-                                      relativeTime(
-                                        DateTime.tryParse(message.createdAt)
-                                            ?.toLocal(),
-                                        DateTime.now(),
                                       ),
-                                      style: t.note.copyWith(color: t.t3),
+                                    ),
+                                    const SizedBox(width: 4),
+                                    Icon(
+                                      AppIcons.chevronRight,
+                                      size: 16,
+                                      color: t.t3,
                                     ),
                                   ],
                                 ),
                               ),
-                              const SizedBox(width: 4),
-                              Icon(
-                                AppIcons.chevronRight,
-                                size: 16,
-                                color: t.t3,
-                              ),
-                            ],
+                            ),
                           ),
+                        );
+                      },
+                    ),
+                  ),
+                if (view.loadingMore)
+                  SliverToBoxAdapter(
+                    child: Padding(
+                      padding: const EdgeInsets.all(20),
+                      child: Center(child: Spinner(size: 20, color: t.accent)),
+                    ),
+                  ),
+                SliverToBoxAdapter(child: SizedBox(height: 32 + pad.bottom)),
+              ],
+            ),
+          );
+          if (!isSplit) return list;
+          final selectedMessage = _selectedReadOnly ??
+              (_selectedId == null
+                  ? null
+                  : view.items
+                      .where((item) => item.id == _selectedId)
+                      .firstOrNull);
+          return Row(
+            key: const ValueKey('tablet-messages-split'),
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Container(
+                width: 340,
+                decoration: BoxDecoration(
+                  border: Border(right: BorderSide(color: t.hair)),
+                ),
+                child: list,
+              ),
+              Expanded(
+                child: selectedMessage == null
+                    ? Center(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(AppIcons.mailOpen, size: 40, color: t.t3),
+                            const SizedBox(height: 12),
+                            Text(
+                              s('msgCenter'),
+                              style: t.phoneNote.copyWith(color: t.t3),
+                            ),
+                          ],
                         ),
+                      )
+                    : _MessageDetailBody(
+                        key: ValueKey(selectedMessage.id),
+                        message: selectedMessage,
+                        messages: messages,
+                        readOnly: _selectedReadOnly != null,
                       ),
-                    );
-                  },
-                ),
               ),
-            if (view.loadingMore)
-              SliverToBoxAdapter(
-                child: Padding(
-                  padding: EdgeInsets.all(20),
-                  child: Center(child: Spinner(size: 20, color: t.accent)),
-                ),
-              ),
-            const SliverToBoxAdapter(child: SizedBox(height: 32)),
-          ],
-        ),
+            ],
+          );
+        },
       );
     },
   );
@@ -275,7 +375,7 @@ Widget _inboxHeader(Widget child) => SliverToBoxAdapter(
   ),
 );
 
-class _MessageDetail extends StatefulWidget {
+class _MessageDetail extends StatelessWidget {
   const _MessageDetail({
     required this.message,
     required this.messages,
@@ -286,10 +386,33 @@ class _MessageDetail extends StatefulWidget {
   final MessagesState messages;
 
   @override
-  State<_MessageDetail> createState() => _MessageDetailState();
+  Widget build(BuildContext context) => PhoneScaffold(
+    title: S.current('msgCenter'),
+    back: true,
+    child: _MessageDetailBody(
+      message: message,
+      messages: messages,
+      readOnly: readOnly,
+    ),
+  );
 }
 
-class _MessageDetailState extends State<_MessageDetail> {
+class _MessageDetailBody extends StatefulWidget {
+  const _MessageDetailBody({
+    super.key,
+    required this.message,
+    required this.messages,
+    this.readOnly = false,
+  });
+  final bool readOnly;
+  final rust.UiMessage message;
+  final MessagesState messages;
+
+  @override
+  State<_MessageDetailBody> createState() => _MessageDetailBodyState();
+}
+
+class _MessageDetailBodyState extends State<_MessageDetailBody> {
   late rust.UiMessage _latest = widget.message;
   bool _present = false;
 
@@ -326,56 +449,62 @@ class _MessageDetailState extends State<_MessageDetail> {
     final readOnly = widget.readOnly;
     final t = Tokens.of(context);
     final s = S.current;
+    final pad = MediaQuery.paddingOf(context);
     final date = DateTime.tryParse(message.createdAt)?.toLocal();
-    return PhoneScaffold(
-      title: s('msgCenter'),
-      back: true,
-      child: ListView(
-        padding: EdgeInsets.fromLTRB(
-          20,
-          16,
-          20,
-          24 + MediaQuery.paddingOf(context).bottom,
-        ),
-        children: [
-          Text(message.title, style: t.phoneTitle),
-          if (date != null)
-            Padding(
-              padding: const EdgeInsets.only(top: 10),
-              child: Text(absoluteTime(date), style: t.phoneNote),
-            ),
-          const SizedBox(height: 24),
-          SelectableText(
-            message.content,
-            style: t.phoneBody.copyWith(height: 1.6),
-          ),
-          const SizedBox(height: 28),
-          if ((readOnly || _present) &&
-              message.deepLink != null &&
-              canOpenUrl(message.deepLink!))
-            Button(
-              key: ValueKey(message.deepLink),
-              kind: ButtonKind.primary,
-              label: s('viewDetails'),
-              onPress: () {
-                if ((readOnly || _present) &&
-                    message.deepLink == _latest.deepLink) {
-                  messages.openLink(message, readOnly: readOnly);
-                }
-              },
-            ),
-          const SizedBox(height: 8),
-          if (_present)
-            Button(
-              kind: ButtonKind.text,
-              label: s(message.read ? 'markUnread' : 'markRead'),
-              onPress: () {
-                if (_present)
-                  unawaited(messages.setRead(_latest, !message.read));
-              },
-            ),
-        ],
+    return ListView(
+      padding: EdgeInsets.fromLTRB(
+        20 + pad.left,
+        16,
+        20 + pad.right,
+        24 + pad.bottom,
       ),
+      children: [
+        TabletContentBox(
+          maxWidth: 720,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(message.title, style: t.phoneTitle),
+              if (date != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 10),
+                  child: Text(absoluteTime(date), style: t.phoneNote),
+                ),
+              const SizedBox(height: 24),
+              SelectableText(
+                message.content,
+                style: t.phoneBody.copyWith(height: 1.6),
+              ),
+              const SizedBox(height: 28),
+              if ((readOnly || _present) &&
+                  message.deepLink != null &&
+                  canOpenUrl(message.deepLink!))
+                Button(
+                  key: ValueKey(message.deepLink),
+                  kind: ButtonKind.primary,
+                  label: s('viewDetails'),
+                  onPress: () {
+                    if ((readOnly || _present) &&
+                        message.deepLink == _latest.deepLink) {
+                      messages.openLink(message, readOnly: readOnly);
+                    }
+                  },
+                ),
+              const SizedBox(height: 8),
+              if (_present)
+                Button(
+                  kind: ButtonKind.text,
+                  label: s(message.read ? 'markUnread' : 'markRead'),
+                  onPress: () {
+                    if (_present) {
+                      unawaited(messages.setRead(_latest, !message.read));
+                    }
+                  },
+                ),
+            ],
+          ),
+        ),
+      ],
     );
   }
 }

@@ -27,12 +27,12 @@ class PhoneOverview extends StatelessWidget {
   const PhoneOverview({
     super.key,
     required this.app,
-    required this.bell,
+    this.bell,
     required this.onNodes,
   });
 
   final AppState app;
-  final Widget bell;
+  final Widget? bell;
 
   /// The current node's row: the 节点 tab.
   final VoidCallback onNodes;
@@ -78,34 +78,88 @@ class PhoneOverview extends StatelessWidget {
 
   Widget _page(BuildContext context, rust.UiSnapshot snapshot) {
     final problem = ProblemCard.of(app, snapshot);
+    final tablet = MobileLayoutScope.isTabletOf(context);
+    final warning = Reveal(
+      child: snapshot.profile == rust.UiProfile.invalid
+          ? Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                ConfigWarning(previous: snapshot.profilePrevious),
+                const SizedBox(height: 12),
+              ],
+            )
+          : null,
+    );
+    final problemBlock = Reveal(
+      id: problem?.title,
+      child: problem == null
+          ? null
+          : Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [const SizedBox(height: 12), problem],
+            ),
+    );
     return ListView(
       padding: phoneScrollPadding(context),
       children: [
-        Reveal(
-          child: snapshot.profile == rust.UiProfile.invalid
-              ? Column(
+        TabletContentBox(
+          child: LayoutBuilder(
+            builder: (context, box) {
+              if (tablet && box.maxWidth >= Tokens.tabletTwoColumnMinWidth) {
+                return Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    ConfigWarning(previous: snapshot.profilePrevious),
-                    const SizedBox(height: 12),
+                    warning,
+                    Row(
+                      key: const ValueKey('tablet-overview-two-column'),
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Expanded(
+                          flex: 5,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              _ConnectionCard(app: app, snapshot: snapshot),
+                              problemBlock,
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 16),
+                        Expanded(
+                          flex: 6,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              _NodeCard(
+                                app: app,
+                                snapshot: snapshot,
+                                onNodes: onNodes,
+                              ),
+                              const SizedBox(height: 14),
+                              TrafficCard(app: app, phone: true),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
                   ],
-                )
-              : null,
+                );
+              }
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  warning,
+                  _ConnectionCard(app: app, snapshot: snapshot),
+                  problemBlock,
+                  const SizedBox(height: 12),
+                  _NodeCard(app: app, snapshot: snapshot, onNodes: onNodes),
+                  const SizedBox(height: 12),
+                  TrafficCard(app: app, phone: true),
+                ],
+              );
+            },
+          ),
         ),
-        _ConnectionCard(app: app, snapshot: snapshot),
-        Reveal(
-          id: problem?.title,
-          child: problem == null
-              ? null
-              : Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [const SizedBox(height: 12), problem],
-                ),
-        ),
-        const SizedBox(height: 12),
-        _NodeCard(app: app, snapshot: snapshot, onNodes: onNodes),
-        const SizedBox(height: 12),
-        TrafficCard(app: app, phone: true),
       ],
     );
   }

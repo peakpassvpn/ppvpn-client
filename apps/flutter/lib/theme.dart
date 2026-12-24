@@ -324,9 +324,18 @@ class Tokens {
   static const phoneBarStart = 20.0;
   static const phoneBarEnd = 12.0;
 
-  /// On a tablet the phone layout keeps to this width, centred, until the
-  /// iPad boards are built (#535).
+  /// On a tablet the phone layout keeps to this width when explicitly
+  /// constrained (e.g. legacy phone-width fixtures).
   static const phoneMaxWidth = 480.0;
+
+  /// Width at which [PhoneShell] switches from compact phone navigation to
+  /// the persistent tablet sidebar (iPad full screen / wide Split View and
+  /// Android tablets).
+  static const tabletBreakpoint = 700.0;
+  static const tabletSidebarWidth = 224.0;
+  static const tabletPadding = 24.0;
+  static const tabletContentMaxWidth = 920.0;
+  static const tabletTwoColumnMinWidth = 660.0;
 
   /// Text size limits on the phone (#535): the pages grow with the system's
   /// text size up to [phoneTextMax], rows growing with it; the bars and

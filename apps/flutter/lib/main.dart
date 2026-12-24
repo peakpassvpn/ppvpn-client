@@ -459,25 +459,16 @@ class _PrototypeAppState extends State<PrototypeApp> {
       home: Builder(
         builder: (context) {
           final t = Tokens.of(context);
-          // Phones and tablets get the phone layout, on a tablet centred
-          // at Tokens.phoneMaxWidth until the iPad boards are built
-          // (#535); elsewhere below 600 wide too (#448), else the
-          // desktop's.
+          // Phones and tablets use PhoneShell, which adapts between compact
+          // bottom tabs (< Tokens.tabletBreakpoint) and a persistent tablet
+          // sidebar (>= Tokens.tabletBreakpoint); desktop switches below
+          // Tokens.phoneBreakpoint (#448, #535).
           return ColoredBox(
             color: t.bg,
             child: LayoutBuilder(
               builder: (context, box) => widget.notice != null
                   ? widget.notice!
-                  : mobile
-                  ? Center(
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(
-                          maxWidth: Tokens.phoneMaxWidth,
-                        ),
-                        child: PhoneShell(app: widget.app!),
-                      ),
-                    )
-                  : box.maxWidth < Tokens.phoneBreakpoint
+                  : mobile || box.maxWidth < Tokens.phoneBreakpoint
                   ? PhoneShell(app: widget.app!)
                   : Shell(app: widget.app!),
             ),
