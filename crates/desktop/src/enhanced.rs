@@ -46,6 +46,10 @@ use tokio::time::Instant;
 use crate::core_ipc::{self, BoxFuture, CoreTraffic, CoreTransport};
 use crate::detect::ConflictReport;
 use crate::errors::{ClientError, ClientErrorInfo, ErrorCode};
+use crate::killswitch::{
+    should_slow_reconnect, KillSwitchCell, KILL_SWITCH_ARM_FAILED, KILL_SWITCH_RESTORED_BLOCKED,
+    KILL_SWITCH_UNSUPPORTED, SLOW_BACKOFF_INTERVAL,
+};
 use crate::service::{ServiceApi, ServiceCoreTransport, ServiceError, SessionRef, WatchEnd};
 use crate::standard::StandardCore;
 use crate::{
@@ -262,6 +266,8 @@ pub(crate) struct EnhancedConfig {
     pub ingress_pins: crate::ingress::PinsCell,
     /// Ordered ingress map and failover policy (shared with the client).
     pub route_dispatch: crate::route_dispatch::RouteDispatchCell,
+    /// Desktop Enhanced Mode Kill Switch preference (shared with the client).
+    pub kill_switch: KillSwitchCell,
     /// The selected node, sent with every Connect / UpdateProfile (the
     /// client's).
     pub selection: crate::session::SelectionSource,
@@ -277,6 +283,7 @@ impl EnhancedConfig {
             routing: Default::default(),
             ingress_pins: Default::default(),
             route_dispatch: Default::default(),
+            kill_switch: Default::default(),
             selection: Default::default(),
         }
     }
@@ -297,6 +304,8 @@ pub(crate) struct Machine {
     pub retryable: bool,
     /// The user wants enhanced mode on (persisted across launches).
     pub desired_on: bool,
+    /// Session-scoped Kill Switch firewall rules are armed on the service.
+    pub kill_switch_armed: bool,
     /// Apps the pre-connect conflict check found owning the network (set
     /// with the `PREFLIGHT_CONFLICT` error; cleared by any transition out of
     /// `Error` / `Contended`).
@@ -310,6 +319,7 @@ impl Machine {
             ClientErrorInfo::new(ErrorCode::Internal, "CONNECTION_GENERATION_EXHAUSTED")
         })?;
         let session_id = uuid::Uuid::new_v4().to_string();
+        let kill_switch_armed = self.kill_switch_armed;
         *self = Machine {
             phase: ConnectionPhase::Preparing,
             session_id: Some(session_id.clone()),
@@ -318,6 +328,7 @@ impl Machine {
             reason: None,
             retryable: false,
             desired_on: true,
+            kill_switch_armed,
             competitors: Vec::new(),
         };
         Ok(SessionRef {
@@ -704,6 +715,7 @@ struct Data {
     routing_reconnects: RoutingReconnects,
     loops_generation: Option<u64>,
     loops: Vec<JoinHandle<()>>,
+    slow_reconnect: Option<JoinHandle<()>>,
 }
 
 struct Inner {
@@ -719,6 +731,8 @@ struct Inner {
     lease_retry_delay: Mutex<Duration>,
     /// Pause between data-plane health checks ([`HEALTH_INTERVAL`]).
     health_interval: Mutex<Duration>,
+    /// Pause between slow-backoff auto-reconnects while Kill Switch is blocking.
+    slow_backoff_interval: Mutex<Duration>,
     /// Replaces the official host's direct and proxied steps (tests).
     #[cfg(test)]
     official_steps: Mutex<Option<OfficialSteps>>,
@@ -767,6 +781,7 @@ impl Enhanced {
                 lease_interval: Mutex::new(LEASE_RENEW_INTERVAL),
                 lease_retry_delay: Mutex::new(LEASE_RETRY_DELAY),
                 health_interval: Mutex::new(HEALTH_INTERVAL),
+                slow_backoff_interval: Mutex::new(SLOW_BACKOFF_INTERVAL),
                 #[cfg(test)]
                 official_steps: Mutex::new(None),
                 #[cfg(test)]
@@ -823,14 +838,28 @@ impl Enhanced {
 
     /// The OS reported a network change (interface, address, default route):
     /// while on, the next health check runs after [`NETWORK_SETTLE`] instead
-    /// of at the end of the interval; while reconnecting after a service
-    /// failure, the pause ends now. Otherwise nothing (no check is pending).
+    /// of at the end of the interval; while reconnecting or holding Kill Switch
+    /// blocked in `Error`, the pause ends after the cooldown.
     pub(crate) fn network_changed(&self) {
-        let phase = self.inner.with_data(|data| data.machine.phase);
-        if matches!(phase, ConnectionPhase::On | ConnectionPhase::Reconnecting) {
-            tracing::info!(?phase, "network changed");
+        let (phase, blocked) = self
+            .inner
+            .with_data(|data| (data.machine.phase, data.machine.kill_switch_armed));
+        if matches!(phase, ConnectionPhase::On | ConnectionPhase::Reconnecting)
+            || (phase == ConnectionPhase::Error && blocked)
+        {
+            tracing::info!(?phase, blocked, "network changed");
             self.inner.network_changed.notify_waiters();
         }
+    }
+
+    /// Replaces the pause between slow-backoff auto-reconnect attempts (tests).
+    #[cfg(test)]
+    pub(crate) fn set_slow_backoff_interval(&self, interval: Duration) {
+        *self
+            .inner
+            .slow_backoff_interval
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = interval;
     }
 
     /// Replaces the pause between health checks (tests).
@@ -879,8 +908,37 @@ impl Enhanced {
     pub(crate) async fn restore(&self) {
         let inner = &self.inner;
         let _operation = inner.operation.lock().await;
-        inner.refresh_installed().await;
-        let Some(persisted) = load_persisted(inner.config.state_file.clone()).await else {
+        let installed = inner.refresh_installed().await;
+        let persisted = load_persisted(inner.config.state_file.clone()).await;
+        let Some(persisted) = persisted else {
+            // Even without a saved state file, detect leftover armed Kill Switch
+            // on an installed service so the user is never stranded silently.
+            if installed {
+                if let Ok(status) = inner.service.get_status().await {
+                    if !status.running && status.kill_switch_armed {
+                        let generation = inner.with_data(|data| {
+                            data.machine.generation = data.machine.generation.max(1);
+                            data.machine.desired_on = true;
+                            data.machine.kill_switch_armed = true;
+                            data.machine.generation
+                        });
+                        let has_profile = inner.with_data(|data| data.profile.is_some());
+                        inner.transition(
+                            generation,
+                            ConnectionPhase::Error,
+                            Some(ClientErrorInfo::new(
+                                ErrorCode::ConnectFailed,
+                                KILL_SWITCH_RESTORED_BLOCKED,
+                            )),
+                            true,
+                        );
+                        if has_profile {
+                            inner.start_slow_reconnect(generation, None, true);
+                        }
+                        return;
+                    }
+                }
+            }
             inner.emit();
             return;
         };
@@ -898,10 +956,37 @@ impl Enhanced {
                 reason: None,
                 retryable: false,
                 desired_on: persisted.desired == Desired::Connected,
+                kill_switch_armed: false,
                 competitors: Vec::new(),
             };
         });
         if persisted.desired != Desired::Connected {
+            if installed {
+                if let Ok(status) = inner.service.get_status().await {
+                    if !status.running && status.kill_switch_armed {
+                        let generation = inner.with_data(|data| {
+                            data.machine.generation = data.machine.generation.max(1);
+                            data.machine.desired_on = true;
+                            data.machine.kill_switch_armed = true;
+                            data.machine.generation
+                        });
+                        let has_profile = inner.with_data(|data| data.profile.is_some());
+                        inner.transition(
+                            generation,
+                            ConnectionPhase::Error,
+                            Some(ClientErrorInfo::new(
+                                ErrorCode::ConnectFailed,
+                                KILL_SWITCH_RESTORED_BLOCKED,
+                            )),
+                            true,
+                        );
+                        if has_profile {
+                            inner.start_slow_reconnect(generation, None, true);
+                        }
+                        return;
+                    }
+                }
+            }
             inner.emit();
             return;
         }
@@ -914,6 +999,9 @@ impl Enhanced {
                             && status.generation == session.generation
                     }) =>
             {
+                inner.with_data(|data| {
+                    data.machine.kill_switch_armed = status.kill_switch_armed;
+                });
                 inner.transition(generation, ConnectionPhase::On, None, false);
                 inner.start_loops(generation);
             }
@@ -941,6 +1029,32 @@ impl Enhanced {
                     true,
                 );
             }
+            // Previous UI crashed and its 45 s lease expired while Kill Switch
+            // remained armed on the service: enter explicit blocked Error state
+            // and auto-recover once a profile is ready.
+            Ok(status) if status.kill_switch_armed => {
+                tracing::warn!(
+                    generation,
+                    "enhanced mode: restored leftover armed kill switch after previous session ended"
+                );
+                let has_profile = inner.with_data(|data| {
+                    data.machine.desired_on = true;
+                    data.machine.kill_switch_armed = true;
+                    data.profile.is_some()
+                });
+                inner.transition(
+                    generation,
+                    ConnectionPhase::Error,
+                    Some(ClientErrorInfo::new(
+                        ErrorCode::ConnectFailed,
+                        KILL_SWITCH_RESTORED_BLOCKED,
+                    )),
+                    true,
+                );
+                if has_profile {
+                    inner.start_slow_reconnect(generation, None, true);
+                }
+            }
             // The service runs but our session is gone (the machine or the
             // service restarted): enhanced mode is not resumed on launch, so
             // this is plain Off, not a failure ("the system service isn't
@@ -950,6 +1064,7 @@ impl Enhanced {
                 let persisted = inner.with_data(|data| {
                     data.machine.desired_on = false;
                     data.machine.session_id = None;
+                    data.machine.kill_switch_armed = false;
                     Persisted::of(&data.machine)
                 });
                 inner.transition(generation, ConnectionPhase::Off, None, false);
@@ -991,6 +1106,16 @@ impl Enhanced {
             data.profile = Some(profile.clone());
             data.machine.clone()
         });
+        if machine.phase == ConnectionPhase::Error
+            && machine.kill_switch_armed
+            && machine
+                .reason
+                .as_ref()
+                .is_some_and(|r| r.detail == KILL_SWITCH_RESTORED_BLOCKED)
+        {
+            inner.start_slow_reconnect(machine.generation, None, true);
+            return Ok(());
+        }
         if machine.phase != ConnectionPhase::On || machine.revision.as_deref() == Some(revision) {
             return Ok(());
         }
@@ -1079,8 +1204,73 @@ impl Enhanced {
         if machine.phase == ConnectionPhase::On {
             return Ok(());
         }
-        inner.release_session(&machine).await;
+        inner.stop_slow_reconnect();
+        let keep_ks = machine.kill_switch_armed || inner.config.kill_switch.get();
+        inner.release_session(&machine, keep_ks).await;
         inner.clone().connect(true, false, false).await
+    }
+
+    /// Arms Kill Switch live while connected (`enabled == true`, Fail-Closed)
+    /// or immediately disarms any active/blocked Kill Switch (`enabled == false`).
+    pub(crate) async fn set_kill_switch_live(&self, enabled: bool) -> Result<(), ClientError> {
+        let inner = &self.inner;
+        let _operation = inner.operation.lock().await;
+        let machine = inner.with_data(|data| data.machine.clone());
+        if enabled {
+            if machine.phase != ConnectionPhase::On {
+                return Ok(());
+            }
+            let version = tokio::time::timeout(Duration::from_secs(5), inner.service.get_version())
+                .await
+                .map_err(|_| {
+                    ClientError::failed(ErrorCode::ServiceUnavailable, "SERVICE_VERSION_TIMEOUT")
+                })?
+                .map_err(|err| ClientError::from(err.info()))?;
+            if !version.kill_switch_supported {
+                return Err(ClientError::failed(
+                    ErrorCode::ServiceIncompatible,
+                    format!(
+                        "{KILL_SWITCH_UNSUPPORTED}: installed service does not support kill switch"
+                    ),
+                ));
+            }
+            let status = inner
+                .service
+                .set_kill_switch(true)
+                .await
+                .map_err(|err| ClientError::from(err.info()))?;
+            if !status.kill_switch_armed {
+                return Err(ClientError::failed(
+                    ErrorCode::ConnectFailed,
+                    format!("{KILL_SWITCH_ARM_FAILED}: service did not arm kill switch"),
+                ));
+            }
+            inner.with_data(|data| data.machine.kill_switch_armed = true);
+            inner.emit();
+            Ok(())
+        } else {
+            inner.stop_slow_reconnect();
+            let was_armed = machine.kill_switch_armed;
+            if was_armed {
+                match inner.service.set_kill_switch(false).await {
+                    Ok(_) => {}
+                    Err(err) if err.not_listening() => {}
+                    Err(err) => return Err(ClientError::from(err.info())),
+                }
+            }
+            let restored_only = machine.phase == ConnectionPhase::Error
+                && machine
+                    .reason
+                    .as_ref()
+                    .is_some_and(|r| r.detail == KILL_SWITCH_RESTORED_BLOCKED);
+            inner.with_data(|data| data.machine.kill_switch_armed = false);
+            if restored_only {
+                inner.finish(machine.generation).await;
+            } else if was_armed {
+                inner.emit();
+            }
+            Ok(())
+        }
     }
 
     /// Installs the privileged service without turning enhanced mode on, then
@@ -1127,6 +1317,7 @@ impl Enhanced {
             ));
         }
         tracing::info!("enhanced mode: taking over from another session");
+        inner.stop_slow_reconnect();
         inner.clone().connect(true, true, false).await
     }
 
@@ -1143,6 +1334,7 @@ impl Enhanced {
             data.routing_reconnects.reset();
             data.machine.clone()
         });
+        inner.stop_slow_reconnect();
         inner.service.reset_auth();
         if disconnect_unconfirmed(&machine) {
             return inner
@@ -1150,7 +1342,8 @@ impl Enhanced {
                 .await
                 .map_err(ClientError::from);
         }
-        inner.release_session(&machine).await;
+        let keep_ks = machine.kill_switch_armed || inner.config.kill_switch.get();
+        inner.release_session(&machine, keep_ks).await;
         inner.clone().connect(true, false, false).await
     }
 
@@ -1351,6 +1544,11 @@ fn state_of(data: &Data) -> EnhancedState {
         retryable: data.machine.retryable,
         service_installed: data.service_installed,
         can_take_over: can_take_over(&data.machine),
+        kill_switch_blocked: data.machine.kill_switch_armed
+            && !matches!(
+                data.machine.phase,
+                ConnectionPhase::Off | ConnectionPhase::On | ConnectionPhase::Disconnecting
+            ),
         competitors: data.machine.competitors.clone(),
     }
 }
@@ -1496,7 +1694,7 @@ impl Inner {
     /// Best-effort release of the service session held by `machine`. Returns
     /// whether the service confirmed that `machine`'s session no longer owns a
     /// running core.
-    async fn release_session(&self, machine: &Machine) -> bool {
+    async fn release_session(&self, machine: &Machine, keep_kill_switch: bool) -> bool {
         if machine.phase == ConnectionPhase::Off
             || (machine.phase == ConnectionPhase::Contended
                 && machine.reason.as_ref().is_some_and(|reason| {
@@ -1511,11 +1709,18 @@ impl Inner {
         let Some(session) = machine.session() else {
             return true;
         };
-        self.disconnect_confirmed(&session, RELEASE_BUDGET).await
+        self.disconnect_confirmed(&session, RELEASE_BUDGET, keep_kill_switch)
+            .await
     }
 
-    async fn disconnect_confirmed(&self, session: &SessionRef, budget: Duration) -> bool {
-        match tokio::time::timeout(budget, self.service.disconnect(session)).await {
+    async fn disconnect_confirmed(
+        &self,
+        session: &SessionRef,
+        budget: Duration,
+        keep_kill_switch: bool,
+    ) -> bool {
+        match tokio::time::timeout(budget, self.service.disconnect(session, keep_kill_switch)).await
+        {
             Ok(Ok(())) => true,
             Ok(Err(error @ ServiceError::Failed(_))) => {
                 tracing::debug!(?error, "release enhanced session");
@@ -1547,9 +1752,10 @@ impl Inner {
     /// that its core stopped, and end in `Error` instead of `Off` when it
     /// does not; otherwise best effort (quit, uninstall).
     async fn disconnect_current(&self, confirm: bool) -> Result<(), ClientErrorInfo> {
-        // A health check or lease renewal still in flight must not report
-        // (or recover) a session that is going away.
+        // A health check, lease renewal or slow-reconnect still in flight must
+        // not report (or recover) a session that is going away.
         self.stop_loops();
+        self.stop_slow_reconnect();
         let machine = self.with_data(|data| data.machine.clone());
         if machine.phase != ConnectionPhase::Off {
             self.transition(
@@ -1581,20 +1787,30 @@ impl Inner {
                     }
                 }
                 _ => {
-                    self.release_session(&machine).await;
+                    self.release_session(&machine, false).await;
+                    if machine.kill_switch_armed && machine.session().is_none() {
+                        let _ = tokio::time::timeout(
+                            RELEASE_BUDGET,
+                            self.service.set_kill_switch(false),
+                        )
+                        .await;
+                    }
                 }
             }
+        } else if machine.kill_switch_armed {
+            let _ = tokio::time::timeout(RELEASE_BUDGET, self.service.set_kill_switch(false)).await;
         }
         self.finish(machine.generation).await;
         Ok(())
     }
 
-    /// Disconnects `session` and makes sure its core is gone. A definite
-    /// answer from the service (done, or the session is not active) settles
-    /// it; after a timeout or a broken call, the service's status is polled
-    /// until it no longer runs a core for `session` or stops listening.
+    /// Disconnects `session` and makes sure its core is gone (and Kill Switch
+    /// disarmed). A definite answer from the service (done, or the session is
+    /// not active) settles it; after a timeout or a broken call, the service's
+    /// status is polled until it no longer runs a core for `session` and Kill
+    /// Switch is disarmed, or the service stops listening.
     async fn stop_session(&self, session: &SessionRef) -> Result<(), ClientErrorInfo> {
-        let error = match self.service.disconnect(session).await {
+        let error = match self.service.disconnect(session, false).await {
             Ok(()) | Err(ServiceError::Failed(_)) => return Ok(()),
             Err(error) if error.not_listening() => return Ok(()),
             // The service refuses this executable before reading any request
@@ -1619,7 +1835,8 @@ impl Inner {
             match tokio::time::timeout(Duration::from_secs(5), self.service.get_status()).await {
                 Ok(Ok(status))
                     if !(status.running
-                        && status.session_id.as_deref() == Some(&session.session_id)) =>
+                        && status.session_id.as_deref() == Some(&session.session_id))
+                        && !status.kill_switch_armed =>
                 {
                     return Ok(());
                 }
@@ -1643,7 +1860,7 @@ impl Inner {
         &self,
         generation: u64,
         allow_install: bool,
-    ) -> Result<(), ClientErrorInfo> {
+    ) -> Result<crate::service::VersionInfo, ClientErrorInfo> {
         let installed = self.refresh_installed().await;
         if installed {
             let mut answer =
@@ -1674,7 +1891,7 @@ impl Inner {
                     if allow_install && self.service_is_stale(version.build_id.as_deref()) {
                         return self.replace_stale_service(generation, &version).await;
                     }
-                    return Ok(());
+                    return Ok(version);
                 }
                 // The service refused this executable: one reinstall, where
                 // the installed service may predate this client's signature.
@@ -1737,7 +1954,7 @@ impl Inner {
         &self,
         generation: u64,
         version: &crate::service::VersionInfo,
-    ) -> Result<(), ClientErrorInfo> {
+    ) -> Result<crate::service::VersionInfo, ClientErrorInfo> {
         let expected = self
             .config
             .expected_service_build_id
@@ -1747,7 +1964,7 @@ impl Inner {
         if self.with_data(|data| data.stale_service_reinstall_tried) {
             tracing::warn!(service = %version.version, reported, expected,
                 "privileged service differs from this build; already reinstalled once, using it as is");
-            return Ok(());
+            return Ok(version.clone());
         }
         // A core running for another session or user would be torn down by
         // the reinstall: leave it for a later connect.
@@ -1758,7 +1975,7 @@ impl Inner {
                 tracing::info!(
                     "privileged service differs from this build but is in use; reinstall deferred"
                 );
-                return Ok(());
+                return Ok(version.clone());
             }
         }
         self.with_data(|data| data.stale_service_reinstall_tried = true);
@@ -1769,26 +1986,32 @@ impl Inner {
         let installed = self.install().await;
         self.transition(generation, ConnectionPhase::Preparing, None, false);
         let answering = self.wait_for_service().await;
-        match (installed, answering) {
+        let current_version = match (installed, answering) {
             (Ok(()), Err(info)) | (Err(info), Err(_)) => return Err(info),
-            (Err(info), Ok(())) => {
+            (Err(info), Ok(current)) => {
                 tracing::warn!(code = ?info.code, detail = %info.detail,
                     "reinstalling the outdated service did not complete; using it as is");
-                return Ok(());
+                return Ok(current);
             }
-            (Ok(()), Ok(())) => {}
-        }
+            (Ok(()), Ok(current)) => current,
+        };
         match tokio::time::timeout(Duration::from_secs(5), self.service.get_version()).await {
             Ok(Ok(now)) if self.service_is_stale(now.build_id.as_deref()) => {
                 tracing::warn!(service = %now.version, reported = now.build_id.as_deref().unwrap_or("none"),
                     expected, "privileged service still differs after reinstall; not retrying this session");
+                Ok(now)
+            }
+            Ok(Ok(now)) => {
+                self.with_data(|data| data.stale_service_noted = false);
+                tracing::info!("privileged service reinstalled");
+                Ok(now)
             }
             _ => {
                 self.with_data(|data| data.stale_service_noted = false);
                 tracing::info!("privileged service reinstalled");
+                Ok(current_version)
             }
         }
-        Ok(())
     }
 
     /// Reinstalls an installed service that refused this client, once per
@@ -1802,16 +2025,16 @@ impl Inner {
         &self,
         generation: u64,
         rejected: ServiceError,
-    ) -> Result<(), ClientErrorInfo> {
+    ) -> Result<crate::service::VersionInfo, ClientErrorInfo> {
         tracing::warn!(detail = %rejected.detail(),
             "privileged service refused this client; reinstalling it once");
         self.transition(generation, ConnectionPhase::WaitingPermission, None, false);
         let installed = self.install().await;
         self.transition(generation, ConnectionPhase::Preparing, None, false);
         installed?;
-        self.wait_for_service().await?;
+        let version = self.wait_for_service().await?;
         tracing::info!("privileged service reinstalled; it accepts this client");
-        Ok(())
+        Ok(version)
     }
 
     /// Notes (once) that the service answering a connected session is
@@ -1858,12 +2081,12 @@ impl Inner {
         Ok(())
     }
 
-    async fn wait_for_service(&self) -> Result<(), ClientErrorInfo> {
+    async fn wait_for_service(&self) -> Result<crate::service::VersionInfo, ClientErrorInfo> {
         let deadline = Instant::now() + SERVICE_START_TIMEOUT;
         let mut last;
         loop {
             match tokio::time::timeout(Duration::from_secs(2), self.service.get_version()).await {
-                Ok(Ok(_)) => return Ok(()),
+                Ok(Ok(version)) => return Ok(version),
                 // Answering, but not for this client: waiting cannot help.
                 Ok(Err(error @ (ServiceError::Rejected(_) | ServiceError::Protocol(_)))) => {
                     return Err(error.info())
@@ -1895,7 +2118,7 @@ impl Inner {
         retrying: bool,
     ) -> BoxFuture<'static, Result<(), ClientError>> {
         Box::pin(async move {
-            self.connect_with_replace(allow_install, take_over, retrying, None)
+            self.connect_with_replace(allow_install, take_over, retrying, None, true)
                 .await
                 .0
         })
@@ -1910,6 +2133,7 @@ impl Inner {
         take_over: bool,
         retrying: bool,
         replace_session: Option<SessionRef>,
+        schedule_slow_on_error: bool,
     ) -> BoxFuture<'static, (Result<(), ClientError>, Option<SessionRef>)> {
         Box::pin(async move {
             let Some(profile) = self.with_data(|data| data.profile.clone()) else {
@@ -1931,6 +2155,7 @@ impl Inner {
                 Err(error) => return (Err(error.into()), replace_session),
             };
             let generation = session.generation;
+            let want_kill_switch = self.config.kill_switch.get();
             let mut steps = Steps::new("enhanced connect", generation, true);
             self.persist(persisted).await;
             self.emit();
@@ -1966,28 +2191,59 @@ impl Inner {
                 return (Err(info.into()), replace_session);
             }
 
-            let ensured = self.ensure_service(generation, allow_install).await;
-            steps.done("service check (install / version)");
-            if let Err(info) = ensured {
-                // A denied admin prompt is an Error the user can retry, like
-                // any other failure; it is not remembered as "wanted on".
-                let phase = if retrying && is_service_down(&info) {
-                    ConnectionPhase::Reconnecting
-                } else {
-                    ConnectionPhase::Error
-                };
-                self.transition(generation, phase, Some(info.clone()), true);
-                if info.code == ErrorCode::ServiceInstallCancelled {
-                    let persisted = self.with_data(|data| {
-                        (data.machine.generation == generation).then(|| {
-                            data.machine.desired_on = false;
-                            Persisted::of(&data.machine)
-                        })
-                    });
-                    if let Some(persisted) = persisted {
-                        self.persist(persisted).await;
+            let version = match self.ensure_service(generation, allow_install).await {
+                Ok(version) => version,
+                Err(info) => {
+                    steps.done("service check (install / version)");
+                    // A denied admin prompt is an Error the user can retry, like
+                    // any other failure; it is not remembered as "wanted on".
+                    let phase = if retrying && is_service_down(&info) {
+                        ConnectionPhase::Reconnecting
+                    } else {
+                        ConnectionPhase::Error
+                    };
+                    self.transition(generation, phase, Some(info.clone()), true);
+                    if info.code == ErrorCode::ServiceInstallCancelled {
+                        let persisted = self.with_data(|data| {
+                            (data.machine.generation == generation).then(|| {
+                                data.machine.desired_on = false;
+                                Persisted::of(&data.machine)
+                            })
+                        });
+                        if let Some(persisted) = persisted {
+                            self.persist(persisted).await;
+                        }
+                    } else if schedule_slow_on_error && phase == ConnectionPhase::Error {
+                        let armed = self.with_data(|data| data.machine.kill_switch_armed);
+                        if armed && should_slow_reconnect(phase, Some(&info)) {
+                            self.start_slow_reconnect(generation, replace_session.clone(), false);
+                        }
                     }
+                    return (Err(info.into()), replace_session);
                 }
+            };
+            steps.done("service check (install / version)");
+
+            // Strict Fail-Closed (#665): never silently degrade if the
+            // installed privileged service does not support Kill Switch.
+            if want_kill_switch && !version.kill_switch_supported {
+                let info = ClientErrorInfo::new(
+                    ErrorCode::ServiceIncompatible,
+                    format!(
+                        "{KILL_SWITCH_UNSUPPORTED}: installed service does not support kill switch"
+                    ),
+                );
+                tracing::warn!(
+                    generation,
+                    service_version = %version.version,
+                    "enhanced connect refused (fail-closed): installed service does not support kill switch"
+                );
+                self.transition(
+                    generation,
+                    ConnectionPhase::Error,
+                    Some(info.clone()),
+                    false,
+                );
                 return (Err(info.into()), replace_session);
             }
 
@@ -2006,17 +2262,36 @@ impl Inner {
                         started.elapsed().as_millis(),
                         info.code
                     );
+                    let owned_elsewhere = matches!(
+                        info.code,
+                        ErrorCode::ServiceBusy | ErrorCode::ServiceOwnedByAnotherUser
+                    );
+                    if owned_elsewhere {
+                        inner.with_data(|data| data.machine.kill_switch_armed = false);
+                    }
                     // When Connect was refused because another session or OS
                     // user owns the service, `session` never acquired the
                     // core; disconnecting it would only fail with
                     // STALE_OR_FOREIGN_SESSION / CONNECTION_OWNED_BY_ANOTHER_USER.
-                    let unconfirmed = if matches!(
-                        info.code,
-                        ErrorCode::ServiceBusy | ErrorCode::ServiceOwnedByAnotherUser
-                    ) {
+                    let unconfirmed = if owned_elsewhere {
                         None
                     } else {
-                        let released = inner.disconnect_confirmed(&session, RELEASE_BUDGET).await;
+                        let keep_ks = want_kill_switch
+                            || inner.with_data(|data| data.machine.kill_switch_armed);
+                        let released = inner
+                            .disconnect_confirmed(&session, RELEASE_BUDGET, keep_ks)
+                            .await;
+                        if let Ok(Ok(status)) =
+                            tokio::time::timeout(RELEASE_BUDGET, inner.service.get_status()).await
+                        {
+                            inner.with_data(|data| {
+                                data.machine.kill_switch_armed = status.kill_switch_armed;
+                            });
+                        } else if info.detail.starts_with(KILL_SWITCH_ARM_FAILED)
+                            || info.detail.starts_with(KILL_SWITCH_UNSUPPORTED)
+                        {
+                            inner.with_data(|data| data.machine.kill_switch_armed = false);
+                        }
                         if service_accepted {
                             (!released).then_some(session)
                         } else {
@@ -2036,6 +2311,12 @@ impl Inner {
                         _ => ConnectionPhase::Error,
                     };
                     inner.transition(generation, phase, Some(info.clone()), retryable);
+                    if schedule_slow_on_error && phase == ConnectionPhase::Error {
+                        let armed = inner.with_data(|data| data.machine.kill_switch_armed);
+                        if armed && should_slow_reconnect(phase, Some(&info)) {
+                            inner.start_slow_reconnect(generation, unconfirmed.clone(), false);
+                        }
+                    }
                     (Err::<(), ClientError>(info.into()), unconfirmed)
                 }
             };
@@ -2051,6 +2332,7 @@ impl Inner {
                     replace_session.as_ref(),
                     self.config.routing.get(),
                     &self.choices(),
+                    want_kill_switch,
                 )
                 .await;
             steps.done("service Connect (core spawn, profile, TUN start)");
@@ -2064,7 +2346,26 @@ impl Inner {
                 Ok(status)
                     if status.running
                         && status.session_id.as_deref() == Some(session.session_id.as_str())
-                        && status.generation == generation => {}
+                        && status.generation == generation =>
+                {
+                    if want_kill_switch && !status.kill_switch_armed {
+                        return failed(
+                            ClientErrorInfo::new(
+                                ErrorCode::ConnectFailed,
+                                format!(
+                                    "{KILL_SWITCH_ARM_FAILED}: service did not report kill switch armed"
+                                ),
+                            ),
+                            false,
+                            true,
+                            None,
+                        )
+                        .await;
+                    }
+                    self.with_data(|data| {
+                        data.machine.kill_switch_armed = status.kill_switch_armed;
+                    });
+                }
                 Ok(_) => {
                     return failed(
                         ClientErrorInfo::new(ErrorCode::ConnectFailed, "CORE_NOT_RUNNING"),
@@ -2322,8 +2623,9 @@ impl Inner {
     }
 
     /// Cancels the lease, health and watch loops (and a health check,
-    /// renewal or watch connection they have in flight). Recovery is never part of a loop task, so this
-    /// is safe to call from it.
+    /// renewal or watch connection they have in flight). Recovery and
+    /// slow-reconnect are never part of `loops`, so this is safe to call from
+    /// them.
     fn stop_loops(&self) {
         let loops = self.with_data(|data| {
             data.loops_generation = None;
@@ -2332,6 +2634,44 @@ impl Inner {
         self.loops_cancelled.notify_waiters();
         for task in loops {
             task.abort();
+        }
+    }
+
+    /// Cancels any active 60 s Kill Switch slow-backoff reconnect task.
+    fn stop_slow_reconnect(&self) {
+        let task = self.with_data(|data| data.slow_reconnect.take());
+        if let Some(task) = task {
+            task.abort();
+        }
+    }
+
+    /// Starts the 60 s slow-backoff background auto-reconnect loop while Kill
+    /// Switch is armed and blocking traffic in `Error`. Wakes early on host
+    /// `network_changed` after `NETWORK_WAKE_MIN_PAUSE`.
+    fn start_slow_reconnect(
+        self: &Arc<Self>,
+        generation: u64,
+        replace_session: Option<SessionRef>,
+        immediate: bool,
+    ) {
+        let eligible = self.with_data(|data| {
+            data.machine.generation == generation
+                && data.machine.kill_switch_armed
+                && data.profile.is_some()
+                && should_slow_reconnect(data.machine.phase, data.machine.reason.as_ref())
+        });
+        if !eligible {
+            return;
+        }
+        let task = tokio::spawn(slow_reconnect_loop(
+            self.clone(),
+            generation,
+            replace_session,
+            immediate,
+        ));
+        let previous = self.with_data(|data| data.slow_reconnect.replace(task));
+        if let Some(previous) = previous {
+            previous.abort();
         }
     }
 
@@ -2423,6 +2763,7 @@ impl Inner {
             let path = is_path_cause(&cause);
             let service_down = is_service_down(&cause);
             let routing_broken = is_tun_routing_broken(&cause);
+            let keep_ks = machine.kill_switch_armed || self.config.kill_switch.get();
             // With this episode's reconnect already used, still reconnect,
             // but only after the service backoff (bounded: a core that keeps
             // dying or a path that stays broken ends in Error / Contended).
@@ -2430,7 +2771,7 @@ impl Inner {
             // a failed state, deaf to what the service reported next.
             if !has_profile {
                 self.stop_loops();
-                self.release_session(&machine).await;
+                self.release_session(&machine, keep_ks).await;
                 if path {
                     self.transition(
                         generation,
@@ -2449,7 +2790,7 @@ impl Inner {
             // it (our routes go with the session) and let the user decide.
             if routing_broken && !self.claim_routing_reconnect() {
                 self.stop_loops();
-                self.release_session(&machine).await;
+                self.release_session(&machine, keep_ks).await;
                 self.routing_taken_over(generation);
                 return;
             }
@@ -2463,7 +2804,7 @@ impl Inner {
                 },
                 true,
             );
-            let mut replace_session = if self.release_session(&machine).await {
+            let mut replace_session = if self.release_session(&machine, keep_ks).await {
                 None
             } else {
                 machine.session()
@@ -2481,9 +2822,16 @@ impl Inner {
             loop {
                 if wait {
                     let Some(delay) = service_backoff(attempt) else {
-                        // Out of attempts: stop saying "reconnecting".
-                        let reason = self.with_data(|data| data.machine.reason.clone());
-                        self.transition(generation, ConnectionPhase::Error, reason, true);
+                        // Out of fast retries: enter Error; if Kill Switch is
+                        // holding direct traffic blocked, continue slow 60 s
+                        // background auto-reconnect.
+                        let (reason, armed) = self.with_data(|data| {
+                            (data.machine.reason.clone(), data.machine.kill_switch_armed)
+                        });
+                        self.transition(generation, ConnectionPhase::Error, reason.clone(), true);
+                        if armed && should_slow_reconnect(ConnectionPhase::Error, reason.as_ref()) {
+                            self.start_slow_reconnect(generation, replace_session, false);
+                        }
                         return;
                     };
                     attempt += 1;
@@ -2526,7 +2874,7 @@ impl Inner {
                 let retrying = service_backoff(attempt).is_some();
                 let (outcome, unconfirmed) = self
                     .clone()
-                    .connect_with_replace(false, false, retrying, replace_session)
+                    .connect_with_replace(false, false, retrying, replace_session, false)
                     .await;
                 if outcome.is_ok() {
                     return;
@@ -2539,12 +2887,13 @@ impl Inner {
                 // network path ends in Contended; any other path failure is
                 // retried after the pause; anything else (core not running)
                 // stays as it is.
-                let (current, phase, reason, competitors) = self.with_data(|data| {
+                let (current, phase, reason, competitors, armed) = self.with_data(|data| {
                     (
                         data.machine.generation,
                         data.machine.phase,
                         data.machine.reason.clone(),
                         data.machine.competitors.clone(),
+                        data.machine.kill_switch_armed,
                     )
                 });
                 // The new core's first check found the routing taken again.
@@ -2591,7 +2940,12 @@ impl Inner {
                         self.transition(current, ConnectionPhase::Contended, reason, true);
                         return;
                     }
-                    _ => return,
+                    other => {
+                        if armed && should_slow_reconnect(phase, other.as_ref()) {
+                            self.start_slow_reconnect(current, replace_session, false);
+                        }
+                        return;
+                    }
                 }
             }
         })
@@ -3014,6 +3368,80 @@ async fn sleep_while_on(inner: &Inner, generation: u64, duration: Duration) -> b
     }
 }
 
+/// Slow-backoff auto-reconnect loop while Kill Switch holds traffic blocked in
+/// `Error`. Retries every [`SLOW_BACKOFF_INTERVAL`] (60 s in production), wakes
+/// early on `network_changed` after `NETWORK_WAKE_MIN_PAUSE`, and stops on any
+/// user action, recovery, or non-retryable contention (`ServiceBusy`,
+/// `ServiceOwnedByAnotherUser`, `TUN_ROUTING_TAKEN_OVER`, etc.).
+async fn slow_reconnect_loop(
+    inner: Arc<Inner>,
+    mut generation: u64,
+    mut replace_session: Option<SessionRef>,
+    mut immediate: bool,
+) {
+    loop {
+        if !immediate {
+            let interval = *inner
+                .slow_backoff_interval
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let resume_at = Instant::now() + interval;
+            let earliest_wake = Instant::now() + NETWORK_WAKE_MIN_PAUSE.min(interval);
+            loop {
+                tokio::select! {
+                    () = tokio::time::sleep_until(resume_at) => break,
+                    () = inner.network_changed.notified() => {
+                        if Instant::now() < earliest_wake {
+                            continue;
+                        }
+                        tracing::info!(
+                            generation,
+                            "kill switch slow reconnect: network changed; retrying now"
+                        );
+                        tokio::time::sleep(NETWORK_SETTLE).await;
+                        break;
+                    }
+                }
+            }
+        }
+        immediate = false;
+        let _operation = inner.operation.lock().await;
+        let eligible = inner.with_data(|data| {
+            data.machine.generation == generation
+                && data.machine.kill_switch_armed
+                && data.profile.is_some()
+                && should_slow_reconnect(data.machine.phase, data.machine.reason.as_ref())
+        });
+        if !eligible {
+            return;
+        }
+        tracing::info!(
+            generation,
+            "kill switch slow reconnect: attempting background recovery"
+        );
+        let (outcome, unconfirmed) = inner
+            .clone()
+            .connect_with_replace(false, false, false, replace_session, false)
+            .await;
+        if outcome.is_ok() {
+            return;
+        }
+        replace_session = unconfirmed;
+        let (current, phase, armed, reason) = inner.with_data(|data| {
+            (
+                data.machine.generation,
+                data.machine.phase,
+                data.machine.kill_switch_armed,
+                data.machine.reason.clone(),
+            )
+        });
+        if !armed || !should_slow_reconnect(phase, reason.as_ref()) {
+            return;
+        }
+        generation = current;
+    }
+}
+
 async fn lease_loop(inner: Arc<Inner>, session: SessionRef) {
     let generation = session.generation;
     loop {
@@ -3046,6 +3474,7 @@ async fn lease_loop(inner: Arc<Inner>, session: SessionRef) {
                     if let Some((info, retryable)) = ownership_lost(&error) {
                         // Taken over: no reconnect attempt, just "in use elsewhere".
                         tracing::info!("enhanced mode: connection taken over ({:?})", info.code);
+                        inner.with_data(|data| data.machine.kill_switch_armed = false);
                         inner.transition(
                             generation,
                             ConnectionPhase::Contended,
@@ -3180,6 +3609,7 @@ async fn watch_loop(inner: Arc<Inner>, session: SessionRef) {
         WatchVerdict::Fallback => {}
         WatchVerdict::TakenOver(info) => {
             tracing::info!("enhanced mode: connection taken over ({:?})", info.code);
+            inner.with_data(|data| data.machine.kill_switch_armed = false);
             inner.transition(generation, ConnectionPhase::Contended, Some(info), true);
         }
         WatchVerdict::Recover(cause) => {
@@ -4283,6 +4713,15 @@ mod tests {
         /// one a (re)install leaves behind does.
         rejects: AtomicBool,
         rejects_after_install: AtomicBool,
+        /// Kill Switch capability & live armed state mirrored from service.
+        kill_switch_supported: AtomicBool,
+        kill_switch_armed: AtomicBool,
+        /// `kill_switch` flag passed to each `connect` call.
+        connect_kill_switch: Mutex<Vec<bool>>,
+        /// `keep_kill_switch` flag passed to each `disconnect` call.
+        disconnect_keep_kill_switch: Mutex<Vec<bool>>,
+        /// `enabled` flag passed to each `set_kill_switch` call.
+        set_kill_switch_calls: Mutex<Vec<bool>>,
     }
 
     impl FakeService {
@@ -4303,6 +4742,8 @@ mod tests {
         fn status(&self) -> ServiceStatus {
             ServiceStatus {
                 service_build_id: self.build_id.lock().unwrap().clone(),
+                kill_switch_supported: self.kill_switch_supported.load(Ordering::SeqCst),
+                kill_switch_armed: self.kill_switch_armed.load(Ordering::SeqCst),
                 ..self.session_status()
             }
         }
@@ -4354,6 +4795,7 @@ mod tests {
                     service: "PPVPN Service".into(),
                     version: "1.0.0".into(),
                     build_id: self.build_id.lock().unwrap().clone(),
+                    kill_switch_supported: self.kill_switch_supported.load(Ordering::SeqCst),
                     ..VersionInfo::default()
                 })
             })
@@ -4374,10 +4816,12 @@ mod tests {
             replace_session: Option<&'a SessionRef>,
             routing_mode: RoutingMode,
             choices: &'a core_ipc::ApplyChoices,
+            kill_switch: bool,
         ) -> BoxFuture<'a, Result<u32, ServiceError>> {
             Box::pin(async move {
                 self.connects.fetch_add(1, Ordering::SeqCst);
                 self.routing_modes.lock().unwrap().push(routing_mode);
+                self.connect_kill_switch.lock().unwrap().push(kill_switch);
                 self.replace_sessions
                     .lock()
                     .unwrap()
@@ -4385,6 +4829,12 @@ mod tests {
                 self.connect_times.lock().unwrap().push(Instant::now());
                 self.check()?;
                 if let Some(error) = self.connect_error.lock().unwrap().clone() {
+                    if kill_switch
+                        && !error.starts_with(KILL_SWITCH_ARM_FAILED)
+                        && !error.starts_with(KILL_SWITCH_UNSUPPORTED)
+                    {
+                        self.kill_switch_armed.store(true, Ordering::SeqCst);
+                    }
                     return Err(ServiceError::Failed(error));
                 }
                 // Mirrors service/src/core.rs `ownership` across both foreign
@@ -4410,6 +4860,14 @@ mod tests {
                             "CONNECTION_OWNED_BY_ANOTHER_SESSION".into(),
                         ));
                     }
+                }
+                if kill_switch {
+                    if !self.kill_switch_supported.load(Ordering::SeqCst) {
+                        return Err(ServiceError::Failed(KILL_SWITCH_UNSUPPORTED.into()));
+                    }
+                    self.kill_switch_armed.store(true, Ordering::SeqCst);
+                } else {
+                    self.kill_switch_armed.store(false, Ordering::SeqCst);
                 }
                 let revision = profile["revision"].as_str().unwrap_or_default().to_string();
                 *self.owner.lock().unwrap() = Some((session.clone(), revision));
@@ -4496,9 +4954,14 @@ mod tests {
         fn disconnect<'a>(
             &'a self,
             session: &'a SessionRef,
+            keep_kill_switch: bool,
         ) -> BoxFuture<'a, Result<(), ServiceError>> {
             Box::pin(async move {
                 self.disconnects.fetch_add(1, Ordering::SeqCst);
+                self.disconnect_keep_kill_switch
+                    .lock()
+                    .unwrap()
+                    .push(keep_kill_switch);
                 let delay = *self.disconnect_delay.lock().unwrap();
                 if let Some(delay) = delay {
                     tokio::time::sleep(delay).await;
@@ -4507,6 +4970,9 @@ mod tests {
                 if let Some(stops_late) = *self.disconnect_times_out.lock().unwrap() {
                     if stops_late {
                         *self.owner.lock().unwrap() = None;
+                        if !keep_kill_switch {
+                            self.kill_switch_armed.store(false, Ordering::SeqCst);
+                        }
                     }
                     return Err(ServiceError::Unavailable("service call timed out".into()));
                 }
@@ -4520,7 +4986,13 @@ mod tests {
                     }
                 };
                 if !released {
+                    if !keep_kill_switch && self.kill_switch_armed.swap(false, Ordering::SeqCst) {
+                        return Ok(());
+                    }
                     return Err(ServiceError::Failed("CONNECTION_NOT_ACTIVE".into()));
+                }
+                if !keep_kill_switch {
+                    self.kill_switch_armed.store(false, Ordering::SeqCst);
                 }
                 let engine = self.stop_engine_on_disconnect.lock().unwrap().clone();
                 if let Some(engine) = engine {
@@ -4529,6 +5001,21 @@ mod tests {
                     })?;
                 }
                 Ok(())
+            })
+        }
+
+        fn set_kill_switch(
+            &self,
+            enabled: bool,
+        ) -> BoxFuture<'_, Result<ServiceStatus, ServiceError>> {
+            Box::pin(async move {
+                self.set_kill_switch_calls.lock().unwrap().push(enabled);
+                self.check()?;
+                if enabled && !self.kill_switch_supported.load(Ordering::SeqCst) {
+                    return Err(ServiceError::Failed(KILL_SWITCH_UNSUPPORTED.into()));
+                }
+                self.kill_switch_armed.store(enabled, Ordering::SeqCst);
+                Ok(self.status())
             })
         }
 
@@ -4721,6 +5208,9 @@ mod tests {
             self.uninstalls.fetch_add(1, Ordering::SeqCst);
             self.installed.store(false, Ordering::SeqCst);
             self.service.available.store(false, Ordering::SeqCst);
+            self.service
+                .kill_switch_armed
+                .store(false, Ordering::SeqCst);
             *self.service.owner.lock().unwrap() = None;
             Ok(())
         }
@@ -4757,6 +5247,7 @@ mod tests {
     ) -> Harness {
         let service = Arc::new(FakeService::default());
         service.available.store(installed, Ordering::SeqCst);
+        service.kill_switch_supported.store(true, Ordering::SeqCst);
         *service.build_id.lock().unwrap() = Some(BUILD.into());
         *service.installed_build_id.lock().unwrap() = Some(BUILD.into());
         let hooks = Arc::new(FakeHooks {
@@ -4780,6 +5271,7 @@ mod tests {
             routing: Default::default(),
             ingress_pins: Default::default(),
             route_dispatch: Default::default(),
+            kill_switch: Default::default(),
             selection: crate::session::SelectionSource::new({
                 let selection = selection.clone();
                 move || selection.lock().unwrap().clone()
@@ -7786,11 +8278,190 @@ mod tests {
 
         // A late release of an earlier session cannot touch the new core.
         for stale in [&original, &failed_session] {
-            assert!(h.service.disconnect(stale).await.is_err());
+            assert!(h.service.disconnect(stale, false).await.is_err());
         }
         assert_eq!(app.state().phase, ConnectionPhase::On);
         assert!(h.service.owner.lock().unwrap().is_some());
         app.shutdown().await;
+        h.enhanced.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn kill_switch_fail_closed_on_legacy_service_and_arm_failure() {
+        let h = harness(true);
+        h.enhanced.inner.config.kill_switch.set(true);
+        h.service
+            .kill_switch_supported
+            .store(false, Ordering::SeqCst);
+        h.enhanced.set_profile(PROFILE_R1, "r1").await.unwrap();
+
+        let err = h.enhanced.enable().await.unwrap_err();
+        assert!(matches!(
+            err,
+            ClientError::Failed {
+                code: ErrorCode::ServiceIncompatible,
+                ..
+            }
+        ));
+        assert_eq!(
+            h.service.connects.load(Ordering::SeqCst),
+            0,
+            "must refuse before asking legacy service to connect"
+        );
+        let state = h.enhanced.state();
+        assert_eq!(state.phase, ConnectionPhase::Error);
+        assert!(!state.kill_switch_blocked);
+        assert!(state
+            .reason
+            .unwrap()
+            .detail
+            .starts_with(KILL_SWITCH_UNSUPPORTED));
+
+        // Supported service whose firewall arm fails: also fail-closed and disarmed.
+        h.service
+            .kill_switch_supported
+            .store(true, Ordering::SeqCst);
+        *h.service.connect_error.lock().unwrap() =
+            Some(format!("{KILL_SWITCH_ARM_FAILED}: pfctl denied"));
+        let err = h.enhanced.enable().await.unwrap_err();
+        assert!(matches!(
+            err,
+            ClientError::Failed {
+                code: ErrorCode::ConnectFailed,
+                ..
+            }
+        ));
+        assert!(!h.service.kill_switch_armed.load(Ordering::SeqCst));
+        assert!(!h.enhanced.state().kill_switch_blocked);
+        h.enhanced.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn kill_switch_stays_armed_through_fast_recovery_and_slow_backoff_reconnects() {
+        let h = harness(true);
+        h.enhanced.inner.config.kill_switch.set(true);
+        h.enhanced
+            .set_slow_backoff_interval(Duration::from_millis(60));
+        h.enhanced.set_lease_interval(Duration::from_millis(20));
+        h.enhanced.set_profile(PROFILE_R1, "r1").await.unwrap();
+        h.enhanced.enable().await.unwrap();
+        assert!(h.service.kill_switch_armed.load(Ordering::SeqCst));
+        assert!(!h.enhanced.state().kill_switch_blocked);
+
+        // Service stops answering: lease renewal triggers recovery, fast backoff
+        // exhausts, entering blocked Error state while Kill Switch stays armed.
+        h.service.available.store(false, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let s = h.enhanced.state();
+            if s.phase == ConnectionPhase::Error && s.kill_switch_blocked {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for blocked Error: {s:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(h.service.kill_switch_armed.load(Ordering::SeqCst));
+
+        // Service comes back: 60 s slow-backoff auto-reconnect restores On!
+        h.service.available.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let s = h.enhanced.state();
+            if s.phase == ConnectionPhase::On {
+                assert!(!s.kill_switch_blocked);
+                assert!(h.service.kill_switch_armed.load(Ordering::SeqCst));
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for slow reconnect: {s:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        h.enhanced.disable().await.unwrap();
+        assert!(!h.service.kill_switch_armed.load(Ordering::SeqCst));
+        assert_eq!(h.enhanced.state().phase, ConnectionPhase::Off);
+    }
+
+    #[tokio::test]
+    async fn kill_switch_network_changed_wakes_slow_reconnect_early() {
+        let h = harness(true);
+        h.enhanced.inner.config.kill_switch.set(true);
+        h.enhanced
+            .set_slow_backoff_interval(Duration::from_secs(30));
+        h.enhanced.set_profile(PROFILE_R1, "r1").await.unwrap();
+
+        // Start fails after arming kill switch -> enters blocked Error & starts slow backoff.
+        *h.service.connect_error.lock().unwrap() = Some("CORE_START_FAILED: boom".into());
+        assert!(h.enhanced.enable().await.is_err());
+        let state = h.enhanced.state();
+        assert_eq!(state.phase, ConnectionPhase::Error);
+        assert!(state.kill_switch_blocked);
+
+        // Clear error and fire network_changed after cooldown: wakes well before 30 s.
+        *h.service.connect_error.lock().unwrap() = None;
+        tokio::time::sleep(NETWORK_WAKE_MIN_PAUSE + Duration::from_millis(20)).await;
+        h.enhanced.network_changed();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if h.enhanced.state().phase == ConnectionPhase::On {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "network_changed did not wake slow reconnect"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        h.enhanced.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn kill_switch_restore_detects_leftover_block_and_disarms_on_disable_or_toggle_off() {
+        let h = harness(true);
+        h.enhanced.inner.config.kill_switch.set(true);
+        h.enhanced.set_profile(PROFILE_R1, "r1").await.unwrap();
+        h.enhanced.enable().await.unwrap();
+
+        // Simulate UI crash -> 45s lease expired -> core stopped, Kill Switch still armed.
+        *h.service.owner.lock().unwrap() = None;
+        assert!(h.service.kill_switch_armed.load(Ordering::SeqCst));
+
+        // Relaunched app without profile yet enters explicit blocked Error state.
+        let relaunched = Enhanced::new(
+            h.enhanced.inner.config.clone(),
+            h.service.clone(),
+            h.hooks.clone(),
+            None,
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+        );
+        relaunched.restore().await;
+        let state = relaunched.state();
+        assert_eq!(state.phase, ConnectionPhase::Error);
+        assert!(state.kill_switch_blocked);
+        assert_eq!(state.reason.unwrap().detail, KILL_SWITCH_RESTORED_BLOCKED);
+
+        // Explicit disable immediately disarms Kill Switch and restores network.
+        relaunched.disable().await.unwrap();
+        assert_eq!(relaunched.state().phase, ConnectionPhase::Off);
+        assert!(!relaunched.state().kill_switch_blocked);
+        assert!(!h.service.kill_switch_armed.load(Ordering::SeqCst));
+
+        // Turning Kill Switch toggle off while connected immediately disarms without dropping VPN.
+        relaunched.set_profile(PROFILE_R1, "r1").await.unwrap();
+        relaunched.enable().await.unwrap();
+        assert!(h.service.kill_switch_armed.load(Ordering::SeqCst));
+        relaunched.inner.config.kill_switch.set(false);
+        relaunched.set_kill_switch_live(false).await.unwrap();
+        assert!(!h.service.kill_switch_armed.load(Ordering::SeqCst));
+        assert_eq!(relaunched.state().phase, ConnectionPhase::On);
+
+        relaunched.shutdown().await;
         h.enhanced.shutdown().await;
     }
 }

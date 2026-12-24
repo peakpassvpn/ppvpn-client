@@ -405,6 +405,18 @@ impl Engine {
         self.inner.network_kind()
     }
 
+    /// The active TUN interface name while running (e.g. `utunN` on macOS,
+    /// `PPVPN` on Windows, `ppvpn0` on Linux); `None` when not running or
+    /// without a TUN inbound.
+    pub fn tun_name(&self) -> Option<String> {
+        let live = self.inner.live();
+        if !live.running || live.shut_down {
+            return None;
+        }
+        drop(live);
+        self.inner.runtime.tun_name()
+    }
+
     /// The authoritative snapshot (section 5).
     pub fn status(&self) -> Status {
         self.inner.host_read();

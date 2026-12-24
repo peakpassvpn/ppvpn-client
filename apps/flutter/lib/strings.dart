@@ -312,6 +312,16 @@ const _zh = <String, String>{
   'fr_driver': 'Windows 隧道驱动不可用，请重新安装最新版客户端后重试。',
   'fr_permission': '系统拒绝了隧道启动权限，请重新授权安装系统服务后重试。',
   'fr_tunBusy': '隧道资源正被占用，请断开现有 VPN 连接后重试。',
+  'fr_killSwitchUnsupported': '当前系统服务版本不支持断线保护，已拒绝连接以防止流量泄漏。请更新并重新安装系统服务后重试。',
+  'fr_killSwitchArmFailed': '断线保护防火墙规则未能启用，已拒绝连接以防止流量泄漏。请检查系统防火墙权限后重试。',
+  'killSwitch': '断线保护',
+  'killSwitchD': '仅用于增强模式：隧道异常中断时阻断非局域网直连流量，防止真实 IP 泄漏。',
+  'h_killSwitchBlocked': '断线保护生效中 · 已阻断直连流量',
+  'd_killSwitchBlocked': '已阻断非局域网直连流量并持续尝试自动重连；你可立即重试，或断开连接以恢复网络。',
+  'd_killSwitchRestored': '上次连接异常退出，断线保护仍在阻断直连流量。正在自动恢复，也可断开连接以恢复网络。',
+  'd_killSwitchContended': '断线保护仍在阻断非局域网直连流量。请先关闭冲突 VPN 后立即重试，或断开连接以恢复网络。',
+  'disconnectRestore': '断开连接（恢复网络）',
+  'retryNow': '立即重试',
   'copyDiagnostics': '复制诊断信息',
   // The tray (#401 step 3), from the handoff, and its own line for access
   // limited, which has no handoff string (marked).
@@ -628,6 +638,16 @@ const _en = <String, String>{
   'fr_driver': 'The Windows tunnel driver is unavailable. Reinstall the latest app and try again.',
   'fr_permission': 'The system denied permission to start the tunnel. Authorize the system service installation again, then retry.',
   'fr_tunBusy': 'Tunnel resources are in use. Disconnect the existing VPN connection, then retry.',
+  'fr_killSwitchUnsupported': 'The installed system service does not support Kill Switch. Connection was refused to prevent traffic leaks. Reinstall the latest system service and retry.',
+  'fr_killSwitchArmFailed': 'Could not arm Kill Switch firewall rules. Connection was refused to prevent traffic leaks. Check firewall permissions and retry.',
+  'killSwitch': 'Kill Switch',
+  'killSwitchD': 'Enhanced Mode only: blocks non-LAN direct traffic if the tunnel drops unexpectedly to prevent IP leaks.',
+  'h_killSwitchBlocked': 'Kill Switch Active · Direct Traffic Blocked',
+  'd_killSwitchBlocked': 'Non-LAN direct traffic is blocked while reconnecting in the background. Retry now or disconnect to restore network access.',
+  'd_killSwitchRestored': 'The previous session ended unexpectedly while Kill Switch remained active. Reconnecting automatically, or disconnect to restore network access.',
+  'd_killSwitchContended': 'Kill Switch is still blocking non-LAN direct traffic. Close the conflicting VPN and retry, or disconnect to restore network access.',
+  'disconnectRestore': 'Disconnect (Restore Network)',
+  'retryNow': 'Retry Now',
   'copyDiagnostics': 'Copy diagnostics',
   // The tray (#401 step 3), from the handoff, and its own line for access
   // limited, which has no handoff string (marked).

@@ -77,6 +77,10 @@ pub enum Command {
     /// shows in [`VersionInfo::last_update`]. A service that predates this
     /// command closes the connection without an answer.
     InstallUpdate,
+    /// Payload: a [`SetKillSwitchPayload`]. Arms (while connected) or
+    /// immediately disarms the session-scoped Kill Switch firewall rules and
+    /// returns the updated [`Status`].
+    SetKillSwitch,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -259,6 +263,25 @@ pub struct ConnectPayload {
     pub routing_mode: Option<String>,
     #[serde(flatten)]
     pub choices: ApplyChoices,
+    /// Arm session-scoped Kill Switch before starting the TUN core.
+    /// Absent (`false`) from older clients.
+    #[serde(default)]
+    pub kill_switch: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DisconnectPayload {
+    #[serde(flatten)]
+    pub session: SessionRef,
+    /// When `true` (used during automatic recovery / reconnect gaps), keep
+    /// Kill Switch firewall rules armed after stopping the TUN instance.
+    #[serde(default)]
+    pub keep_kill_switch: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SetKillSwitchPayload {
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -300,6 +323,13 @@ pub struct Status {
     pub generation: u64,
     pub profile_revision: Option<String>,
     pub lease_expires_at_ms: Option<u64>,
+    /// Whether this service supports session-scoped Kill Switch.
+    #[serde(default)]
+    pub kill_switch_supported: bool,
+    /// Whether Kill Switch firewall rules are currently armed for the caller's
+    /// OS user (hidden from other OS users like session details).
+    #[serde(default)]
+    pub kill_switch_armed: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -317,6 +347,10 @@ pub struct VersionInfo {
     pub update: Option<UpdateProgress>,
     /// The last silent update's result, if any.
     pub last_update: Option<UpdateResult>,
+    /// Whether this service supports session-scoped Kill Switch.
+    /// Absent (`false`) from older services.
+    #[serde(default)]
+    pub kill_switch_supported: bool,
 }
 
 /// `InstallUpdate`'s payload: the package the client downloaded and what

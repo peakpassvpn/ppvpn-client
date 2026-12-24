@@ -34,6 +34,7 @@ mod engine;
 mod enhanced;
 mod errors;
 mod ingress;
+mod killswitch;
 mod logging;
 mod monitor;
 mod net_observer;
@@ -168,6 +169,9 @@ pub struct ClientSnapshot {
     pub connection_mode: ConnectionMode,
     /// Rules or global routing (`Client::set_routing_mode`; persisted).
     pub routing_mode: RoutingMode,
+    /// Desktop Enhanced Mode Kill Switch (`Client::set_kill_switch`; persisted,
+    /// off by default). Always `false` on mobile.
+    pub kill_switch: bool,
     /// The one "Connect" switch, in whichever mode is selected.
     pub connection: ConnectionState,
     /// The privileged service (enhanced mode) is installed.
@@ -292,6 +296,9 @@ pub struct ConnectionState {
     /// Compatible mode replaced another app's OS proxy setting (restored on
     /// disconnect).
     pub proxy_was_foreign: bool,
+    /// Enhanced only: Kill Switch firewall rules are currently armed and
+    /// blocking direct non-tunnel traffic while the tunnel is not `On`.
+    pub kill_switch_blocked: bool,
     /// Replica and latency of the current node.
     pub detail: ConnectionDetail,
 }
@@ -478,6 +485,9 @@ pub(crate) struct EnhancedState {
     pub retryable: bool,
     pub service_installed: bool,
     pub can_take_over: bool,
+    /// Kill Switch firewall rules are armed and currently blocking direct
+    /// non-tunnel traffic while enhanced mode is not `On`.
+    pub kill_switch_blocked: bool,
     /// Apps the pre-connect conflict check found owning the network (with
     /// `NetworkPathContended` / `PREFLIGHT_CONFLICT`); empty otherwise.
     pub competitors: Vec<String>,
@@ -615,6 +625,8 @@ pub struct Client {
     compat: compat::Compat,
     /// Rules / global, shared with both cores (`snapshot.routing_mode`).
     routing: routing::RoutingModeCell,
+    /// Desktop Enhanced Mode Kill Switch preference (`snapshot.kill_switch`).
+    kill_switch: killswitch::KillSwitchCell,
     /// Ingress pins, shared with both cores (`snapshot.ingress_pins`).
     ingress_pins: ingress::PinsCell,
     /// Ordered ingress map and failover policy shared with all cores.
@@ -888,6 +900,15 @@ impl Client {
         self.finish_action(result)
     }
 
+    /// Enable or disable desktop Enhanced Mode Kill Switch (persisted, off by
+    /// default). Turning it off disarms any active or blocked firewall rules
+    /// immediately; turning it on while connected arms Kill Switch live
+    /// (strict Fail-Closed).
+    pub async fn set_kill_switch(&self, enabled: bool) -> Result<(), ClientError> {
+        let result = self.change_kill_switch(enabled).await;
+        self.finish_action(result)
+    }
+
     /// Take over the enhanced-mode connection from another session of this OS
     /// user ("Use on this device"). Only valid while
     /// `ConnectionState::can_take_over`; a different user's connection fails
@@ -973,10 +994,16 @@ impl Client {
                 connection::load_mode(&config.data_dir)
             },
             routing_mode: connection::load_routing_mode(&config.data_dir),
+            kill_switch: if cores::PHONE {
+                false
+            } else {
+                connection::load_kill_switch(&config.data_dir)
+            },
             ingress_pins: ingress::records(&ingress::load(&config.data_dir)),
             ..ClientSnapshot::default()
         };
         let routing = routing::RoutingModeCell::new(snapshot.routing_mode);
+        let kill_switch = killswitch::KillSwitchCell::new(snapshot.kill_switch);
         let ingress_pins = ingress::PinsCell::new(ingress::load(&config.data_dir));
         let route_dispatch_cell = route_dispatch::RouteDispatchCell::default();
         let client = Arc::new_cyclic(|this| {
@@ -989,6 +1016,7 @@ impl Client {
                 routing.clone(),
                 ingress_pins.clone(),
                 route_dispatch_cell.clone(),
+                kill_switch.clone(),
                 this,
             );
             let tunnel = cores::build_tunnel(
@@ -1014,6 +1042,7 @@ impl Client {
                 tunnel,
                 compat,
                 routing,
+                kill_switch,
                 ingress_pins,
                 route_dispatch_cell,
                 route_dispatch_ctrl: Mutex::default(),

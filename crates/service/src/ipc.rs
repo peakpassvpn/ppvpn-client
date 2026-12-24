@@ -6,8 +6,9 @@ use crate::core::CORE;
 #[cfg(any(unix, test))]
 use crate::protocol::InstallUpdatePayload;
 use crate::protocol::{
-    Command, ConnectPayload, CoreApiPayload, HandshakePayload, HandshakeResponse, Request,
-    Response, SessionRef, UpdateProfilePayload, VersionInfo,
+    Command, ConnectPayload, CoreApiPayload, DisconnectPayload, HandshakePayload,
+    HandshakeResponse, Request, Response, SessionRef, SetKillSwitchPayload, UpdateProfilePayload,
+    VersionInfo,
 };
 use anyhow::Result;
 use once_cell::sync::Lazy;
@@ -163,7 +164,7 @@ fn handle(req: Request, caller: &Caller) -> Result<Response> {
     // the frequent calls only when slow (a stalled request shows either way).
     let changes = matches!(
         command,
-        Command::Connect | Command::Disconnect | Command::UpdateProfile
+        Command::Connect | Command::Disconnect | Command::UpdateProfile | Command::SetKillSwitch
     );
     if changes {
         log::info!("{command:?} from pid {client_pid}");
@@ -277,6 +278,7 @@ fn handle_with(req: Request, caller: &Caller, stopping: bool) -> Result<Response
                 build: crate::update::build_number(),
                 update,
                 last_update,
+                kill_switch_supported: crate::killswitch::platform_supported(),
             };
             signed_ok(req.id, serde_json::to_value(info)?, &auth.key)
         }
@@ -319,14 +321,33 @@ fn handle_with(req: Request, caller: &Caller, stopping: bool) -> Result<Response
             }
         }
         Command::Disconnect => {
-            let session: SessionRef = match serde_json::from_value(req.payload) {
+            let payload: DisconnectPayload = match serde_json::from_value(req.payload) {
                 Ok(payload) => payload,
                 Err(error) => {
                     return signed_error(req.id, format!("bad payload: {error}"), &auth.key)
                 }
             };
-            match CORE.lock().disconnect(&session, caller_user) {
+            match CORE.lock().disconnect_with(
+                &payload.session,
+                caller_user,
+                payload.keep_kill_switch,
+            ) {
                 Ok(()) => signed_ok(req.id, serde_json::json!({}), &auth.key),
+                Err(error) => signed_error(req.id, error.to_string(), &auth.key),
+            }
+        }
+        Command::SetKillSwitch => {
+            let payload: SetKillSwitchPayload = match serde_json::from_value(req.payload) {
+                Ok(payload) => payload,
+                Err(error) => {
+                    return signed_error(req.id, format!("bad payload: {error}"), &auth.key)
+                }
+            };
+            if stopping && payload.enabled {
+                return signed_error(req.id, SERVICE_STOPPING, &auth.key);
+            }
+            match CORE.lock().set_kill_switch(payload.enabled, caller_user) {
+                Ok(status) => signed_ok(req.id, serde_json::to_value(status)?, &auth.key),
                 Err(error) => signed_error(req.id, error.to_string(), &auth.key),
             }
         }

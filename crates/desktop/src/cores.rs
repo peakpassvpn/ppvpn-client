@@ -82,6 +82,7 @@ pub(crate) fn build_cores(
     routing: crate::routing::RoutingModeCell,
     ingress_pins: crate::ingress::PinsCell,
     route_dispatch: crate::route_dispatch::RouteDispatchCell,
+    kill_switch: crate::killswitch::KillSwitchCell,
     this: &Weak<Client>,
 ) -> (StandardCore, Enhanced, crate::compat::Compat) {
     // Both cores apply every profile with the current selection.
@@ -134,6 +135,7 @@ pub(crate) fn build_cores(
             routing,
             ingress_pins,
             route_dispatch,
+            kill_switch,
             selection,
             ..EnhancedConfig::from_client(config)
         },
@@ -842,6 +844,7 @@ pub(crate) mod test_support {
             _: Option<&'a SessionRef>,
             _: crate::RoutingMode,
             _: &'a crate::core_ipc::ApplyChoices,
+            _: bool,
         ) -> BoxFuture<'a, Result<u32, ServiceError>> {
             Box::pin(async { unavailable() })
         }
@@ -860,7 +863,11 @@ pub(crate) mod test_support {
         ) -> BoxFuture<'a, Result<ServiceStatus, ServiceError>> {
             Box::pin(async { unavailable() })
         }
-        fn disconnect<'a>(&'a self, _: &'a SessionRef) -> BoxFuture<'a, Result<(), ServiceError>> {
+        fn disconnect<'a>(
+            &'a self,
+            _: &'a SessionRef,
+            _: bool,
+        ) -> BoxFuture<'a, Result<(), ServiceError>> {
             Box::pin(async { unavailable() })
         }
         fn core_api<'a>(
@@ -1225,6 +1232,7 @@ mod tests {
             replace_session: Option<&'a SessionRef>,
             routing: crate::RoutingMode,
             choices: &'a ApplyChoices,
+            kill_switch: bool,
         ) -> BoxFuture<'a, Result<u32, ServiceError>> {
             NoService.connect(
                 session,
@@ -1233,6 +1241,7 @@ mod tests {
                 replace_session,
                 routing,
                 choices,
+                kill_switch,
             )
         }
         fn update_profile<'a>(
@@ -1253,6 +1262,7 @@ mod tests {
         fn disconnect<'a>(
             &'a self,
             session: &'a SessionRef,
+            _keep_kill_switch: bool,
         ) -> BoxFuture<'a, Result<(), ServiceError>> {
             Box::pin(async move {
                 assert_eq!(session.session_id, "team-one-session");

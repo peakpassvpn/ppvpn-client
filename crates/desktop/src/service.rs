@@ -75,6 +75,8 @@ pub(crate) enum Command {
     Watch,
     /// Silent desktop update (#548, docs/host-integration.md section 16).
     InstallUpdate,
+    /// Arm (while connected) or immediately disarm session-scoped Kill Switch.
+    SetKillSwitch,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,6 +136,22 @@ struct ProfilePayload<'a> {
     /// core's `apply-profile`; older services ignore them.
     #[serde(flatten)]
     choices: &'a ApplyChoices,
+    /// Arm session-scoped Kill Switch before starting the TUN core.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    kill_switch: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct DisconnectPayload<'a> {
+    #[serde(flatten)]
+    session: &'a SessionRef,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    keep_kill_switch: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SetKillSwitchPayload {
+    enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -158,6 +176,12 @@ pub(crate) struct ServiceStatus {
     pub generation: u64,
     pub profile_revision: Option<String>,
     pub lease_expires_at_ms: Option<u64>,
+    /// Whether this service supports session-scoped Kill Switch.
+    #[serde(default)]
+    pub kill_switch_supported: bool,
+    /// Whether Kill Switch firewall rules are currently armed for this OS user.
+    #[serde(default)]
+    pub kill_switch_armed: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,6 +202,9 @@ pub(crate) struct VersionInfo {
     /// The last silent update's result, if any.
     #[serde(default)]
     pub last_update: Option<UpdateResult>,
+    /// Whether this service supports session-scoped Kill Switch.
+    #[serde(default)]
+    pub kill_switch_supported: bool,
 }
 
 /// `InstallUpdate`'s payload (section 16.2).
@@ -369,7 +396,8 @@ pub(crate) fn service_reason_error_code(code: &str) -> ErrorCode {
         "CONNECTION_OWNED_BY_ANOTHER_USER" => ErrorCode::ServiceOwnedByAnotherUser,
         "PROFILE_SCHEMA_UNSUPPORTED"
         | "CORE_SCHEMA_CAPABILITY_MISSING"
-        | "CORE_API_UNSUPPORTED" => ErrorCode::ServiceIncompatible,
+        | "CORE_API_UNSUPPORTED"
+        | "KILL_SWITCH_UNSUPPORTED" => ErrorCode::ServiceIncompatible,
         "PROFILE_REVISION_REQUIRED" | "PROFILE_SCHEMA_REQUIRED" => ErrorCode::ProfileInvalid,
         // The service is shutting down: retried after a pause.
         "SERVICE_STOPPING" => ErrorCode::ServiceUnavailable,
@@ -634,6 +662,7 @@ pub(crate) trait ServiceApi: Send + Sync {
     /// another session of the same OS user (service capability `take_over`);
     /// `replace_session` replaces a core still owned by that exact previous
     /// session of the same OS user.
+    #[allow(clippy::too_many_arguments)]
     fn connect<'a>(
         &'a self,
         session: &'a SessionRef,
@@ -642,6 +671,7 @@ pub(crate) trait ServiceApi: Send + Sync {
         replace_session: Option<&'a SessionRef>,
         routing_mode: RoutingMode,
         choices: &'a ApplyChoices,
+        kill_switch: bool,
     ) -> BoxFuture<'a, Result<u32, ServiceError>>;
     /// Apply `profile` (or the same profile in another `routing_mode`) to
     /// the running core without a reconnect, with `choices`.
@@ -656,8 +686,23 @@ pub(crate) trait ServiceApi: Send + Sync {
         &'a self,
         session: &'a SessionRef,
     ) -> BoxFuture<'a, Result<ServiceStatus, ServiceError>>;
-    fn disconnect<'a>(&'a self, session: &'a SessionRef)
-        -> BoxFuture<'a, Result<(), ServiceError>>;
+    fn disconnect<'a>(
+        &'a self,
+        session: &'a SessionRef,
+        keep_kill_switch: bool,
+    ) -> BoxFuture<'a, Result<(), ServiceError>>;
+    /// Arms (while connected) or immediately disarms Kill Switch on the
+    /// service. Services predating Kill Switch reject or close on this command.
+    fn set_kill_switch(
+        &self,
+        _enabled: bool,
+    ) -> BoxFuture<'_, Result<ServiceStatus, ServiceError>> {
+        Box::pin(async {
+            Err(ServiceError::Failed(
+                "KILL_SWITCH_UNSUPPORTED: service does not support kill switch".to_string(),
+            ))
+        })
+    }
     /// Forward one Core API call to the session's core.
     fn core_api<'a>(
         &'a self,
@@ -1040,6 +1085,7 @@ impl ServiceApi for ServiceClient {
         replace_session: Option<&'a SessionRef>,
         routing_mode: RoutingMode,
         choices: &'a ApplyChoices,
+        kill_switch: bool,
     ) -> BoxFuture<'a, Result<u32, ServiceError>> {
         Box::pin(async move {
             let payload = encode(ProfilePayload {
@@ -1050,6 +1096,7 @@ impl ServiceApi for ServiceClient {
                 allowed_rule_set_hosts: &self.rule_set_hosts,
                 routing_mode: crate::routing::wire_name(routing_mode),
                 choices,
+                kill_switch,
             })?;
             let data = self.call(Command::Connect, payload, LONG_CALL).await?;
             data.get("pid")
@@ -1075,6 +1122,7 @@ impl ServiceApi for ServiceClient {
                 allowed_rule_set_hosts: &self.rule_set_hosts,
                 routing_mode: crate::routing::wire_name(routing_mode),
                 choices,
+                kill_switch: false,
             })?;
             decode(
                 self.call(Command::UpdateProfile, payload, LONG_CALL)
@@ -1098,11 +1146,26 @@ impl ServiceApi for ServiceClient {
     fn disconnect<'a>(
         &'a self,
         session: &'a SessionRef,
+        keep_kill_switch: bool,
     ) -> BoxFuture<'a, Result<(), ServiceError>> {
         Box::pin(async move {
-            self.call(Command::Disconnect, encode(session)?, SHORT_CALL)
+            let payload = encode(DisconnectPayload {
+                session,
+                keep_kill_switch,
+            })?;
+            self.call(Command::Disconnect, payload, SHORT_CALL)
                 .await
                 .map(|_| ())
+        })
+    }
+
+    fn set_kill_switch(&self, enabled: bool) -> BoxFuture<'_, Result<ServiceStatus, ServiceError>> {
+        Box::pin(async move {
+            let payload = encode(SetKillSwitchPayload { enabled })?;
+            decode(
+                self.call(Command::SetKillSwitch, payload, SHORT_CALL)
+                    .await?,
+            )
         })
     }
 
@@ -1495,6 +1558,7 @@ mod tests {
             allowed_rule_set_hosts: &[],
             routing_mode: "rules",
             choices: &none,
+            kill_switch: false,
         })
         .unwrap();
         assert_eq!(
@@ -1509,6 +1573,7 @@ mod tests {
             allowed_rule_set_hosts: &[],
             routing_mode: "rules",
             choices: &none,
+            kill_switch: false,
         })
         .unwrap();
         assert_eq!(value["take_over"], true);
@@ -1524,6 +1589,7 @@ mod tests {
             allowed_rule_set_hosts: &[],
             routing_mode: "rules",
             choices: &none,
+            kill_switch: false,
         })
         .unwrap();
         assert_eq!(
@@ -1539,6 +1605,7 @@ mod tests {
             allowed_rule_set_hosts: &hosts,
             routing_mode: "global",
             choices: &none,
+            kill_switch: false,
         })
         .unwrap();
         assert_eq!(
@@ -1560,6 +1627,7 @@ mod tests {
             allowed_rule_set_hosts: &[],
             routing_mode: "rules",
             choices: &choices,
+            kill_switch: false,
         })
         .unwrap();
         assert_eq!(

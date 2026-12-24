@@ -45,6 +45,39 @@ import 'widgets.dart' show SwitchState;
 /// The icon's four states: not connected, in progress, connected, error.
 enum _Icon { off, busy, on, error }
 
+/// Status title shown in the desktop tray header and tooltip.
+String trayStatusTitle(rust.UiSnapshot snapshot, {String? limited}) {
+  final s = S.current;
+  return switch (snapshot.auth) {
+    rust.UiAuth.restoring => '',
+    rust.UiAuth.signedIn =>
+      limited ??
+          (snapshot.killSwitchBlocked
+              ? s('h_killSwitchBlocked')
+              : statusTitle(snapshot)),
+    _ => s('notSignedIn'),
+  };
+}
+
+/// Kill Switch quick actions shown in the desktop tray when direct traffic is
+/// currently blocked.
+List<({String id, String label})> trayKillSwitchActions(
+  rust.UiSnapshot snapshot,
+) {
+  if (!snapshot.killSwitchBlocked ||
+      snapshot.auth != rust.UiAuth.signedIn ||
+      snapshot.connectionMode != rust.UiConnectionMode.enhanced) {
+    return const [];
+  }
+  final s = S.current;
+  return [
+    (id: 'disconnect', label: s('disconnectRestore')),
+    if (snapshot.phase == rust.UiPhase.error ||
+        snapshot.phase == rust.UiPhase.contended)
+      (id: 'retry', label: s('retryNow')),
+  ];
+}
+
 class Tray {
   Tray({required this.app, required this.onOpen, required this.onQuit, this.onCheckForUpdates}) {
     _icon = TrayIcon.create();
@@ -109,8 +142,7 @@ class Tray {
     );
     final status = switch (snapshot.auth) {
       rust.UiAuth.restoring => null,
-      rust.UiAuth.signedIn => limited ?? statusTitle(snapshot),
-      _ => s('notSignedIn'),
+      _ => trayStatusTitle(snapshot, limited: limited),
     };
     final ready = signedIn && limited == null;
     final detail = [
@@ -129,6 +161,8 @@ class Tray {
         snapshot.phase,
         snapshot.connectionMode,
         snapshot.selectedNodeId,
+        snapshot.killSwitch,
+        snapshot.killSwitchBlocked,
         for (final row in nodes) '${row.node.id}:${trayNodeTitle(row.node)}:${_latencyText(row.latency)}',
       ],
       if (signedIn) snapshot.unread,
@@ -161,6 +195,20 @@ class Tray {
       menu.addItem(_label('${_dot(snapshot.phase)} $status'));
       menu.addItem(_label(detail));
       menu.addSeparator();
+      final ksActions = trayKillSwitchActions(snapshot);
+      if (ksActions.isNotEmpty) {
+        for (final action in ksActions) {
+          menu.addItem(
+            _item(
+              action.label,
+              () => unawaited(
+                action.id == 'disconnect' ? app.disconnect() : app.retry(),
+              ),
+            ),
+          );
+        }
+        menu.addSeparator();
+      }
       menu.addItem(_mode(snapshot, s('stdMode'), rust.UiConnectionMode.compatible));
       menu.addItem(_mode(snapshot, s('tunMode'), rust.UiConnectionMode.enhanced));
       final parent = MenuItem.createWithLabelAndType(

@@ -93,6 +93,8 @@ fn main() -> Result<(), anyhow::Error> {
     // The system DNS override an older service version left behind (the
     // service also removes it when it starts).
     macdns::remove_leftover("uninstall");
+    // Flush any leftover macOS pf Kill Switch anchor and hook without touching /etc/pf.conf.
+    cleanup_macos_pf_killswitch();
 
     let _ = fs::remove_file(LAUNCHD_PLIST_PATH);
     if Path::new(BUNDLE_PATH).exists() {
@@ -107,4 +109,48 @@ fn main() -> Result<(), anyhow::Error> {
 
     println!("uninstalled {SERVICE_LABEL}");
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn cleanup_macos_pf_killswitch() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    const ANCHOR: &str = "com.peakpassvpn.ppvpn/killswitch";
+    let _ = Command::new("/sbin/pfctl")
+        .args(["-a", ANCHOR, "-F", "all"])
+        .status();
+    let Ok(output) = Command::new("/sbin/pfctl").args(["-sr"]).output() else {
+        return;
+    };
+    if !output.status.success() {
+        return;
+    }
+    let rules = String::from_utf8_lossy(&output.stdout);
+    let mut found = false;
+    let mut cleaned = String::new();
+    for line in rules.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("anchor ") && trimmed.contains(ANCHOR) {
+            found = true;
+            continue;
+        }
+        cleaned.push_str(line);
+        cleaned.push('\n');
+    }
+    if !found {
+        return;
+    }
+    if let Ok(mut child) = Command::new("/sbin/pfctl")
+        .args(["-Rf", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(cleaned.as_bytes());
+        }
+        let _ = child.wait();
+    }
 }

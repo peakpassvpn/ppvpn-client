@@ -24,6 +24,8 @@ struct Settings {
     connection_mode: Option<String>,
     #[serde(default)]
     routing_mode: Option<String>,
+    #[serde(default)]
+    kill_switch: Option<bool>,
 }
 
 fn mode_name(mode: ConnectionMode) -> &'static str {
@@ -64,6 +66,16 @@ pub(crate) fn load_routing_mode(data_dir: &str) -> crate::RoutingMode {
 
 pub(crate) fn save_routing_mode(data_dir: &str, mode: crate::RoutingMode) -> Result<(), String> {
     save_setting(data_dir, "routing_mode", crate::routing::wire_name(mode))
+}
+
+/// The persisted Kill Switch setting; `false` when unset or unreadable.
+pub(crate) fn load_kill_switch(data_dir: &str) -> bool {
+    let settings = read_settings(&Path::new(data_dir).join(CLIENT_SETTINGS_FILE));
+    settings.and_then(|s| s.kill_switch).unwrap_or(false)
+}
+
+pub(crate) fn save_kill_switch(data_dir: &str, enabled: bool) -> Result<(), String> {
+    save_setting_value(data_dir, "kill_switch", serde_json::json!(enabled))
 }
 
 /// Writes one key of `client-settings.json`, keeping the others.
@@ -176,6 +188,7 @@ pub(crate) fn compose(mode: ConnectionMode, parts: &ConnectionParts) -> Connecti
                 .then(|| parts.enhanced_competitor.clone())
                 .flatten(),
             proxy_was_foreign: false,
+            kill_switch_blocked: parts.enhanced.kill_switch_blocked,
             detail: parts.detail.clone(),
         },
         ConnectionMode::Compatible => ConnectionState {
@@ -186,6 +199,7 @@ pub(crate) fn compose(mode: ConnectionMode, parts: &ConnectionParts) -> Connecti
             suggest_compatible: false,
             competitor: parts.compat.proxy_owner.clone(),
             proxy_was_foreign: parts.compat.proxy_was_foreign,
+            kill_switch_blocked: false,
             detail: parts.detail.clone(),
         },
     }
@@ -566,7 +580,7 @@ impl Client {
             mode_name(mode)
         );
         let reconnect = phase != ConnectionPhase::Off;
-        if reconnect {
+        if reconnect || mode == ConnectionMode::Compatible {
             if let Err(error) = self.disconnect_now().await {
                 tracing::warn!("disconnect before switching mode failed: {error}");
             }
@@ -576,6 +590,51 @@ impl Client {
             self.connect_now().await?;
         }
         Ok(())
+    }
+
+    /// Persists the desktop Enhanced Mode Kill Switch toggle (`client-settings.json`).
+    ///
+    /// - Turning ON while Enhanced Mode is `On` arms Kill Switch live on the
+    ///   service first (strict Fail-Closed: if the service does not support
+    ///   Kill Switch or firewall mounting fails, the toggle is NOT persisted).
+    /// - Turning ON while disconnected only persists the setting (cold/idle
+    ///   state never locks the network before connecting).
+    /// - Turning OFF immediately persists `false` and disarms any active or
+    ///   blocked Kill Switch firewall rules on the service.
+    pub(crate) async fn change_kill_switch(&self, enabled: bool) -> Result<(), ClientError> {
+        if crate::cores::PHONE {
+            return Ok(());
+        }
+        let _switch = self.mode_switch.lock().await;
+        let current = self.kill_switch.get();
+        if current == enabled {
+            return Ok(());
+        }
+        if enabled {
+            if self.connection_mode() == ConnectionMode::Enhanced {
+                self.enhanced.set_kill_switch_live(true).await?;
+            }
+            {
+                let _settings = self.settings_change.lock().await;
+                save_kill_switch(&self.config.data_dir, true)
+                    .map_err(|detail| ClientError::failed(ErrorCode::LocalStorageFailed, detail))?;
+            }
+            self.kill_switch.set(true);
+            tracing::info!("kill switch: false -> true");
+            self.publish_connection(|snapshot| snapshot.kill_switch = true);
+            Ok(())
+        } else {
+            {
+                let _settings = self.settings_change.lock().await;
+                save_kill_switch(&self.config.data_dir, false)
+                    .map_err(|detail| ClientError::failed(ErrorCode::LocalStorageFailed, detail))?;
+            }
+            self.kill_switch.set(false);
+            tracing::info!("kill switch: true -> false");
+            self.publish_connection(|snapshot| snapshot.kill_switch = false);
+            self.enhanced.set_kill_switch_live(false).await?;
+            Ok(())
+        }
     }
 }
 
@@ -631,6 +690,7 @@ mod tests {
                 retryable: true,
                 service_installed: false,
                 can_take_over: false,
+                kill_switch_blocked: false,
                 competitors: Vec::new(),
             },
             compat: CompatState {
@@ -692,6 +752,12 @@ mod tests {
         parts.enhanced.reason = None;
         assert_eq!(compose(ConnectionMode::Enhanced, &parts).competitor, None);
         assert_eq!(compatible.detail.latency_ms, Some(38));
+
+        // Kill Switch blocked flag surfaces only in Enhanced mode.
+        parts.enhanced.phase = ConnectionPhase::Error;
+        parts.enhanced.kill_switch_blocked = true;
+        assert!(compose(ConnectionMode::Enhanced, &parts).kill_switch_blocked);
+        assert!(!compose(ConnectionMode::Compatible, &parts).kill_switch_blocked);
     }
 
     #[test]

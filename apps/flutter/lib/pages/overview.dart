@@ -68,6 +68,10 @@ String statusTitle(rust.UiSnapshot snapshot) {
   final s = S.current;
   final phase = snapshot.phase;
   if (enhancedActive(snapshot)) {
+    if (snapshot.killSwitchBlocked &&
+        (phase == rust.UiPhase.error || phase == rust.UiPhase.contended)) {
+      return s('h_killSwitchBlocked');
+    }
     return switch (phase) {
       rust.UiPhase.connected => s('h_on'),
       rust.UiPhase.error => s('h_failed'),
@@ -90,14 +94,30 @@ String statusTitle(rust.UiSnapshot snapshot) {
 }
 
 /// Enhanced mode's line under the title while it has no node line to show.
-String? enhancedDetail(rust.UiSnapshot snapshot) => !enhancedActive(snapshot)
-    ? null
-    : switch (snapshot.phase) {
-        rust.UiPhase.preparing => S.current('d_preparing'),
-        rust.UiPhase.waitingPermission => S.current('d_authorizing'),
-        rust.UiPhase.disconnecting => S.current('d_disconnecting'),
-        _ => null,
-      };
+String? enhancedDetail(rust.UiSnapshot snapshot) {
+  if (!enhancedActive(snapshot)) return null;
+  if (snapshot.killSwitchBlocked) {
+    final s = S.current;
+    return switch (snapshot.phase) {
+      rust.UiPhase.error
+          when serviceFailureCode(snapshot.error?.detail) ==
+              'KILL_SWITCH_RESTORED_BLOCKED' =>
+        s('d_killSwitchRestored'),
+      rust.UiPhase.error => s('d_killSwitchBlocked'),
+      rust.UiPhase.contended => s('d_killSwitchContended'),
+      rust.UiPhase.reconnecting ||
+      rust.UiPhase.connecting ||
+      rust.UiPhase.preparing => s('h_killSwitchBlocked'),
+      _ => null,
+    };
+  }
+  return switch (snapshot.phase) {
+    rust.UiPhase.preparing => S.current('d_preparing'),
+    rust.UiPhase.waitingPermission => S.current('d_authorizing'),
+    rust.UiPhase.disconnecting => S.current('d_disconnecting'),
+    _ => null,
+  };
+}
 
 Color statusColor(Tokens t, rust.UiSnapshot snapshot) =>
     switch (snapshot.phase) {
@@ -905,6 +925,52 @@ class ProblemCard extends StatelessWidget {
         ),
     ];
     final expired = snapshot.error?.code == 'ProfileExpired';
+    if (enhanced && snapshot.killSwitchBlocked) {
+      final disconnectRestore = Button(
+        key: const ValueKey('kill-switch-disconnect'),
+        kind: ButtonKind.primary,
+        label: s('disconnectRestore'),
+        onPress: app.disconnect,
+      );
+      final retryNow = Button(
+        key: const ValueKey('kill-switch-retry'),
+        kind: ButtonKind.secondary,
+        label: s('retryNow'),
+        onPress: app.retry,
+      );
+      final restored =
+          serviceFailureCode(snapshot.error?.detail) ==
+          'KILL_SWITCH_RESTORED_BLOCKED';
+      return switch (snapshot.phase) {
+        rust.UiPhase.error => ProblemCard(
+          warn: false,
+          title: s('h_killSwitchBlocked'),
+          description: restored
+              ? s('d_killSwitchRestored')
+              : s('d_killSwitchBlocked'),
+          actions: [disconnectRestore, retryNow],
+          diagnostics: enhancedFailureReport(
+            version: Settings.version,
+            platform: defaultTargetPlatform.name,
+            code: snapshot.error?.code,
+            detail: snapshot.error?.detail,
+          ),
+        ),
+        rust.UiPhase.contended => ProblemCard(
+          warn: true,
+          title: s('h_killSwitchBlocked'),
+          description: s('d_killSwitchContended'),
+          actions: [disconnectRestore, retryNow],
+        ),
+        rust.UiPhase.reconnecting => ProblemCard(
+          warn: true,
+          title: s('h_killSwitchBlocked'),
+          description: s('d_killSwitchBlocked'),
+          actions: [disconnectRestore],
+        ),
+        _ => null,
+      };
+    }
     return switch (snapshot.phase) {
       // The core refused the profile: neither the tunnel nor the system
       // proxy is at fault (#532).
@@ -994,7 +1060,7 @@ class ProblemCard extends StatelessWidget {
         borderRadius: BorderRadius.circular(Tokens.cardRadius),
         border: Border.all(color: t.hair),
       ),
-      child: diagnostics != null
+      child: diagnostics != null || actions.length > 1
           ? Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -1019,7 +1085,8 @@ class ProblemCard extends StatelessWidget {
                   runSpacing: 8,
                   children: [
                     ...actions,
-                    CopyButton(text: diagnostics!, label: S.current('copyDiagnostics')),
+                    if (diagnostics case final diag?)
+                      CopyButton(text: diag, label: S.current('copyDiagnostics')),
                   ],
                 ),
               ],

@@ -501,6 +501,8 @@ fn ui_snapshot(snapshot: &ClientSnapshot, local_proxy_generation: Option<u32>) -
         suggest_compatible: connection.suggest_compatible,
         contended: ui_contended(connection),
         api_unreachable: api_unreachable(connection),
+        kill_switch: snapshot.kill_switch,
+        kill_switch_blocked: connection.kill_switch_blocked,
     }
 }
 
