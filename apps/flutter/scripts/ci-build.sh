@@ -315,6 +315,7 @@ grep -q '^mod frb_generated;' rust/src/lib.rs || echo 'mod frb_generated;' >> ru
 if [ "${PPVPN_SKIP_ANALYZE:-}" != 1 ]; then
   if [ "$os" = checks ]; then
     flutter test checks/vpn_connection_test.dart --no-pub
+    flutter test checks/store_copy_and_vpn_disclosure_test.dart --no-pub
     flutter test checks/team_cache_test.dart --no-pub
     flutter test checks/probe_batch_test.dart checks/inbox_session_test.dart --no-pub
     flutter test checks/phone_region_test.dart --no-pub
@@ -327,7 +328,7 @@ if [ "${PPVPN_SKIP_ANALYZE:-}" != 1 ]; then
   if [ "$os" = checks ]; then
     flutter test checks/authentication_browser_test.dart checks/native_chrome_test.dart \
       checks/distribution_test.dart checks/update_settings_test.dart \
-      checks/store_copy_and_vpn_disclosure_test.dart --no-pub
+      checks/ipad_adaptive_layout_test.dart --no-pub
     cjk_font="${PPVPN_UI_TEST_CJK_FONT:-/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc}"
     if [ -n "${PPVPN_UI_TEST_CJK_FONT:-}" ] || [ -f "$cjk_font" ]; then
       PPVPN_UI_TEST_CJK_FONT="$cjk_font" \
