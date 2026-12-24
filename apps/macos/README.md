@@ -9,7 +9,7 @@ What stays here:
   unregister the retired launchd job on upgrade. The Flutter runner receives
   APNs directly (#539).
 - `scripts/package-app.sh` and `packaging/postinstall`: thinning, signing,
-  the DMG, the .pkg and the release metadata, run by
+  the ZIP, the .pkg and the release metadata, run by
   `apps/flutter/scripts/package-macos.sh`. Shipping packages resolve Sparkle
   independently through
   `apps/flutter/packaging/macos/SparkleArtifacts/Package.resolved`.
@@ -18,16 +18,16 @@ Paths and commands here are relative to the repository root. Current app builds
 and APNs tests are documented in [apps/flutter](../flutter/README.md) and
 [testing](../../docs/testing.md#macos-apns-与打包检查).
 
-## Release DMG and package
+## Release ZIP and package
 
 `apps/flutter/scripts/package-macos.sh` puts Sparkle, the service helpers
 and the legacy job's migration plist into the Flutter app. It removes
 `PPVPN Agent.app` and `PPVPNClientFFI.framework`, then `package-app.sh`
 thins every Mach-O to one architecture, re-signs inside out, and checks
 each binary's architecture and signature. It writes
-the DMG, the package and `release-meta-macos-<arm64|x64>.json` (schema 1:
+the ZIP, the package and `release-meta-macos-<arm64|x64>.json` (schema 1:
 platform, channel, version, build, file, length, sha256, ed_signature, min_os,
-published_at, all of the DMG, plus install_file, install_length,
+published_at, all of the ZIP, plus install_file, install_length,
 install_sha256 and install_ed_signature of the package), from which the
 update site's feed is written.
 The package (`pkgbuild`) installs only to /Applications, is not relocatable,
@@ -61,10 +61,13 @@ embeds it before signing; setup is in
   certificate renewals (keychain access and notification permission);
 - takes `com.apple.security.cs.disable-library-validation` out of the
   entitlements: every embedded library carries the same Team ID;
-- notarizes the app and staples its ticket, builds the DMG (signed) and the
-  pkg (`productsign`, Developer ID Installer) from it, notarizes and staples
-  both, and checks Gatekeeper's verdict on all three;
-- only then signs the DMG for Sparkle and writes the release metadata.
+- notarizes the app and staples its ticket, then archives it with
+  `ditto -c -k --keepParent`; extracts the ZIP and verifies the app's signature
+  and stapled ticket. The ZIP needs no separate notarization;
+- builds the pkg (`productsign`, Developer ID Installer), notarizes and
+  staples it, and checks Gatekeeper's verdict on the app and package;
+- signs the final ZIP and pkg for Sparkle and writes their exact lengths,
+  hashes and signatures to the release metadata.
 
 A stable build without the identities, APNs profile or API key fails.
 Any Developer ID build without its matching APNs profile fails. Unsigned
@@ -82,9 +85,9 @@ administrator prompt.
 
 Installing: open the downloaded .pkg; Installer puts the app in
 /Applications. The installed app has no quarantine attribute, opens without
-asking and is not translocated. From the DMG instead, drag the app to
-Applications in Finder. Updates installed by Sparkle keep the same
-signature.
+asking and is not translocated. The ZIP is the Sparkle update archive;
+first installs continue to use the pkg. Previously published DMGs are kept
+unchanged. Updates installed by Sparkle keep the same signature.
 
 ## Logs
 

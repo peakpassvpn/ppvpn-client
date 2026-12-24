@@ -156,7 +156,7 @@ TMPDIR=/tmp PPVPN_API_BASE_DEFAULT=https://api.example.test \
 Flutter 的 `checks/mobile_push_test.dart`、`checks/messages_push_test.dart` 随
 `cd apps/flutter && flutter test --no-pub checks` 运行，覆盖共享回调和当前账号的消息跳转。
 
-`Package (macOS)` 检查实际 arm64 安装包：Sparkle 独立解析、旧代理/FFI 不在包内、服务程序、签名、DMG、
+`Package (macOS)` 检查实际 arm64 安装包：Sparkle 独立解析、旧代理/FFI 不在包内、服务程序、签名、ZIP、
 展开后的 pkg 和 release-meta。`apps/flutter/packaging/macos/` 的清单、锁文件或 entitlement 改动也会触发它。
 #539 的本地验证已通过生成的 Flutter release 构建及 ad-hoc DMG/pkg 打包和校验，**未启动应用**。
 真实 Developer ID APNs 注册/收取、系统权限交互、通知唤起已退出的应用，以及已安装旧代理的迁移仍需

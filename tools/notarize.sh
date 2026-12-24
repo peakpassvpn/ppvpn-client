@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Notarizes one file with Apple's notary service (#471): the macOS app, DMG
-# and pkg (apps/macos/scripts/package-app.sh) and the CLI's zip
+# Notarizes one file with Apple's notary service (#471): the macOS app and pkg
+# (apps/macos/scripts/package-app.sh) and the CLI's zip
 # (tools/cli/build-release.sh).
 #
 #   tools/notarize.sh <file> <key.p8> <key id> <issuer id>

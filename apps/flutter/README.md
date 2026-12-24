@@ -276,7 +276,7 @@ and adds the three required app/team/APNs entitlements before signing.
 Without a team, packaging removes those entitlements and any stale profile,
 sets `PPVPNAPNsEnabled=false`, and signs ad-hoc or with the supplied test
 identity. It then writes
-`PPVPN-<version>-<platform>.dmg` (with the Sparkle signature when
+`PPVPN-<version>-<platform>.zip` (with the Sparkle signature when
 `SPARKLE_PRIVATE_KEY_FILE` is set), the `.pkg` (id
 `com.peakpassvpn.ppvpn.desktop.pkg`, with the native postinstall, and the
 same signature for the service's silent updates, #548) and
@@ -290,7 +290,7 @@ dependency's SwiftPM identity, `sparkle`.
 
 CI (job `flutter`, macOS) packages the arm64 slice with a throwaway
 self-signed identity and debug service helpers. It checks the bundle,
-signatures, DMG, expanded `.pkg` and release-meta. release.yml builds and
+signatures, update archive, expanded `.pkg` and release-meta. release.yml builds and
 packages each requested architecture in its own job chain through
 `tools/desktop/ci/build-macos-native.sh` (`PPVPN_FLUTTER_BUNDLE`), with the
 release's signing and Sparkle keys. The APNs profile secret belongs to the

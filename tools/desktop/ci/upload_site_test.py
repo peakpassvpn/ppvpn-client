@@ -226,6 +226,28 @@ class UploadSite(unittest.TestCase):
             self.assertEqual((self.bucket / "objects" / key).read_bytes(), f"legacy {key}".encode())
         self.assertIn("uploaded 3 files to site, kept 0 already there", result.stdout)
 
+    def test_macos_update_archives_upload_before_pointers_with_their_content_types(self):
+        names = {
+            "desktop/stable/0.7.5/123/PPVPN-macos-arm64.zip": "application/zip",
+            "desktop/stable/0.7.5/123/PPVPN-macos-x64.zip": "application/zip",
+            "desktop/stable/0.7.5/123/PPVPN-macos-arm64.pkg": "application/octet-stream",
+            "desktop/stable/0.6.2/2/PPVPN.dmg": "application/x-apple-diskimage",
+        }
+        for name in names:
+            path = self.site / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(name)
+        old = self.existing(b"prior release", "desktop/stable/0.6.0/1/PPVPN.dmg")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        puts = self.calls("put-object")
+        self.assertEqual([p["--key"] for p in puts[-2:]], [FEED, POINTER])
+        archives = [p for p in puts[:-2] if p["--key"] != APK]
+        self.assertEqual({p["--key"]: p["--content-type"] for p in archives}, names)
+        self.assertTrue(all(p["--cache-control"] == "public, max-age=31536000, immutable"
+                            for p in archives))
+        self.assertEqual(old.read_bytes(), b"prior release")
+
     def test_check_and_plan_write_nothing(self):
         self.existing(SITE_VERSION, key=POINTER)
 
