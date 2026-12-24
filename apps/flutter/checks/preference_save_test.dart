@@ -15,6 +15,7 @@ class _Preferences implements RustLibApi {
     appearance: UiAppearance.light,
     language: UiLanguage.english,
     apiOverride: '',
+    vpnDisclosureAccepted: false,
   );
   @override
   UiSettings crateApiLoadSettings() => saved;

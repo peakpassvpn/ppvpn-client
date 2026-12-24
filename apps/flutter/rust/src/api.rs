@@ -669,6 +669,9 @@ pub struct UiSettings {
     /// `PPVPN_API_BASE` wins over it. Only a debug build honours it
     /// ([`api_override_allowed`]).
     pub api_override: String,
+    /// Whether the user has accepted Android's first-connect VPN prominent
+    /// disclosure dialog.
+    pub vpn_disclosure_accepted: bool,
 }
 
 /// Whether this build shows and honours the API override (#519): debug

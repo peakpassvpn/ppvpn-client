@@ -9,6 +9,8 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import 'settings.dart';
+
 const _methods = MethodChannel('com.peakpassvpn.ppvpn/vpn');
 const _events = EventChannel('com.peakpassvpn.ppvpn/vpn-state');
 
@@ -31,6 +33,10 @@ class SystemVpn {
   /// Android's system consent dialog returned without granting VPN permission.
   static final permissionDenied = ValueNotifier(false);
 
+  /// Optional disclosure prompt invoked before Android's first
+  /// `VpnService.prepare` call when [Settings.vpnDisclosureAccepted] is false.
+  static Future<bool> Function()? requestDisclosure;
+
   static StreamSubscription<Object?>? _subscription;
   static int _request = 0;
   static int _attempt = 0;
@@ -51,6 +57,16 @@ class SystemVpn {
   /// tear down a successful or still-pending sibling.
   static Future<void> connect(Future<void> Function() connectClient) async {
     final attempt = ++_request;
+    if (defaultTargetPlatform == TargetPlatform.android &&
+        !Settings.vpnDisclosureAccepted.value) {
+      final prompt = requestDisclosure;
+      if (prompt != null) {
+        final accepted = await prompt();
+        if (attempt < _attempt) return;
+        if (!accepted) return;
+        Settings.acceptVpnDisclosure();
+      }
+    }
     final allowed = await prepare();
     if (attempt < _attempt) return;
     if (!allowed) {

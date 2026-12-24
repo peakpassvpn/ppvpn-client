@@ -38,6 +38,7 @@ struct Saved {
     appearance: String,
     language: String,
     api_override: String,
+    vpn_disclosure_accepted: bool,
 }
 
 /// Where the settings are.
@@ -51,7 +52,10 @@ enum Store {
 const DOMAIN: &str = "com.peakpassvpn.ppvpn.desktop";
 
 fn store(data_dir: &str) -> Result<Store, String> {
-    if crate::dirs::home_override().is_some() || cfg!(windows) {
+    if crate::dirs::home_override().is_some()
+        || cfg!(windows)
+        || cfg!(any(target_os = "android", target_os = "ios"))
+    {
         return Ok(Store::Json(
             std::path::Path::new(data_dir).join("app-settings.json"),
         ));
@@ -113,6 +117,10 @@ fn read(store: &Store) -> Saved {
                 appearance: text("Appearance").to_ascii_lowercase(),
                 language: text("Language"),
                 api_override: text("ApiBaseOverride").trim().to_string(),
+                vpn_disclosure_accepted: json
+                    .get("VpnDisclosureAccepted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             }
         }
         #[cfg(target_os = "macos")]
@@ -122,6 +130,7 @@ fn read(store: &Store) -> Saved {
                 appearance: text("appearance"),
                 language: text("language"),
                 api_override: text("apiBaseOverride").trim().to_string(),
+                vpn_disclosure_accepted: false,
             }
         }
     }
@@ -146,6 +155,10 @@ fn write(store: &Store, saved: &Saved) -> Result<(), String> {
                 },
             );
             json.insert("Language".into(), saved.language.as_str().into());
+            json.insert(
+                "VpnDisclosureAccepted".into(),
+                saved.vpn_disclosure_accepted.into(),
+            );
             write_json(path, &json)
         }
         #[cfg(target_os = "macos")]
@@ -175,6 +188,7 @@ pub(crate) fn load() -> Result<UiSettings, String> {
             _ => UiLanguage::System,
         },
         api_override: saved.api_override,
+        vpn_disclosure_accepted: saved.vpn_disclosure_accepted,
     })
 }
 
@@ -202,6 +216,7 @@ pub(crate) fn save(settings: UiSettings) -> Result<(), String> {
         }
         .into(),
         api_override: api_override.into(),
+        vpn_disclosure_accepted: settings.vpn_disclosure_accepted,
     };
     let (data_dir, _) = dirs()?;
     write(&store(&data_dir)?, &saved)

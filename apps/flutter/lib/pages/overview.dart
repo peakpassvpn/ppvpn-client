@@ -17,6 +17,7 @@ import 'package:forui/forui.dart';
 
 import '../app_state.dart';
 import '../connection_failure.dart';
+import '../distribution.dart';
 import '../node_identity.dart';
 import '../settings.dart';
 import '../traffic_history.dart';
@@ -885,10 +886,15 @@ class ProblemCard extends StatelessWidget {
   static ProblemCard? of(AppState app, rust.UiSnapshot snapshot) {
     final s = S.current;
     final enhanced = snapshot.connectionMode == rust.UiConnectionMode.enhanced;
-    final retry = Button(
-      kind: ButtonKind.secondary,
-      label: s('retry'),
-      onPress: app.retry,
+    final retry = Builder(
+      builder: (context) => Button(
+        kind: ButtonKind.secondary,
+        label: s('retry'),
+        onPress: () => unawaited(() async {
+          if (!await ensureAndroidVpnDisclosure(context)) return;
+          await app.retry();
+        }()),
+      ),
     );
     final compatible = [
       if (enhanced && snapshot.suggestCompatible)
@@ -1468,20 +1474,24 @@ class LimitedAccess extends StatelessWidget {
   final String title;
   final String description;
 
-  static LimitedAccess? of(rust.UiSnapshot snapshot) {
+  static LimitedAccess? of(
+    rust.UiSnapshot snapshot, {
+    bool? allowExternalPurchases,
+  }) {
     final s = S.current;
+    final canBuy = allowExternalPurchases ?? externalPurchases;
     return switch (snapshot.profile) {
       rust.UiProfile.noSubscription => LimitedAccess._(
         icon: AppIcons.shield,
         title: s('noSubT'),
-        description: s('noSubD'),
+        description: s(canBuy ? 'noSubD' : 'noSubStoreD'),
       ),
       rust.UiProfile.subscriptionExpired => LimitedAccess._(
         icon: AppIcons.clock,
         title: s('expiredT'),
         description: switch (subscriptionDate(snapshot.expiresAt)) {
-          final date? => s('expiredD', {'d': date}),
-          null => s('expiredNoDateD'),
+          final date? => s(canBuy ? 'expiredD' : 'expiredStoreD', {'d': date}),
+          null => s(canBuy ? 'expiredNoDateD' : 'expiredNoDateStoreD'),
         },
       ),
       rust.UiProfile.teamDisabled => LimitedAccess._(

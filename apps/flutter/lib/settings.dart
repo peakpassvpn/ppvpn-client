@@ -31,6 +31,9 @@ class Settings {
   /// next launch).
   static final ValueNotifier<String> apiOverride = ValueNotifier('');
 
+  /// Whether the user has accepted Android's first-connect VPN disclosure.
+  static final ValueNotifier<bool> vpnDisclosureAccepted = ValueNotifier(false);
+
   /// Whether this build shows the override (#519): debug builds of the
   /// Rust library only; off in the screenshot mode.
   static bool apiOverrideAllowed = false;
@@ -54,6 +57,7 @@ class Settings {
       appearance.value = saved.appearance;
       language.value = saved.language;
       apiOverride.value = saved.apiOverride;
+      vpnDisclosureAccepted.value = saved.vpnDisclosureAccepted;
     } catch (error) {
       debugPrint('load_settings: $error');
     }
@@ -61,7 +65,12 @@ class Settings {
     apiOverrideAllowed = rust.apiOverrideAllowed();
   }
 
-  static String? _save({rust.UiAppearance? appearance, rust.UiLanguage? language, String? apiOverride}) {
+  static String? _save({
+    rust.UiAppearance? appearance,
+    rust.UiLanguage? language,
+    String? apiOverride,
+    bool? vpnDisclosureAccepted,
+  }) {
     if (!_persist) return null;
     try {
       rust.saveSettings(
@@ -69,6 +78,8 @@ class Settings {
           appearance: appearance ?? Settings.appearance.value,
           language: language ?? Settings.language.value,
           apiOverride: apiOverride ?? Settings.apiOverride.value,
+          vpnDisclosureAccepted:
+              vpnDisclosureAccepted ?? Settings.vpnDisclosureAccepted.value,
         ),
       );
       return null;
@@ -86,6 +97,13 @@ class Settings {
   static void setLanguage(rust.UiLanguage value) {
     preferenceSaveFailed.value = _save(language: value) != null;
     if (!preferenceSaveFailed.value) language.value = value;
+  }
+
+  /// Persists acceptance of Android's first-connect VPN disclosure.
+  static bool acceptVpnDisclosure() {
+    final failed = _save(vpnDisclosureAccepted: true) != null;
+    vpnDisclosureAccepted.value = true;
+    return !failed;
   }
 
   /// A storage failure should not ask the user to correct a valid address.
