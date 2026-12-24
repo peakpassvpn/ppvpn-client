@@ -147,8 +147,13 @@ void main() {
   ]) {
     testWidgets('Android shows the permission hint in ${language.name} when the user declines', (tester) async {
       final previousLanguage = Settings.language.value;
+      final previousDisclosure = Settings.vpnDisclosureAccepted.value;
       Settings.language.value = language;
-      addTearDown(() => Settings.language.value = previousLanguage);
+      Settings.vpnDisclosureAccepted.value = true;
+      addTearDown(() {
+        Settings.language.value = previousLanguage;
+        Settings.vpnDisclosureAccepted.value = previousDisclosure;
+      });
       app = AppState.fixed(snapshot(profile: rust.UiProfile.ready), useSystemVpn: true);
       await tester.pumpWidget(MaterialApp(
         home: PhoneOverview(app: app, bell: const SizedBox.shrink(), onNodes: () {}),

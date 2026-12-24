@@ -577,8 +577,14 @@ class _OrbState extends State<_Orb> with TickerProviderStateMixin {
     }
     return Pressable(
       key: const ValueKey('connect'),
-      onPress: () =>
-          unawaited(on ? widget.app.disconnect() : widget.app.connect()),
+      onPress: () => unawaited(
+        on
+            ? widget.app.disconnect()
+            : () async {
+                if (!await ensureAndroidVpnDisclosure(context)) return;
+                await widget.app.connect();
+              }(),
+      ),
       label: label,
       radius: Tokens.phoneOrb / 2,
       builder: (context, pressed) => face(pressed),

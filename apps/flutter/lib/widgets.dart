@@ -7,6 +7,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -16,6 +17,7 @@ import 'package:forui/forui.dart' show FDialog, showFDialog;
 import 'app_state.dart';
 import 'icons.dart';
 import 'haptics.dart';
+import 'settings.dart';
 import 'src/rust/api.dart' as rust;
 import 'strings.dart';
 import 'theme.dart';
@@ -1181,4 +1183,92 @@ Future<bool> confirmInstall(BuildContext context) async {
     },
   );
   return go ?? false;
+}
+
+/// Prominent in-app VPN disclosure required before Android's first
+/// `VpnService.prepare` prompt (Google Play VpnService policy, #473).
+/// Returns true on Continue; Cancel or barrier dismissal returns false.
+Future<bool> confirmAndroidVpnDisclosure(BuildContext context) async {
+  final s = S.current;
+  final go = await showGeneralDialog<bool>(
+    context: context,
+    barrierDismissible: true,
+    barrierLabel: s('cancel'),
+    barrierColor: const Color(0x66000000),
+    transitionDuration: Tokens.motion(context, Tokens.motionFast),
+    pageBuilder: (context, _, _) {
+      final t = Tokens.of(context);
+      return AppThemeScope(
+        tokens: t,
+        child: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(
+                minWidth: 280,
+                maxWidth: Tokens.dialogWidth,
+              ),
+              child: Semantics(
+                namesRoute: true,
+                scopesRoute: true,
+                label: s('vpnDisclosureT'),
+                child: CardBox(
+                  key: const ValueKey('vpn-disclosure-dialog'),
+                  padding: Tokens.dialogPadding,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Semantics(
+                        header: true,
+                        child: Text(s('vpnDisclosureT'), style: t.pageTitle),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(s('vpnDisclosureD'), style: t.sub),
+                      const SizedBox(height: 20),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.end,
+                        children: [
+                          Button(
+                            key: const ValueKey('vpn-disclosure-cancel'),
+                            kind: ButtonKind.secondary,
+                            label: s('cancel'),
+                            height: Tokens.phoneControl,
+                            onPress: () => Navigator.of(context).pop(false),
+                          ),
+                          const SizedBox(width: 8),
+                          Button(
+                            key: const ValueKey('vpn-disclosure-continue'),
+                            kind: ButtonKind.primary,
+                            label: s('vpnDisclosureGo'),
+                            height: Tokens.phoneControl,
+                            onPress: () => Navigator.of(context).pop(true),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    },
+  );
+  return go ?? false;
+}
+
+/// Ensures Android's first-connect VPN disclosure has been accepted before
+/// calling `VpnService.prepare`. No-op on non-Android platforms or once
+/// previously accepted.
+Future<bool> ensureAndroidVpnDisclosure(BuildContext context) async {
+  if (defaultTargetPlatform != TargetPlatform.android ||
+      Settings.vpnDisclosureAccepted.value) {
+    return true;
+  }
+  final accepted = await confirmAndroidVpnDisclosure(context);
+  if (!accepted) return false;
+  Settings.acceptVpnDisclosure();
+  return true;
 }
