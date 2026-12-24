@@ -318,7 +318,7 @@ impl Client {
     /// `NetworkType`.
     pub(crate) fn on_desktop_system_wake(&self) {
         self.enhanced.network_changed();
-        self.trigger_route_dispatch_refresh();
+        self.request_route_dispatch_force_refresh();
     }
 
     /// The native mobile host supplies the real physical network; sail's
@@ -2239,6 +2239,71 @@ mod tests {
             client.current_route_dispatch_network_type(),
             NetworkType::Unknown
         );
+
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn route_dispatch_stays_idle_while_disconnected_and_suspends_on_403_until_profile_recovery() {
+        let dispatch_ok = r#"{
+            "schema_version": 1,
+            "generated_at": "2026-12-24T12:00:00Z",
+            "carrier": "ct",
+            "period": "normal",
+            "ttl_seconds": 300,
+            "policy": {
+                "min_dwell_seconds": 90,
+                "recovery_hysteresis_seconds": 240,
+                "handshake_timeout_ms": 3000,
+                "stall_window_seconds": 15,
+                "stall_min_bps": 65536
+            },
+            "instances": []
+        }"#;
+        let (client, _, _, data_dir) = signed_in_client_then(vec![
+            (
+                "403 Forbidden",
+                r#"{"code":"FORBIDDEN","detail":"seat required"}"#.into(),
+            ),
+            ("200 OK", dispatch_ok.into()),
+        ]);
+        wait_for(&client, is_ready);
+        let session = client.current_session().unwrap();
+
+        // 1. Disconnected (`ConnectionPhase::Off`): zero HTTP calls even on
+        //    force=true or network changes.
+        assert!(!client.is_route_dispatch_active());
+        client.on_desktop_network_event(true, Some(ppvpn_core::NetworkKind::Wifi));
+        assert_eq!(
+            block_on(client.refresh_route_dispatch_once(session, true)),
+            None
+        );
+
+        // 2. Activate connection (`ConnectionPhase::On`): first refresh hits
+        //    403 and suspends for 30 minutes (1800s).
+        client.on_enhanced_state(crate::EnhancedState {
+            phase: crate::ConnectionPhase::On,
+            ..Default::default()
+        });
+        assert!(client.is_route_dispatch_active());
+        let first_wait = block_on(client.refresh_route_dispatch_once(session, false)).unwrap();
+        assert_eq!(first_wait, Duration::from_secs(1800));
+
+        // 3. Even with a network change and `force = true`, the 30-minute
+        //    denial window blocks any further HTTP requests.
+        client.on_desktop_network_event(true, Some(ppvpn_core::NetworkKind::Cellular));
+        let blocked_wait = block_on(client.refresh_route_dispatch_once(session, true)).unwrap();
+        assert!(
+            blocked_wait > Duration::from_secs(1790),
+            "expected remaining 30m denial window, got {blocked_wait:?}"
+        );
+
+        // 4. Explicit profile recovery clears the denial window, allowing the
+        //    queued 200 OK response to be fetched and cached (TTL 300s).
+        client.on_route_dispatch_profile_recovered();
+        let ok_wait = block_on(client.refresh_route_dispatch_once(session, false)).unwrap();
+        assert_eq!(ok_wait, Duration::from_secs(300));
 
         client.shutdown();
         let _ = std::fs::remove_dir_all(data_dir);

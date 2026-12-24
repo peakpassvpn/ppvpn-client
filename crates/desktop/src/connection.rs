@@ -198,11 +198,33 @@ fn is_compat_error(info: &ClientErrorInfo) -> bool {
     )
 }
 
+/// Whether a mode's [`ConnectionPhase`] represents an active or establishing
+/// VPN / system-proxy connection (`Preparing`, `WaitingPermission`,
+/// `Connecting`, `On`, or `Reconnecting`).
+pub(crate) fn is_active_connection_phase(phase: ConnectionPhase) -> bool {
+    matches!(
+        phase,
+        ConnectionPhase::Preparing
+            | ConnectionPhase::WaitingPermission
+            | ConnectionPhase::Connecting
+            | ConnectionPhase::On
+            | ConnectionPhase::Reconnecting
+    )
+}
+
 impl Client {
     fn parts(&self) -> std::sync::MutexGuard<'_, ConnectionParts> {
         self.connection
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Whether either Enhanced/Tunnel mode or Compatible mode is currently in
+    /// an active or establishing connection phase.
+    pub(crate) fn has_active_connection(&self) -> bool {
+        let parts = self.parts();
+        is_active_connection_phase(parts.enhanced.phase)
+            || is_active_connection_phase(parts.compat.phase)
     }
 
     pub(crate) fn connection_mode(&self) -> ConnectionMode {
@@ -295,6 +317,9 @@ impl Client {
             }
             _ => {}
         });
+        if !is_active_connection_phase(previous.phase) && is_active_connection_phase(state.phase) {
+            self.wake_route_dispatch_if_active();
+        }
     }
 
     pub(crate) fn on_compat_state(&self, state: CompatState) {
@@ -322,6 +347,9 @@ impl Client {
             }
             _ => {}
         });
+        if !is_active_connection_phase(previous.phase) && is_active_connection_phase(state.phase) {
+            self.wake_route_dispatch_if_active();
+        }
     }
 
     /// Names the app competing for the path, at the moment enhanced mode
