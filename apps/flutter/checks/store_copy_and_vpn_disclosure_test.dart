@@ -24,6 +24,17 @@ class _FakeBridge implements RustLibApi {
   int saves = 0;
   int connects = 0;
 
+  void reset() {
+    saved = const rust.UiSettings(
+      appearance: rust.UiAppearance.system,
+      language: rust.UiLanguage.chinese,
+      apiOverride: '',
+      vpnDisclosureAccepted: false,
+    );
+    saves = 0;
+    connects = 0;
+  }
+
   @override
   rust.UiSettings crateApiLoadSettings() => saved;
 
@@ -70,17 +81,29 @@ rust.UiSnapshot _snapshot({
   apiUnreachable: false,
 );
 
+/// Advances pending async microtasks, Pressable's 80 ms press timer, and the
+/// 120 ms dialog transition without waiting on PhoneOverview's repeating status
+/// pill animation.
+Future<void> _flushUi(WidgetTester tester) async {
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 250));
+  await tester.pump();
+}
+
 void main() {
   final binding = TestWidgetsFlutterBinding.ensureInitialized();
   const vpnChannel = MethodChannel('com.peakpassvpn.ppvpn/vpn');
+  final bridge = _FakeBridge();
 
-  late _FakeBridge bridge;
+  setUpAll(() {
+    RustLib.initMock(api: bridge);
+  });
+
   late List<String> vpnCalls;
 
   setUp(() {
-    bridge = _FakeBridge();
+    bridge.reset();
     vpnCalls = <String>[];
-    RustLib.initMock(api: bridge);
     Settings.load();
     SystemVpn.state.value = VpnState.off;
     SystemVpn.permissionDenied.value = false;
@@ -102,7 +125,6 @@ void main() {
     binding.defaultBinaryMessenger.setMockMethodCallHandler(vpnChannel, null);
     Settings.language.value = rust.UiLanguage.system;
     Settings.vpnDisclosureAccepted.value = false;
-    RustLib.dispose();
   });
 
   group('store-channel LimitedAccess copy', () {
@@ -173,7 +195,7 @@ void main() {
 
         // First tap opens disclosure without invoking VpnService.prepare.
         await tester.tap(find.byKey(const ValueKey('connect')));
-        await tester.pumpAndSettle();
+        await _flushUi(tester);
         expect(find.byKey(const ValueKey('vpn-disclosure-dialog')), findsOneWidget);
         expect(find.text(S.current('vpnDisclosureT')), findsOneWidget);
         expect(find.text(S.current('vpnDisclosureD')), findsOneWidget);
@@ -181,7 +203,7 @@ void main() {
 
         // Cancel closes dialog cleanly without calling prepare or raising errors.
         await tester.tap(find.byKey(const ValueKey('vpn-disclosure-cancel')));
-        await tester.pumpAndSettle();
+        await _flushUi(tester);
         expect(find.byKey(const ValueKey('vpn-disclosure-dialog')), findsNothing);
         expect(vpnCalls, isEmpty);
         expect(bridge.connects, 0);
@@ -192,10 +214,10 @@ void main() {
 
         // Second tap + Continue persists acceptance and proceeds to prepare -> start -> connect.
         await tester.tap(find.byKey(const ValueKey('connect')));
-        await tester.pumpAndSettle();
+        await _flushUi(tester);
         expect(find.byKey(const ValueKey('vpn-disclosure-dialog')), findsOneWidget);
         await tester.tap(find.byKey(const ValueKey('vpn-disclosure-continue')));
-        await tester.pumpAndSettle();
+        await _flushUi(tester);
 
         expect(Settings.vpnDisclosureAccepted.value, isTrue);
         expect(bridge.saves, 1);
@@ -207,10 +229,13 @@ void main() {
         vpnCalls.clear();
         SystemVpn.state.value = VpnState.off;
         await tester.tap(find.byKey(const ValueKey('connect')));
-        await tester.pumpAndSettle();
+        await _flushUi(tester);
         expect(find.byKey(const ValueKey('vpn-disclosure-dialog')), findsNothing);
         expect(vpnCalls, ['prepare', 'start']);
         expect(bridge.connects, 2);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
       },
       variant: TargetPlatformVariant.only(TargetPlatform.android),
     );
@@ -231,11 +256,14 @@ void main() {
         );
 
         await tester.tap(find.byKey(const ValueKey('connect')));
-        await tester.pumpAndSettle();
+        await _flushUi(tester);
         expect(find.byKey(const ValueKey('vpn-disclosure-dialog')), findsNothing);
         expect(vpnCalls, ['prepare', 'start']);
         expect(bridge.connects, 1);
         expect(Settings.vpnDisclosureAccepted.value, isFalse);
+
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
       },
       variant: TargetPlatformVariant.only(TargetPlatform.iOS),
     );
