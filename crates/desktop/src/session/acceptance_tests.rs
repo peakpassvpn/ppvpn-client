@@ -215,6 +215,11 @@ fn late_acceptance_does_not_restore_a_switched_teams_cache() {
         f.finish_apply();
         assert!(switched.join().unwrap().is_err());
         f.assert_no_accepted_profile();
+        assert!(
+            matches!(f.client.snapshot().standard, crate::StandardState::Stopped),
+            "late core apply must not leave the previous team's standard core running: {:?}",
+            f.client.snapshot().standard
+        );
     }
 }
 
