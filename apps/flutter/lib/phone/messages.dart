@@ -28,7 +28,7 @@ class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
   late final int _session;
   int _navigation = 0;
   bool _isSplit = false;
-  String? _selectedId;
+  int? _selectedId;
   rust.UiMessage? _selectedReadOnly;
 
   @override
