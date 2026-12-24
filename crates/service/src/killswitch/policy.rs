@@ -78,7 +78,7 @@ pub struct Ipv4Cidr {
 }
 
 impl Ipv4Cidr {
-    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn mask_u32(self) -> u32 {
         if self.prefix_len == 0 {
             0
