@@ -56,7 +56,7 @@
 #                        start
 #   MACOS_ARCHS          macOS: the library's slices, "arm64 x86_64" joined
 #                        into one, or one of them (release.yml builds each
-#                        architecture's DMG in a job of its own, #459)
+#                        architecture's ZIP in a job of its own, #459)
 #                        (default: the runner's architecture only)
 #   PPVPN_SKIP_ANALYZE   1: skip analysis and Dart checks (ci.yml runs both on Linux)
 #   and what rust/src/update.rs and bridge.rs bake into the library:
@@ -490,7 +490,7 @@ PY
 elif [ "$os" = macos ] && [ -n "${MACOS_ARCHS:-}" ]; then
   # Match the Runner project's minimum macOS deployment target.
   export MACOSX_DEPLOYMENT_TARGET=13.0
-  # Flutter's release app is universal; package-app.sh thins each DMG's copy.
+  # Flutter's release app is universal; package-app.sh thins each ZIP's copy.
   slices=()
   for arch in $MACOS_ARCHS; do
     case $arch in

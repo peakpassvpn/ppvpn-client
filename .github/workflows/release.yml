@@ -7,7 +7,7 @@ name: release
 #   - the installers of the Flutter desktop app (apps/flutter, #401; the native
 #     apps no longer ship, #522; Linux desktop GUI packages and repositories
 #     are retired, #677), without any secret: Windows (NSIS, unsigned) and
-#     macOS (one DMG and .pkg per architecture, ad-hoc signed), each with its
+#     macOS (one ZIP and .pkg per architecture, ad-hoc signed), each with its
 #     release metadata, as workflow artifacts. Nothing is published.
 #   - the CLI's archives (tar.gz): Linux x86_64 and aarch64, static, and
 #     macOS universal, ad-hoc signed; tools/cli/build-release.sh.
@@ -452,7 +452,7 @@ jobs:
             dist/windows/*-setup.exe
             dist/windows/release-meta-windows-x64.json
 
-  # One DMG and .pkg per architecture of the Flutter app (#401), each built
+  # One ZIP and .pkg per architecture of the Flutter app (#401), each built
   # end to end in its own chain of jobs (#459), all on Apple silicon runners;
   # nothing is joined into a universal binary. A merge builds arm64 only
   # (prepare's macos, #459); runs by hand build both. Per architecture:
@@ -566,7 +566,7 @@ jobs:
     runs-on: macos-15
     environment: ${{ needs.prepare.outputs.environment }}
     # Packaging (~15 min), then two notarization waits one after the other
-    # (the app, then the DMG and pkg together), each up to an hour
+    # (the app, then the pkg), each up to an hour
     # (tools/notarize.sh): a new team's first submissions are slow.
     timeout-minutes: 150
     env:
@@ -608,7 +608,7 @@ jobs:
           # The bundle's name as macos-app packed it.
           bundle="$(tar -tf "$RUNNER_TEMP/macos-app/app.tar" | sed -n 1p)"
           echo "bundle=$RUNNER_TEMP/bundle/${bundle%%/*}" >> "$GITHUB_OUTPUT"
-      - name: Build the DMG, pkg and release metadata
+      - name: Build the ZIP, pkg and release metadata
         env:
           PPVPN_FLUTTER_BUNDLE: ${{ steps.unpack.outputs.bundle }}
         run: bash tools/desktop/ci/build-macos-native.sh
@@ -1291,7 +1291,7 @@ jobs:
           newest=$(head -n 1 tags)
           mkdir newest
           gh release download "$newest" --repo "$GITHUB_REPOSITORY" --dir newest \
-            --pattern 'release-meta-*.json' --pattern '*.dmg' --pattern '*.pkg' --pattern '*-setup.exe' --pattern '*-android.apk'
+            --pattern 'release-meta-*.json' --pattern '*.dmg' --pattern 'PPVPN-*-macos-*.zip' --pattern '*.pkg' --pattern '*-setup.exe' --pattern '*-android.apk'
           echo "NEWEST=$newest" >> "$GITHUB_ENV"
       # A rehearsal's files come from the calling run, laid out as the one
       # release there is.
@@ -1313,7 +1313,7 @@ jobs:
           printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || { echo "not a stable tag name: $TAG" >&2; exit 1; }
           echo "$TAG" > tags
           mkdir -p newest "sums/$TAG"
-          cp rehearsal-release/release-meta-*.json rehearsal-release/*.dmg rehearsal-release/*.pkg rehearsal-release/*-setup.exe newest/
+          cp rehearsal-release/release-meta-*.json rehearsal-release/PPVPN-*-macos-*.zip rehearsal-release/*.pkg rehearsal-release/*-setup.exe newest/
           for apk in rehearsal-release/*-android.apk; do
             [ ! -f "$apk" ] || cp "$apk" newest/
           done

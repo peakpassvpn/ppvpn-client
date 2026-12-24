@@ -22,7 +22,7 @@ class MacOSStaging(unittest.TestCase):
         for arch in ("macos-arm64", "macos-x64"):
             (dist / f"release-meta-{arch}.json").write_text("{}")
             for version in ("0.7.9", "0.7.10"):
-                for kind in ("dmg", "pkg"):
+                for kind in ("zip", "pkg"):
                     if arch == platform and version == "0.7.10" and kind == missing:
                         continue
                     (dist / f"PPVPN-{version}-{arch}.{kind}").write_text(version)
@@ -53,13 +53,13 @@ read_plist() {
                 result, staging, dist = self.stage(arch)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual({p.name for p in staging.iterdir()}, {
-                    f"PPVPN-0.7.10-{arch}.dmg", f"PPVPN-0.7.10-{arch}.pkg",
+                    f"PPVPN-0.7.10-{arch}.zip", f"PPVPN-0.7.10-{arch}.pkg",
                     f"release-meta-{arch}.json",
                 })
-                self.assertTrue((dist / f"PPVPN-0.7.9-{arch}.dmg").exists())
+                self.assertTrue((dist / f"PPVPN-0.7.9-{arch}.zip").exists())
 
     def test_an_older_package_cannot_fill_in_for_a_missing_current_one(self):
-        for kind in ("dmg", "pkg"):
+        for kind in ("zip", "pkg"):
             with self.subTest(kind=kind):
                 result, staging, _ = self.stage("macos-arm64", missing=kind)
                 self.assertNotEqual(result.returncode, 0)
