@@ -4,7 +4,9 @@
 //! - Loads `entry-route-cache.json` immediately on launch, sign-in, team
 //!   switch, and profile load (stale cache stays usable for offline fallback).
 //! - Refreshes `GET /api/v1/teams/{team_id}/route-dispatch` asynchronously on
-//!   `ttl_seconds`, network changes, and soft-degradation failover switches.
+//!   `ttl_seconds`, network changes, and soft-degradation failover switches
+//!   while a VPN / system-proxy connection is active (paused with zero
+//!   background requests while disconnected or when no nodes are loaded).
 //! - Triggers a throttled `proxy-profile` refresh whenever the dispatch plan
 //!   references an `endpoint_key` absent from the current profile.
 //! - Keeps manual `ingress_pins` at 100% priority (pins are never overwritten).
@@ -38,7 +40,14 @@ const FAILOVER_REFRESH_COOLDOWN: Duration = Duration::from_secs(15);
 /// Minimum / maximum sleep interval for the background route-dispatch loop.
 const MIN_DISPATCH_TTL: Duration = Duration::from_secs(30);
 const MAX_DISPATCH_TTL: Duration = Duration::from_secs(3600);
-const DEFAULT_DISPATCH_RETRY: Duration = Duration::from_secs(60);
+/// Bounded exponential backoff bounds for `route-dispatch` on transient, `429`,
+/// or `5xx` errors (`60s -> 120s -> 240s -> 480s -> 600s`).
+const DISPATCH_BACKOFF_INITIAL_SECS: u64 = 60;
+const DISPATCH_BACKOFF_MAX_SECS: u64 = 600;
+/// Long suspension window when `route-dispatch` or `route-reports` receives a
+/// deterministic denial (`401`, `403`, or `404`), cleared early on team switch,
+/// session reset, explicit user profile refresh, or profile revision change.
+const DENIED_DISPATCH_COOLDOWN: Duration = Duration::from_secs(30 * 60);
 /// Periodic `route-reports` flush window.
 const REPORT_WINDOW_INTERVAL: Duration = Duration::from_secs(60);
 /// Exponential backoff bounds for `route-reports` on `429` or offline errors.
@@ -87,6 +96,14 @@ pub(crate) struct RouteDispatchController {
     last_unknown_profile_refresh: Option<Instant>,
     last_failover_refresh: Option<Instant>,
     network_type: NetworkType,
+    /// Queued force-refresh request (e.g. host network change, wake, or
+    /// failover) to bypass a cached TTL once active and out of backoff.
+    pending_force_refresh: bool,
+    dispatch_denied_until: Option<Instant>,
+    dispatch_backoff_until: Option<Instant>,
+    dispatch_backoff_secs: u64,
+    dispatch_last_error_transport: bool,
+    report_denied_until: Option<Instant>,
     report_backoff_until: Option<Instant>,
     report_backoff_secs: u64,
     refresh_notify: Arc<Notify>,
@@ -101,6 +118,12 @@ impl Default for RouteDispatchController {
             last_unknown_profile_refresh: None,
             last_failover_refresh: None,
             network_type: NetworkType::Unknown,
+            pending_force_refresh: false,
+            dispatch_denied_until: None,
+            dispatch_backoff_until: None,
+            dispatch_backoff_secs: 0,
+            dispatch_last_error_transport: false,
+            report_denied_until: None,
             report_backoff_until: None,
             report_backoff_secs: 0,
             refresh_notify: Arc::new(Notify::new()),
@@ -150,6 +173,48 @@ pub(crate) fn map_network_kind(kind: Option<ppvpn_core::NetworkKind>) -> Network
         Some(ppvpn_core::NetworkKind::Ethernet) => NetworkType::Wired,
         _ => NetworkType::Unknown,
     }
+}
+
+/// Whether an HTTP status code represents a deterministic authorization or
+/// resource denial (`401`, `403`, or `404`) rather than a transient failure.
+pub(crate) fn is_deterministic_denial_status(http_status: Option<u16>) -> bool {
+    matches!(http_status, Some(401 | 403 | 404))
+}
+
+/// Computes `(next_backoff_secs, wait_duration, is_deterministic_denial)` for
+/// `route-dispatch` after a failure.
+///
+/// - Deterministic denials (`401`, `403`, `404`) suspend retries for
+///   [`DENIED_DISPATCH_COOLDOWN`] (`30m`), or longer up to [`MAX_DISPATCH_TTL`]
+///   when `Retry-After` specifies a larger window.
+/// - Transient, `429`, `5xx`, or transport failures back off exponentially
+///   (`60s -> 120s -> 240s -> 480s -> 600s`), honoring server `Retry-After`
+///   clamped to `[MIN_DISPATCH_TTL, MAX_DISPATCH_TTL]`.
+pub(crate) fn next_dispatch_backoff(
+    current_secs: u64,
+    http_status: Option<u16>,
+    retry_after: Option<Duration>,
+) -> (u64, Duration, bool) {
+    if is_deterministic_denial_status(http_status) {
+        let base = DENIED_DISPATCH_COOLDOWN;
+        let wait = match retry_after {
+            Some(server) if server > base => server.min(MAX_DISPATCH_TTL),
+            _ => base,
+        };
+        return (wait.as_secs(), wait, true);
+    }
+    let exp = if current_secs == 0 {
+        DISPATCH_BACKOFF_INITIAL_SECS
+    } else {
+        current_secs
+            .saturating_mul(2)
+            .min(DISPATCH_BACKOFF_MAX_SECS)
+    };
+    let wait = match retry_after {
+        Some(server) if server.as_secs() > 0 => server.clamp(MIN_DISPATCH_TTL, MAX_DISPATCH_TTL),
+        _ => Duration::from_secs(exp),
+    };
+    (exp, wait, false)
 }
 
 /// Computes the next backoff interval for `route-reports` after a `429` or
@@ -357,32 +422,59 @@ impl Client {
         });
     }
 
+    /// Whether periodic/event-driven `route-dispatch` network fetches should
+    /// run: requires a live signed-in session, loaded profile nodes, and an
+    /// active/establishing VPN or system-proxy connection.
+    pub(crate) fn is_route_dispatch_active(&self) -> bool {
+        self.is_signed_in()
+            && !self.is_shut_down()
+            && !self.profile_nodes().is_empty()
+            && self.has_active_connection()
+    }
+
     /// Fetches `GET /api/v1/teams/{team_id}/route-dispatch`, persists the
-    /// cache, and projects the updated ingress order onto active cores. On
-    /// network failure or error, keeps any existing stale cache intact.
-    pub(crate) async fn refresh_route_dispatch_once(&self, session: u64, force: bool) -> Duration {
-        if !self.session_is(session) || self.is_shut_down() {
-            return DEFAULT_DISPATCH_RETRY;
+    /// cache, and projects the updated ingress order onto active cores. Returns
+    /// `None` when disconnected or without loaded profile nodes so the
+    /// background loop parks with zero periodic requests. On network failure or
+    /// error, keeps any existing stale cache intact and enforces backoff.
+    pub(crate) async fn refresh_route_dispatch_once(
+        &self,
+        session: u64,
+        force: bool,
+    ) -> Option<Duration> {
+        if !self.session_is(session) || !self.is_route_dispatch_active() {
+            return None;
         }
-        let Some(team_id) = self.current_team_id() else {
-            return DEFAULT_DISPATCH_RETRY;
-        };
-        let (is_fresh, ttl_secs, network_type) = {
-            let ctrl = self.route_dispatch_ctrl();
-            let fresh = ctrl
+        let team_id = self.current_team_id()?;
+        let network_type = {
+            let mut ctrl = self.route_dispatch_ctrl();
+            let now = Instant::now();
+            if let Some(until) = ctrl.dispatch_denied_until {
+                if now < until {
+                    return Some(until.saturating_duration_since(now));
+                }
+                ctrl.dispatch_denied_until = None;
+                ctrl.dispatch_backoff_secs = 0;
+            }
+            if let Some(until) = ctrl.dispatch_backoff_until {
+                if now < until {
+                    return Some(until.saturating_duration_since(now));
+                }
+                ctrl.dispatch_backoff_until = None;
+            }
+            let effective_force = force || std::mem::take(&mut ctrl.pending_force_refresh);
+            let remaining = ctrl
                 .cached
                 .as_ref()
                 .filter(|c| c.api_base == self.config.api_base && c.team_id == team_id)
-                .map(|c| (c.is_fresh(SystemTime::now()), c.dispatch.ttl_seconds));
-            match fresh {
-                Some((true, ttl)) => (true, ttl, ctrl.network_type),
-                Some((false, ttl)) => (false, ttl, ctrl.network_type),
-                None => (false, DEFAULT_DISPATCH_RETRY.as_secs(), ctrl.network_type),
+                .and_then(|c| c.remaining_ttl(SystemTime::now()));
+            if !effective_force {
+                if let Some(rem) = remaining {
+                    return Some(rem.clamp(MIN_DISPATCH_TTL, MAX_DISPATCH_TTL));
+                }
             }
+            ctrl.network_type
         };
-        if !force && is_fresh {
-            return Duration::from_secs(ttl_secs).clamp(MIN_DISPATCH_TTL, MAX_DISPATCH_TTL);
-        }
         let team_for_req = team_id.clone();
         let result = self
             .bearer_api(session, move |token| {
@@ -412,26 +504,54 @@ impl Client {
                     &self.config.api_base,
                     &team_id,
                 );
+                {
+                    let mut ctrl = self.route_dispatch_ctrl();
+                    ctrl.dispatch_denied_until = None;
+                    ctrl.dispatch_backoff_until = None;
+                    ctrl.dispatch_backoff_secs = 0;
+                    ctrl.dispatch_last_error_transport = false;
+                    if let Some(ref cached) = cached {
+                        ctrl.cached = Some(cached.clone());
+                    }
+                }
                 if let Some(cached) = cached {
-                    self.route_dispatch_ctrl().cached = Some(cached.clone());
                     self.apply_cached_route_dispatch(session, &cached);
                 }
-                ttl
+                Some(ttl)
             }
             Err(error) => {
                 // Keep stale cache intact for offline fallback.
-                let retry = match &error {
-                    crate::session::BearerApiError::Api(ApiError::Status {
-                        retry_after: Some(d),
-                        ..
-                    }) => (*d).clamp(MIN_DISPATCH_TTL, MAX_DISPATCH_TTL),
-                    _ => DEFAULT_DISPATCH_RETRY,
+                let (http_status, retry_after, is_transport) = match &error {
+                    crate::session::BearerApiError::Api(api_err) => (
+                        api_err.status().map(|s| s.as_u16()),
+                        api_err.retry_after(),
+                        matches!(api_err, ApiError::Transport(_)),
+                    ),
+                    crate::session::BearerApiError::Session(_) => (None, None, false),
+                };
+                let retry = {
+                    let mut ctrl = self.route_dispatch_ctrl();
+                    let (next_secs, wait, denied) =
+                        next_dispatch_backoff(ctrl.dispatch_backoff_secs, http_status, retry_after);
+                    let until = Instant::now() + wait;
+                    if denied {
+                        ctrl.dispatch_denied_until = Some(until);
+                        ctrl.dispatch_backoff_until = None;
+                        ctrl.dispatch_backoff_secs = 0;
+                        ctrl.dispatch_last_error_transport = false;
+                    } else {
+                        ctrl.dispatch_backoff_secs = next_secs;
+                        ctrl.dispatch_backoff_until = Some(until);
+                        ctrl.dispatch_last_error_transport = is_transport;
+                    }
+                    wait
                 };
                 tracing::debug!(
                     retry_secs = retry.as_secs(),
+                    http_status = ?http_status,
                     "route dispatch: refresh failed, keeping cached order ({error:?})"
                 );
-                retry
+                Some(retry)
             }
         }
     }
@@ -448,7 +568,7 @@ impl Client {
         let notify = self.route_dispatch_ctrl().refresh_notify.clone();
 
         let weak_refresh = self.this.clone();
-        let notify_refresh = notify.clone();
+        let notify_refresh = notify;
         let refresh_task = self.runtime.spawn(async move {
             loop {
                 let Some(client) = ClientRef::upgrade(&weak_refresh) else {
@@ -459,16 +579,17 @@ impl Client {
                 }
                 let sleep_for = client.refresh_route_dispatch_once(session, false).await;
                 drop(client);
-                tokio::select! {
-                    () = tokio::time::sleep(sleep_for) => {}
-                    () = notify_refresh.notified() => {
-                        let Some(client) = ClientRef::upgrade(&weak_refresh) else {
-                            return;
-                        };
-                        if !client.session_is(session) || client.is_shut_down() {
-                            return;
+                match sleep_for {
+                    Some(delay) => {
+                        tokio::select! {
+                            () = tokio::time::sleep(delay) => {}
+                            () = notify_refresh.notified() => {}
                         }
-                        let _ = client.refresh_route_dispatch_once(session, true).await;
+                    }
+                    None => {
+                        // Disconnected or no usable profile loaded: zero
+                        // periodic timers or background HTTP requests.
+                        notify_refresh.notified().await;
                     }
                 }
             }
@@ -505,10 +626,14 @@ impl Client {
             return;
         };
         let (in_backoff, network_type) = {
-            let ctrl = self.route_dispatch_ctrl();
+            let mut ctrl = self.route_dispatch_ctrl();
             let now = Instant::now();
-            let blocked = ctrl.report_backoff_until.is_some_and(|until| now < until);
-            (blocked, ctrl.network_type)
+            if ctrl.report_denied_until.is_some_and(|until| now >= until) {
+                ctrl.report_denied_until = None;
+            }
+            let denied = ctrl.report_denied_until.is_some_and(|until| now < until);
+            let backed_off = ctrl.report_backoff_until.is_some_and(|until| now < until);
+            (denied || backed_off, ctrl.network_type)
         };
 
         // Always drain active cores so old windows are discarded even while
@@ -545,24 +670,45 @@ impl Client {
         let mut ctrl = self.route_dispatch_ctrl();
         match result {
             Ok(_) => {
+                ctrl.report_denied_until = None;
                 ctrl.report_backoff_secs = 0;
                 ctrl.report_backoff_until = None;
             }
             Err(error) => {
-                let (retry_after, rate_limited) = match &error {
-                    crate::session::BearerApiError::Api(api_err) => {
-                        (api_err.retry_after(), api_err.is_rate_limited())
-                    }
-                    crate::session::BearerApiError::Session(_) => (None, false),
+                let (http_status, retry_after, rate_limited) = match &error {
+                    crate::session::BearerApiError::Api(api_err) => (
+                        api_err.status().map(|s| s.as_u16()),
+                        api_err.retry_after(),
+                        api_err.is_rate_limited(),
+                    ),
+                    crate::session::BearerApiError::Session(_) => (None, None, false),
                 };
-                let (next_secs, wait) = next_report_backoff(ctrl.report_backoff_secs, retry_after);
-                ctrl.report_backoff_secs = next_secs;
-                ctrl.report_backoff_until = Some(Instant::now() + wait);
-                tracing::debug!(
-                    backoff_secs = wait.as_secs(),
-                    rate_limited,
-                    "route reports: submission failed, dropping window and backing off ({error:?})"
-                );
+                if is_deterministic_denial_status(http_status) {
+                    let wait = match retry_after {
+                        Some(server) if server > DENIED_DISPATCH_COOLDOWN => {
+                            server.min(MAX_DISPATCH_TTL)
+                        }
+                        _ => DENIED_DISPATCH_COOLDOWN,
+                    };
+                    ctrl.report_denied_until = Some(Instant::now() + wait);
+                    ctrl.report_backoff_until = None;
+                    ctrl.report_backoff_secs = 0;
+                    tracing::debug!(
+                        backoff_secs = wait.as_secs(),
+                        http_status = ?http_status,
+                        "route reports: deterministic denial, suspending window ({error:?})"
+                    );
+                } else {
+                    let (next_secs, wait) =
+                        next_report_backoff(ctrl.report_backoff_secs, retry_after);
+                    ctrl.report_backoff_secs = next_secs;
+                    ctrl.report_backoff_until = Some(Instant::now() + wait);
+                    tracing::debug!(
+                        backoff_secs = wait.as_secs(),
+                        rate_limited,
+                        "route reports: submission failed, dropping window and backing off ({error:?})"
+                    );
+                }
             }
         }
     }
@@ -581,20 +727,38 @@ impl Client {
         self.route_dispatch_ctrl().network_type
     }
 
-    /// Called when the host reports an OS network change; refreshes
-    /// `route-dispatch` asynchronously with the updated `NetworkType`.
+    /// Called when the host reports an OS network change; updates
+    /// `NetworkType`, marks `pending_force_refresh` when changed, clears any
+    /// local transport-only backoff on recovery to a concrete network, and
+    /// wakes the refresh loop only if a connection is currently active.
     pub(crate) fn on_route_dispatch_network_change(&self, network_type: NetworkType) {
+        let is_active = self.is_route_dispatch_active();
         let notify = {
             let mut ctrl = self.route_dispatch_ctrl();
+            let changed = ctrl.network_type != network_type;
             ctrl.network_type = network_type;
-            ctrl.refresh_notify.clone()
+            if changed {
+                ctrl.pending_force_refresh = true;
+                if network_type != NetworkType::Unknown && ctrl.dispatch_last_error_transport {
+                    ctrl.dispatch_backoff_until = None;
+                    ctrl.dispatch_backoff_secs = 0;
+                    ctrl.dispatch_last_error_transport = false;
+                }
+            }
+            is_active.then(|| ctrl.refresh_notify.clone())
         };
-        notify.notify_one();
+        if let Some(notify) = notify {
+            notify.notify_one();
+        }
     }
 
     /// Called when the monitor observes an automatic ingress failover switch on
-    /// a non-pinned node; triggers a throttled async `route-dispatch` refresh.
+    /// a non-pinned node; triggers a throttled async `route-dispatch` refresh
+    /// while a connection is active.
     pub(crate) fn on_ingress_failover_detected(&self) {
+        if !self.is_route_dispatch_active() {
+            return;
+        }
         let notify = {
             let mut ctrl = self.route_dispatch_ctrl();
             let now = Instant::now();
@@ -605,16 +769,48 @@ impl Client {
                 return;
             }
             ctrl.last_failover_refresh = Some(now);
+            ctrl.pending_force_refresh = true;
             ctrl.refresh_notify.clone()
         };
         notify.notify_one();
     }
 
-    /// Wakes the refresh loop immediately (e.g. after team switch or profile
-    /// load).
-    pub(crate) fn trigger_route_dispatch_refresh(&self) {
+    /// Wakes the refresh loop without forcing a cache bypass when a connection
+    /// becomes active or a profile finishes loading while connected. No-op
+    /// while disconnected.
+    pub(crate) fn wake_route_dispatch_if_active(&self) {
+        if !self.is_route_dispatch_active() {
+            return;
+        }
         let notify = self.route_dispatch_ctrl().refresh_notify.clone();
         notify.notify_one();
+    }
+
+    /// Marks `pending_force_refresh` (e.g. after system wake or core network
+    /// event) and wakes the refresh loop only if a connection is active.
+    pub(crate) fn request_route_dispatch_force_refresh(&self) {
+        let is_active = self.is_route_dispatch_active();
+        let notify = {
+            let mut ctrl = self.route_dispatch_ctrl();
+            ctrl.pending_force_refresh = true;
+            is_active.then(|| ctrl.refresh_notify.clone())
+        };
+        if let Some(notify) = notify {
+            notify.notify_one();
+        }
+    }
+
+    /// Clears `403`/`404` denial suspension and error backoff after an explicit
+    /// user `proxy-profile` refresh or an actual profile revision update.
+    pub(crate) fn on_route_dispatch_profile_recovered(&self) {
+        let mut ctrl = self.route_dispatch_ctrl();
+        ctrl.dispatch_denied_until = None;
+        ctrl.dispatch_backoff_until = None;
+        ctrl.dispatch_backoff_secs = 0;
+        ctrl.dispatch_last_error_transport = false;
+        ctrl.report_denied_until = None;
+        ctrl.report_backoff_until = None;
+        ctrl.report_backoff_secs = 0;
     }
 
     /// Clears route dispatch state on session end or team switch.
@@ -630,6 +826,12 @@ impl Client {
             ctrl.cached = None;
             ctrl.last_unknown_profile_refresh = None;
             ctrl.last_failover_refresh = None;
+            ctrl.pending_force_refresh = false;
+            ctrl.dispatch_denied_until = None;
+            ctrl.dispatch_backoff_until = None;
+            ctrl.dispatch_backoff_secs = 0;
+            ctrl.dispatch_last_error_transport = false;
+            ctrl.report_denied_until = None;
             ctrl.report_backoff_until = None;
             ctrl.report_backoff_secs = 0;
         }
@@ -751,6 +953,48 @@ mod tests {
         assert_eq!(policy.latency_threshold_ms("ep-1"), 110);
         assert_eq!(policy.latency_threshold_ms("ep-2"), 160);
         assert_eq!(policy.latency_threshold_ms("ep-unknown"), 200);
+    }
+
+    #[test]
+    fn dispatch_backoff_suspends_30m_on_403_404_and_scales_exponentially_on_5xx() {
+        // Deterministic denials: 30m (1800s) regardless of current transient backoff.
+        for code in [401u16, 403, 404] {
+            let (secs, wait, denied) = next_dispatch_backoff(0, Some(code), None);
+            assert!(
+                denied,
+                "status {code} must be treated as deterministic denial"
+            );
+            assert_eq!(secs, 1800);
+            assert_eq!(wait, Duration::from_secs(1800));
+        }
+        // Longer Retry-After on 403 is honored up to MAX_DISPATCH_TTL (3600s).
+        let (_, wait_longer, denied) =
+            next_dispatch_backoff(0, Some(403), Some(Duration::from_secs(2400)));
+        assert!(denied);
+        assert_eq!(wait_longer, Duration::from_secs(2400));
+        let (_, wait_capped, _) =
+            next_dispatch_backoff(0, Some(403), Some(Duration::from_secs(9999)));
+        assert_eq!(wait_capped, Duration::from_secs(3600));
+
+        // Transient / 5xx / transport errors: 60 -> 120 -> 240 -> 480 -> 600.
+        let (s1, w1, d1) = next_dispatch_backoff(0, Some(503), None);
+        assert!(!d1);
+        assert_eq!((s1, w1), (60, Duration::from_secs(60)));
+        let (s2, w2, _) = next_dispatch_backoff(s1, Some(502), None);
+        assert_eq!((s2, w2), (120, Duration::from_secs(120)));
+        let (s3, w3, _) = next_dispatch_backoff(s2, None, None);
+        assert_eq!((s3, w3), (240, Duration::from_secs(240)));
+        let (s4, w4, _) = next_dispatch_backoff(s3, Some(500), None);
+        assert_eq!((s4, w4), (480, Duration::from_secs(480)));
+        let (s5, w5, _) = next_dispatch_backoff(s4, Some(429), None);
+        assert_eq!((s5, w5), (600, Duration::from_secs(600)));
+        let (s6, w6, _) = next_dispatch_backoff(s5, Some(503), None);
+        assert_eq!((s6, w6), (600, Duration::from_secs(600)));
+
+        // Retry-After on 429 is clamped to [30s, 3600s].
+        let (_, w_ra, d_ra) = next_dispatch_backoff(60, Some(429), Some(Duration::from_secs(90)));
+        assert!(!d_ra);
+        assert_eq!(w_ra, Duration::from_secs(90));
     }
 
     #[test]

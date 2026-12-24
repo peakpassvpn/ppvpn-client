@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(test)]
 use ppvpn_account::profile::NodeView;
@@ -48,10 +48,23 @@ impl CachedRouteDispatch {
     /// Returns true while `now` is within `dispatch.ttl_seconds` of when this
     /// entry was saved. Stale entries remain usable for offline fallback.
     pub(crate) fn is_fresh(&self, now: SystemTime) -> bool {
+        self.remaining_ttl(now).is_some()
+    }
+
+    /// Remaining freshness duration when `now` is still within
+    /// `dispatch.ttl_seconds` of when this entry was saved.
+    pub(crate) fn remaining_ttl(&self, now: SystemTime) -> Option<Duration> {
         let now_secs = unix_secs(now);
-        self.dispatch.ttl_seconds > 0
+        if self.dispatch.ttl_seconds > 0
             && now_secs >= self.saved_at_unix_secs
             && now_secs - self.saved_at_unix_secs < self.dispatch.ttl_seconds
+        {
+            Some(Duration::from_secs(
+                self.dispatch.ttl_seconds - (now_secs - self.saved_at_unix_secs),
+            ))
+        } else {
+            None
+        }
     }
 
     /// Projects `[primary, ...backups]` onto `profile_nodes`, keeping only

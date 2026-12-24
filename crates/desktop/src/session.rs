@@ -1143,7 +1143,7 @@ impl Client {
         self.spawn_route_dispatch_tasks(session);
         let result = self.fetch_profile(session, true).await;
         if result.is_ok() {
-            self.trigger_route_dispatch_refresh();
+            self.wake_route_dispatch_if_active();
         }
         result
     }
@@ -1416,10 +1416,11 @@ impl Client {
         let nodes = self.profile_nodes();
         self.prune_ingress_pins(&nodes);
         drop(settings);
-        let cache_fresh = self.sync_route_dispatch_from_cache(session);
-        if !cache_fresh {
-            self.trigger_route_dispatch_refresh();
+        if user_action || changed {
+            self.on_route_dispatch_profile_recovered();
         }
+        let _cache_fresh = self.sync_route_dispatch_from_cache(session);
+        self.wake_route_dispatch_if_active();
         // A failed standard core gets another attempt on every refresh (manual
         // or the 5-minute loop), even when the profile is unchanged.
         if changed || standard_failed {

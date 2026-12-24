@@ -274,7 +274,7 @@ impl Client {
             self.update(|snapshot| snapshot.rule_sets_unavailable = ids);
         }
         if event.get("type").and_then(|v| v.as_str()) == Some("NetworkChanged") {
-            self.trigger_route_dispatch_refresh();
+            self.request_route_dispatch_force_refresh();
         }
     }
 }
