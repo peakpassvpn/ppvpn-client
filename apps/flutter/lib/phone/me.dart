@@ -172,7 +172,7 @@ class PhoneMe extends StatelessWidget {
                 web: true,
                 onPress: () => _open('/account/delete'),
               ),
-              if (!playDistribution)
+              if (externalPurchases)
                 _Row(icon: AppIcons.info, title: s('about'), web: true, onPress: () => _open('')),
               if (Updates.installs)
                 _Row(

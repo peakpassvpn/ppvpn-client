@@ -137,7 +137,11 @@ Future<bool> openUrl(String url) async {
   }
 }
 
-bool canOpenUrl(String url) => !playDistribution || permittedPlayLink(url, rust.siteUrl(path: ''));
+bool canOpenUrl(String url) => permittedStoreLink(
+      url,
+      _configuredSiteOrigin() ?? '',
+      allowExternalPurchases: externalPurchases,
+    );
 
 /// Device authorization must not inherit another account's browser cookies.
 /// iOS uses a private system authentication session; ordinary links retain

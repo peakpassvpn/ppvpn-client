@@ -6,8 +6,13 @@ const androidDistribution = String.fromEnvironment('PPVPN_ANDROID_CHANNEL', defa
 bool get playDistribution => Platform.isAndroid && androidDistribution != 'apk';
 bool get externalPurchases => !Platform.isIOS && !playDistribution;
 
-/// Play retains sign-in, support and account deletion. Server-provided
-/// message links cannot add a payment or arbitrary storefront entry.
+/// Store-distributed mobile builds without external purchases (iOS App Store
+/// and Google Play) retain only sign-in, support and account deletion.
+/// Server-provided message links cannot add a payment or storefront entry.
+bool permittedStoreLink(String url, String site, {required bool allowExternalPurchases}) {
+  return allowExternalPurchases || permittedPlayLink(url, site);
+}
+
 bool permittedPlayLink(String url, String site) {
   final uri = Uri.tryParse(url);
   final origin = Uri.tryParse(site);

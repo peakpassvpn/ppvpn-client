@@ -45,4 +45,27 @@ void main() {
       expect(permittedPlayLink('$site/dashboard/tickets', invalidSite), isFalse);
     }
   });
+
+  test('store distributions without external purchases (iOS and Play) enforce the same allowlist', () {
+    expect(
+      permittedStoreLink('$site/dashboard/subscriptions', site, allowExternalPurchases: false),
+      isFalse,
+    );
+    expect(
+      permittedStoreLink('$site/', site, allowExternalPurchases: false),
+      isFalse,
+    );
+    expect(
+      permittedStoreLink('$site/dashboard/tickets', site, allowExternalPurchases: false),
+      isTrue,
+    );
+    expect(
+      permittedStoreLink('$site/account/delete', site, allowExternalPurchases: false),
+      isTrue,
+    );
+    expect(
+      permittedStoreLink('$site/dashboard/subscriptions', site, allowExternalPurchases: true),
+      isTrue,
+    );
+  });
 }
