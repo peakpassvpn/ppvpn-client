@@ -1211,6 +1211,7 @@ Future<bool> confirmAndroidVpnDisclosure(BuildContext context) async {
               child: Semantics(
                 namesRoute: true,
                 scopesRoute: true,
+                explicitChildNodes: true,
                 label: s('vpnDisclosureT'),
                 child: CardBox(
                   key: const ValueKey('vpn-disclosure-dialog'),

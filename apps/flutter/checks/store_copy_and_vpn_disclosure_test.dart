@@ -81,12 +81,14 @@ rust.UiSnapshot _snapshot({
   apiUnreachable: false,
 );
 
-/// Advances pending async microtasks, Pressable's 80 ms press timer, and the
-/// 120 ms dialog transition without waiting on PhoneOverview's repeating status
-/// pill animation.
+/// Advances real-async MethodChannel round-trips (prepare -> start -> connect),
+/// Pressable's 80 ms press timer, and the 120 ms dialog transition without
+/// waiting on PhoneOverview's repeating status pill animation.
 Future<void> _flushUi(WidgetTester tester) async {
   await tester.pump();
+  await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
   await tester.pump(const Duration(milliseconds: 250));
+  await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
   await tester.pump();
 }
 
