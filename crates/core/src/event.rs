@@ -125,6 +125,8 @@ pub enum Event {
         interface_name: String,
         #[serde(default, skip_serializing_if = "is_zero")]
         interface_index: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        network_kind: Option<crate::mobile::NetworkKind>,
     },
     TunRoutingBroken {
         at: DateTime<Utc>,

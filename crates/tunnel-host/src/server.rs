@@ -13,11 +13,10 @@
 
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ppvpn_core::{EngineState, EventItem, EventKind};
+use ppvpn_core::{EventItem, EventKind};
 use ppvpn_engine_host::ApiError;
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -25,7 +24,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::Semaphore;
 
-use crate::host::{Shared, Signal};
+use crate::host::Shared;
 use crate::{api_error, request_invalid};
 
 pub(crate) const MAX_FRAME: usize = 16 << 20;
@@ -108,13 +107,7 @@ async fn connection(mut stream: UnixStream, shared: Shared) {
         return;
     }
     let answer = match ppvpn_engine_host::dispatch(&shared.engine, &path, body).await {
-        Ok(data) => {
-            // A connect from the UI: a new recovery episode.
-            if path == "/v1/start" {
-                let _ = shared.signals.send(Signal::UserStart);
-            }
-            json!({ "ok": true, "data": data })
-        }
+        Ok(data) => json!({ "ok": true, "data": data }),
         Err(error) => failure(&error),
     };
     let _ = write_frame(&mut stream, &answer).await;
@@ -157,9 +150,6 @@ async fn watch(stream: UnixStream, shared: Shared) {
         let frame = tokio::select! {
             item = states.recv() => match item {
                 Some(EventItem::Event { .. } | EventItem::Lagged { .. }) => {
-                    if suppress_recovery_transition(&shared) {
-                        continue;
-                    }
                     status_frame(&shared).await
                 }
                 Some(_) => continue,
@@ -182,18 +172,6 @@ async fn watch(stream: UnixStream, shared: Shared) {
             return;
         }
     }
-}
-
-/// Suppresses the transient `Configured` / `Stopped` status frame while the
-/// in-process health loop restarts the engine (`stop` -> `start`), so the UI
-/// controller does not mistake the recovery bounce for a dead tunnel and tear
-/// down the system VPN.
-fn suppress_recovery_transition(shared: &Shared) -> bool {
-    shared.recovering.load(Ordering::Acquire)
-        && !matches!(
-            shared.engine.status().state,
-            EngineState::Running | EngineState::Degraded { .. } | EngineState::Fatal { .. }
-        )
 }
 
 async fn status_frame(shared: &Shared) -> Value {
@@ -297,48 +275,5 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
-    }
-
-    #[tokio::test]
-    async fn watch_suppresses_configured_state_during_in_process_recovery() {
-        use ppvpn_core::{Engine, EngineConfig, Platform, Role};
-        use std::sync::atomic::AtomicBool;
-        use tokio::sync::{broadcast, mpsc, watch as tokio_watch};
-
-        let dir = std::env::temp_dir().join(format!(
-            "ppvpn-th-rec-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let engine = Engine::new(EngineConfig::new(
-            Role::Standard,
-            Platform::Linux,
-            dir.join("state"),
-        ))
-        .await
-        .unwrap();
-        let (_shutdown_tx, shutdown_rx) = tokio_watch::channel(false);
-        let (health_tx, _) = broadcast::channel(16);
-        let (signals_tx, _signals_rx) = mpsc::unbounded_channel();
-        let shared = Shared {
-            engine: engine.clone(),
-            shutdown: shutdown_rx,
-            recovering: Arc::new(AtomicBool::new(false)),
-            health: health_tx,
-            signals: signals_tx,
-            log: Arc::new(crate::log::HostLog::open(&dir.join("host.log"))),
-        };
-        assert!(!suppress_recovery_transition(&shared));
-        shared.recovering.store(true, Ordering::SeqCst);
-        // Stopped / Configured is suppressed while `recovering` is active.
-        assert!(suppress_recovery_transition(&shared));
-        shared.recovering.store(false, Ordering::SeqCst);
-        assert!(!suppress_recovery_transition(&shared));
-        engine.shutdown().await.unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -250,10 +250,21 @@ fn reason(reason: embed::NetworkChangeReason) -> &'static str {
     }
 }
 
+fn network_kind(kind: embed::NetworkKind) -> crate::mobile::NetworkKind {
+    match kind {
+        embed::NetworkKind::Wifi => crate::mobile::NetworkKind::Wifi,
+        embed::NetworkKind::Cellular => crate::mobile::NetworkKind::Cellular,
+        embed::NetworkKind::Ethernet => crate::mobile::NetworkKind::Ethernet,
+        embed::NetworkKind::Other => crate::mobile::NetworkKind::Other,
+        _ => crate::mobile::NetworkKind::Other,
+    }
+}
+
 fn snapshot(state: &embed::NetworkState) -> NetworkSnapshot {
     NetworkSnapshot {
         interface: state.interface.as_ref().map(|i| i.name.clone()),
         index: state.interface.as_ref().and_then(|i| i.index),
+        kind: state.kind.map(network_kind),
         gateway: state.gateway,
         addresses: state
             .addresses

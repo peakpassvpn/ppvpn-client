@@ -217,8 +217,15 @@ fn is_forbidden(error: &ClientError) -> bool {
 }
 
 impl Client {
-    /// Official-push hosts: stop background unread polling and refresh on resume.
+    pub(crate) fn is_ui_foreground(&self) -> bool {
+        self.ui_foreground.load(Ordering::SeqCst)
+    }
+
+    /// Updates UI foreground visibility (gating periodic UI latency probes on
+    /// all platforms) and, on official-push hosts, pauses background unread
+    /// polling and refreshes on resume.
     pub fn set_notification_foreground(&self, foreground: bool) {
+        self.ui_foreground.store(foreground, Ordering::SeqCst);
         if !ppvpn_account::device::official_push(&self.config.platform) {
             return;
         }

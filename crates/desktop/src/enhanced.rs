@@ -1217,6 +1217,21 @@ impl Enhanced {
         crate::ingress::pin_one(&core, node_id, endpoint_key, "enhanced core").await;
     }
 
+    /// Core API transport of the active desktop TUN engine while Enhanced Mode
+    /// is `On`, so foreground latency checks and direct TCP/ICMP probes dial
+    /// through the TUN engine's physical-interface `DIRECT_TAG` outbound
+    /// instead of an unbound user-space socket.
+    pub(crate) fn active_transport(&self) -> Option<Arc<dyn core_ipc::CoreTransport>> {
+        let machine = self.inner.with_data(|data| data.machine.clone());
+        if machine.phase != ConnectionPhase::On {
+            return None;
+        }
+        Some(Arc::new(ServiceCoreTransport {
+            service: self.inner.service.clone(),
+            session: machine.session()?,
+        }))
+    }
+
     /// The enhanced-mode core's status while it is on.
     pub(crate) async fn core_status(&self) -> Option<core_ipc::CoreStatus> {
         let machine = self.inner.with_data(|data| data.machine.clone());
@@ -2203,24 +2218,27 @@ impl Inner {
             .ok_or_else(|| health_error("HEALTH_SELECTED_NODE_MISSING"))?;
 
         steps.done("core status");
-        let entrances = core_ipc::probe_entrances(
-            core,
-            "tcp",
-            std::slice::from_ref(&node_id),
-            entrance_timeout_ms,
-            4,
-        )
-        .await;
-        steps.done("entrance probe");
-        let entrances = entrances
-            .map_err(|error| health_error(format!("HEALTH_ENTRANCE_FAILED: {}", error.detail())))?;
-        if entrances
-            .first()
-            .and_then(|result| result.get("success"))
-            .and_then(Value::as_bool)
-            != Some(true)
-        {
-            return Err(health_error("HEALTH_ENTRANCE_FAILED"));
+        if first {
+            let entrances = core_ipc::probe_entrances(
+                core,
+                "tcp",
+                std::slice::from_ref(&node_id),
+                entrance_timeout_ms,
+                4,
+            )
+            .await;
+            steps.done("entrance probe");
+            let entrances = entrances.map_err(|error| {
+                health_error(format!("HEALTH_ENTRANCE_FAILED: {}", error.detail()))
+            })?;
+            if entrances
+                .first()
+                .and_then(|result| result.get("success"))
+                .and_then(Value::as_bool)
+                != Some(true)
+            {
+                return Err(health_error("HEALTH_ENTRANCE_FAILED"));
+            }
         }
         if !include_probe {
             return Ok(None);
@@ -3361,12 +3379,25 @@ async fn health_loop(inner: Arc<Inner>, session: SessionRef) {
         };
         let result = step.map(|_| ());
         let round = health_round(&result);
-        // Fetch the optional pin verdict without holding the operation lock.
-        let pin = match &result {
-            Err(error) if !settling && is_path_cause(error) && !is_tun_routing_broken(error) => {
-                Some(pinned_ingress(&core, &inner.config.ingress_pins.get()).await)
+        // Fetch optional pin and foreign-VPN conflict verdicts without holding
+        // the operation lock. Per docs/host-integration.md Sections 5 & 9,
+        // non-leak upstream path failures self-heal inside ppvpn-core / sail
+        // and only trigger host teardown when another competing VPN has taken
+        // over the host's route or DNS.
+        let (pin, foreign_competitor) = match &result {
+            Err(error) if !settling && is_path_cause(error) && !is_leak(error) => {
+                let pin = pinned_ingress(&core, &inner.config.ingress_pins.get()).await;
+                let foreign = if health.deciding_path_failure(checked_at)
+                    && pin != PinnedIngress::Down
+                    && !(pin == PinnedIngress::Unchecked && !awaiting_verdict)
+                {
+                    inner.start_preflight().conflict().await.is_some()
+                } else {
+                    false
+                };
+                (Some(pin), foreign)
             }
-            _ => None,
+            _ => (None, false),
         };
         // A live update can finish while probes run, without changing the
         // session generation (or even the profile revision). Judge nothing
@@ -3485,7 +3516,21 @@ async fn health_loop(inner: Arc<Inner>, session: SessionRef) {
                     inner.note_api_unreachable(generation, false);
                 }
             }
-            Verdict::Recover => {}
+            Verdict::Recover => {
+                if result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|e| is_path_cause(e) && !is_leak(e))
+                    && !foreign_competitor
+                {
+                    tracing::info!(
+                        generation,
+                        detail = %result.as_ref().err().map_or("", |e| e.detail.as_str()),
+                        "enhanced health: upstream path unreachable with TUN intact and no competing VPN; staying on for engine self-healing"
+                    );
+                    continue;
+                }
+            }
         }
         if !inner.on_health_result(generation, result) {
             break;
@@ -4178,6 +4223,7 @@ mod tests {
         foreign: Mutex<Option<SessionRef>>,
         owner: Mutex<Option<(SessionRef, String)>>,
         disconnects: AtomicUsize,
+        entrance_probes: AtomicUsize,
         selected: Mutex<Option<String>>,
         /// `/v1/pin-ingress` bodies, in order.
         pins: Mutex<Vec<(String, Option<String>)>>,
@@ -4535,6 +4581,7 @@ mod tests {
                         Ok(status)
                     }
                     "/v1/probe-entrances" => {
+                        self.entrance_probes.fetch_add(1, Ordering::SeqCst);
                         // One failure used up per probe (a compare-exchange loop: fetch_update is
                         // deprecated on newer toolchains, try_update missing on older ones).
                         let mut left = self.entrance_failures.load(Ordering::SeqCst);
@@ -5297,19 +5344,29 @@ mod tests {
             .config
             .ingress_pins
             .set([("n1".to_string(), "k2".to_string())].into());
-        // The pinned line goes down: every check fails on the path.
+        // Even with a competing VPN detected on the host, a path failure while
+        // the user explicitly pinned a line that is down is that choice, not a
+        // hijacked tunnel: stay on without tearing down the session.
+        h.enhanced
+            .set_detector(Arc::new(|| report(&["Mihomo"], Some("Meta"), &[])));
         *h.service.status_nodes.lock().unwrap() = Some(nodes_with_k2(Some(false)));
-        h.service
-            .entrance_failures
-            .store(usize::MAX, Ordering::SeqCst);
+        h.enhanced.set_official_steps(Arc::new(|| {
+            Box::pin(async {
+                (
+                    Err(service_unreachable("HEALTH_DIRECT_PATH_FAILED")),
+                    Err(health_error("HEALTH_PROXY_PATH_FAILED")),
+                )
+            })
+        }));
         h.enhanced.set_health_interval(Duration::from_millis(20));
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(h.enhanced.state().phase, ConnectionPhase::On, "stays on");
         assert_eq!(h.service.connects.load(Ordering::SeqCst), 1, "no reconnect");
 
-        // The core has no verdict yet: one round's grace, then recovery.
+        // The core has no verdict yet: one round's grace, then competitor recovery.
         *h.service.status_nodes.lock().unwrap() = Some(nodes_with_k2(None));
-        wait_connects_above(&h, 1, "recovered after the grace round").await;
+        let state = wait_phase(&h, ConnectionPhase::Contended).await;
+        assert_eq!(state.competitors, vec!["Mihomo"]);
     }
 
     #[tokio::test]
@@ -5318,26 +5375,43 @@ mod tests {
         h.enhanced.set_profile(PROFILE_R1, "r1").await.unwrap();
         h.enhanced.enable().await.unwrap();
         h.enhanced.set_health_interval(Duration::from_secs(60));
-        // The path breaks: nothing notices before the (long) interval ends.
-        h.service
-            .entrance_failures
-            .store(usize::MAX, Ordering::SeqCst);
+        let failing = Arc::new(AtomicBool::new(true));
+        let checks = Arc::new(AtomicUsize::new(0));
+        h.enhanced.set_official_steps(Arc::new({
+            let failing = failing.clone();
+            let checks = checks.clone();
+            move || {
+                checks.fetch_add(1, Ordering::SeqCst);
+                let fail = failing.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    if fail {
+                        (
+                            Err(service_unreachable("HEALTH_DIRECT_PATH_FAILED")),
+                            Err(health_error("HEALTH_PROXY_PATH_FAILED")),
+                        )
+                    } else {
+                        (Ok(HealthEndpoint::Healthy), Ok(HealthEndpoint::Healthy))
+                    }
+                })
+            }
+        }));
+        h.enhanced
+            .set_detector(Arc::new(|| report(&["Mihomo"], Some("Meta"), &[])));
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(h.service.connects.load(Ordering::SeqCst), 1);
+        assert_eq!(checks.load(Ordering::SeqCst), 0, "waiting on 60s timer");
 
-        // Short rounds from the change on: past the window, a path failure
-        // still takes its recheck and one more round (#438).
+        // Short rounds from the change on: checked at once, held while the
+        // network settles (NETWORK_GRACE), then yielded to the competing VPN.
         h.enhanced.set_health_interval(Duration::from_millis(20));
         h.enhanced.network_changed();
-        // Checked at once, then re-checked while the network settles
-        // (NETWORK_GRACE); still failing after that, recovery reconnects.
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(
-            h.service.connects.load(Ordering::SeqCst),
-            1,
+            h.enhanced.state().phase,
+            ConnectionPhase::On,
             "core kept while settling"
         );
-        wait_connects_above(&h, 1, "recovery reconnected once the window passed").await;
+        let state = wait_phase(&h, ConnectionPhase::Contended).await;
+        assert_eq!(state.competitors, vec!["Mihomo"]);
     }
 
     #[tokio::test]
@@ -5346,8 +5420,28 @@ mod tests {
         h.enhanced.set_profile(PROFILE_R1, "r1").await.unwrap();
         h.enhanced.enable().await.unwrap();
         h.enhanced.set_health_interval(Duration::from_secs(60));
-        // The interface goes down: checks fail for a while, then pass again.
-        h.service.entrance_failures.store(3, Ordering::SeqCst);
+        // The interface goes down: checks fail for 3 rounds, then pass again.
+        let left = Arc::new(AtomicUsize::new(3));
+        h.enhanced.set_official_steps(Arc::new({
+            let left = left.clone();
+            move || {
+                let fail = left
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok();
+                Box::pin(async move {
+                    if fail {
+                        (
+                            Err(service_unreachable("HEALTH_DIRECT_PATH_FAILED")),
+                            Err(health_error("HEALTH_PROXY_PATH_FAILED")),
+                        )
+                    } else {
+                        (Ok(HealthEndpoint::Healthy), Ok(HealthEndpoint::Healthy))
+                    }
+                })
+            }
+        }));
+        h.enhanced
+            .set_detector(Arc::new(|| report(&["Mihomo"], Some("Meta"), &[])));
         // Let the health loop start waiting (a change before that is moot).
         tokio::time::sleep(Duration::from_millis(50)).await;
         h.enhanced.network_changed();
@@ -5358,11 +5452,7 @@ mod tests {
             1,
             "core kept, no reconnect"
         );
-        assert_eq!(
-            h.service.entrance_failures.load(Ordering::SeqCst),
-            0,
-            "rechecked until it passed"
-        );
+        assert_eq!(left.load(Ordering::SeqCst), 0, "rechecked until it passed");
     }
 
     #[tokio::test]
@@ -5531,26 +5621,60 @@ mod tests {
             .ingress_pins
             .set([("n1".to_string(), "k2".to_string())].into());
         *h.service.status_nodes.lock().unwrap() = Some(nodes_with_k2(Some(true)));
-        h.service
-            .entrance_failures
-            .store(usize::MAX, Ordering::SeqCst);
+        let leak = Arc::new(AtomicBool::new(true));
+        h.enhanced.set_official_steps(Arc::new({
+            let leak = leak.clone();
+            move || {
+                let is_leaking = leak.swap(false, Ordering::SeqCst);
+                Box::pin(async move {
+                    if is_leaking {
+                        (
+                            Err(service_unreachable("HEALTH_CAPTURE_PATH_FAILED")),
+                            Err(health_error("HEALTH_PROXY_PATH_FAILED")),
+                        )
+                    } else {
+                        (Ok(HealthEndpoint::Healthy), Ok(HealthEndpoint::Healthy))
+                    }
+                })
+            }
+        }));
         h.enhanced.set_health_interval(Duration::from_millis(20));
         wait_connects_above(&h, 1, "recovered").await;
     }
 
-    /// A probe lost now and then on a lossy link (#438): the entrance probe
-    /// fails in one round out of four, for many rounds. The core stays,
-    /// with no reconnect and no notice.
+    /// A probe lost now and then on a lossy link (#438): the connectivity check
+    /// fails in one round out of four, for many rounds (even when a competitor
+    /// is installed). The core stays, with no reconnect and no notice.
     #[tokio::test]
     async fn periodic_probe_loss_keeps_one_core() {
         let h = harness(true);
         h.enhanced.set_profile(PROFILE_R1, "r1").await.unwrap();
         h.enhanced.enable().await.unwrap();
+        h.enhanced
+            .set_detector(Arc::new(|| report(&["Mihomo"], Some("Meta"), &[])));
+        let fail_next = Arc::new(AtomicUsize::new(0));
+        h.enhanced.set_official_steps(Arc::new({
+            let fail_next = fail_next.clone();
+            move || {
+                let fail = fail_next
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok();
+                Box::pin(async move {
+                    if fail {
+                        (
+                            Err(service_unreachable("HEALTH_DIRECT_PATH_FAILED")),
+                            Err(health_error("HEALTH_PROXY_PATH_FAILED")),
+                        )
+                    } else {
+                        (Ok(HealthEndpoint::Healthy), Ok(HealthEndpoint::Healthy))
+                    }
+                })
+            }
+        }));
         h.enhanced.set_health_interval(Duration::from_millis(20));
-        for _ in 0..12 {
-            h.service.entrance_failures.store(1, Ordering::SeqCst);
-            // The failing round, its recheck and two passing rounds.
-            while h.service.entrance_failures.load(Ordering::SeqCst) > 0 {
+        for _ in 0..8 {
+            fail_next.store(1, Ordering::SeqCst);
+            while fail_next.load(Ordering::SeqCst) > 0 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             tokio::time::sleep(Duration::from_millis(60)).await;
@@ -5564,28 +5688,56 @@ mod tests {
         );
     }
 
-    /// A path failure that lasts: the round, its recheck and the next round
-    /// fail, then exactly one recovery reconnects.
+    /// Per docs/host-integration.md Sections 5 & 9: an upstream path failure
+    /// without TUN routing breakage, capture leak, or competing VPN keeps the
+    /// running TUN core in place so Sail's `fallback` + `AutoInterface` can
+    /// self-heal; when a competing VPN takes over the route, recovery yields to
+    /// `Contended` after the recheck and deciding round.
     #[tokio::test]
-    async fn a_lasting_path_failure_recovers_after_the_recheck_and_the_next_round() {
+    async fn a_lasting_path_failure_stays_on_without_competitors_and_yields_when_contended() {
         let h = harness(true);
         h.enhanced.set_profile(PROFILE_R1, "r1").await.unwrap();
         h.enhanced.enable().await.unwrap();
+        let rounds = Arc::new(AtomicUsize::new(0));
+        h.enhanced.set_official_steps(Arc::new({
+            let rounds = rounds.clone();
+            move || {
+                rounds.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    (
+                        Err(service_unreachable("HEALTH_DIRECT_PATH_FAILED")),
+                        Err(health_error("HEALTH_PROXY_PATH_FAILED")),
+                    )
+                })
+            }
+        }));
         h.enhanced.set_health_interval(Duration::from_millis(20));
-        // Two failures (a round and its recheck): no recovery.
-        h.service.entrance_failures.store(2, Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while rounds.load(Ordering::SeqCst) < 6 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "6 upstream failure rounds"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(h.enhanced.state().phase, ConnectionPhase::On);
         assert_eq!(
             h.service.connects.load(Ordering::SeqCst),
             1,
-            "two failures are not enough"
+            "upstream failure without competitors keeps TUN alive for Sail in-place self-healing"
         );
-        // Three in a row: recovered, once.
-        h.service.entrance_failures.store(3, Ordering::SeqCst);
-        wait_connects_above(&h, 1, "recovered after three failures").await;
-        wait_phase(&h, ConnectionPhase::On).await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(h.service.connects.load(Ordering::SeqCst), 2, "one recovery");
+        assert_eq!(
+            h.service.entrance_probes.load(Ordering::SeqCst),
+            1,
+            "no periodic bare-TCP probe_entrances while On"
+        );
+
+        // Once a competing VPN owns the host's route, the next deciding round
+        // releases our TUN and transitions into Contended.
+        h.enhanced
+            .set_detector(Arc::new(|| report(&["Mihomo"], Some("Meta"), &[])));
+        let state = wait_phase(&h, ConnectionPhase::Contended).await;
+        assert_eq!(state.competitors, vec!["Mihomo"]);
     }
 
     /// Only the API host is unreachable on the direct path, the tunnel's
@@ -5632,23 +5784,34 @@ mod tests {
         assert_eq!(h.service.connects.load(Ordering::SeqCst), 1);
     }
 
-    /// The proxied path failing is the tunnel's failure, whatever the
-    /// direct request did: recovered from as a path failure.
+    /// A TUN capture leak (`HEALTH_CAPTURE_PATH_FAILED`) is a host routing leak,
+    /// not an upstream blip: recovered from immediately without waiting for
+    /// strikes or competitors.
     #[tokio::test]
-    async fn a_failing_proxied_path_still_recovers() {
+    async fn a_capture_leak_recovers_immediately() {
         let h = harness(true);
         h.enhanced.set_profile(PROFILE_R1, "r1").await.unwrap();
         h.enhanced.enable().await.unwrap();
-        h.enhanced.set_official_steps(Arc::new(|| {
-            Box::pin(async {
-                (
-                    Err(service_unreachable("HEALTH_DIRECT_PATH_FAILED")),
-                    Err(health_error("HEALTH_PROXY_PATH_FAILED")),
-                )
-            })
+        let leak_once = Arc::new(AtomicBool::new(true));
+        h.enhanced.set_official_steps(Arc::new({
+            let leak_once = leak_once.clone();
+            move || {
+                let leak = leak_once.swap(false, Ordering::SeqCst);
+                Box::pin(async move {
+                    if leak {
+                        (
+                            Err(service_unreachable("HEALTH_CAPTURE_PATH_FAILED")),
+                            Err(health_error("HEALTH_PROXY_PATH_FAILED")),
+                        )
+                    } else {
+                        (Ok(HealthEndpoint::Healthy), Ok(HealthEndpoint::Healthy))
+                    }
+                })
+            }
         }));
         h.enhanced.set_health_interval(Duration::from_millis(20));
-        wait_connects_above(&h, 1, "recovered").await;
+        wait_connects_above(&h, 1, "recovered from capture leak").await;
+        wait_phase(&h, ConnectionPhase::On).await;
     }
 
     #[test]
@@ -5842,7 +6005,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn steady_state_throttles_control_health_without_delaying_entrance_failures_or_idle_phases(
+    async fn steady_state_throttles_control_health_without_delaying_local_routing_failures_or_idle_phases(
     ) {
         let h = harness(true);
         let control_checks = Arc::new(AtomicUsize::new(0));
@@ -5860,51 +6023,45 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(control_checks.load(Ordering::SeqCst), 0);
 
-        // Connect runs 1 immediate check; periodic checks step 1x -> 4x -> 10x
-        // instead of firing on every 20 ms tick.
+        // Connect runs 1 immediate check (and 1 initial entrance probe);
+        // periodic checks step 1x -> 4x -> 10x with ZERO periodic entrance probes.
         h.enhanced.enable().await.unwrap();
         assert_eq!(control_checks.load(Ordering::SeqCst), 1);
+        assert_eq!(h.service.entrance_probes.load(Ordering::SeqCst), 1);
         tokio::time::sleep(Duration::from_millis(220)).await;
         let while_on = control_checks.load(Ordering::SeqCst);
         assert!(
             (2..=4).contains(&while_on),
             "expected throttled steady-state checks, got {while_on} in ~11 ticks"
         );
+        assert_eq!(
+            h.service.entrance_probes.load(Ordering::SeqCst),
+            1,
+            "On loop must not send periodic bare-TCP probe_entrances"
+        );
 
-        // Even while `/api/v1/health` is in its 10x steady-state window, a
-        // lasting node entrance failure is still caught on the 1x local tick
-        // and recovered without waiting 10x * 3 rounds.
-        h.service.entrance_failures.store(3, Ordering::SeqCst);
-        wait_connects_above(&h, 1, "recovered promptly from entrance failure").await;
-        wait_phase(&h, ConnectionPhase::On).await;
-
-        // The 1x confirmation check after reconnect re-arms `RecoveryEpisode`
-        // without waiting for the 10x steady-state window, allowing a second
-        // episode to recover automatically as well.
-        let post_reconnect = control_checks.load(Ordering::SeqCst);
+        // Even while connectivity probes are in their 10x steady-state window,
+        // a broken TUN routing state is caught immediately on the 1x local
+        // status tick and recovered without waiting 10x ticks.
+        *h.service.tun_routing.lock().unwrap() = Some("broken".into());
+        // Clear it once the reconnect starts so the fresh core stays healthy.
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while control_checks.load(Ordering::SeqCst) <= post_reconnect {
+        while h.service.connects.load(Ordering::SeqCst) <= 1 {
             assert!(
                 std::time::Instant::now() < deadline,
-                "timed out waiting for post-reconnect 1x confirmation check"
+                "timed out waiting for 1x local tick to catch broken TUN routing"
             );
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        h.service.entrance_failures.store(3, Ordering::SeqCst);
-        wait_connects_above(
-            &h,
-            2,
-            "second episode recovered after 1x confirmation check",
-        )
-        .await;
+        *h.service.tun_routing.lock().unwrap() = None;
         wait_phase(&h, ConnectionPhase::On).await;
 
         // Reach the steady-state countdown again, freeze the periodic timer,
         // and confirm `network_changed()` wakes immediately to run a full
-        // `/api/v1/health` check rather than waiting for the steady-state timer.
-        let after_second = control_checks.load(Ordering::SeqCst);
+        // connectivity check rather than waiting for the steady-state timer.
+        let after_reconnect = control_checks.load(Ordering::SeqCst);
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while control_checks.load(Ordering::SeqCst) < after_second + 2 {
+        while control_checks.load(Ordering::SeqCst) < after_reconnect + 2 {
             assert!(
                 std::time::Instant::now() < deadline,
                 "timed out reaching warmup check before network_changed test"

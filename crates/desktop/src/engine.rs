@@ -129,22 +129,30 @@ impl EngineLauncher {
         }
         let (stop, stop_rx) = oneshot::channel::<()>();
         if let Some(listener) = self.network.lock().unwrap().listener.clone() {
-            let mut net_events = engine.subscribe(&[EventKind::NetworkChanged]);
+            let mut net_events =
+                engine.subscribe(&[EventKind::CoreStarted, EventKind::NetworkChanged]);
+            let engine_for_net = engine.clone();
             tokio::spawn(async move {
                 while let Some(item) = net_events.recv().await {
-                    if let EventItem::Event {
-                        event:
-                            Event::NetworkChanged {
-                                has_default_interface,
-                                interface_name,
-                                interface_index,
-                                ..
-                            },
-                    } = item
-                    {
-                        let name = (!interface_name.is_empty()).then_some(interface_name.as_str());
-                        let index = (interface_index != 0).then_some(interface_index);
-                        listener(has_default_interface, name, index);
+                    match item {
+                        EventItem::Event {
+                            event: Event::CoreStarted { .. },
+                        } => {
+                            if let Some(kind) = engine_for_net.network_kind() {
+                                listener(true, Some(kind), true);
+                            }
+                        }
+                        EventItem::Event {
+                            event:
+                                Event::NetworkChanged {
+                                    has_default_interface,
+                                    network_kind,
+                                    ..
+                                },
+                        } => {
+                            listener(has_default_interface, network_kind, false);
+                        }
+                        _ => {}
                     }
                 }
             });

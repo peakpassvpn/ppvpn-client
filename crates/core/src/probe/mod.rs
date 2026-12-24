@@ -22,7 +22,16 @@ use tokio::sync::watch;
 use crate::error::{codes, Error};
 
 pub(crate) use availability::probe_availability;
-pub(crate) use entrance::{probe_entrances, Net, SystemNet};
+pub(crate) use entrance::{probe_entrances, Net, SystemNet, ENTRANCE_TIMEOUT};
+
+/// A request's timeout: `fallback` for 0, at most two minutes (Core API v1).
+pub(crate) fn timeout_of(ms: u64, fallback: Duration) -> Duration {
+    if ms == 0 {
+        fallback
+    } else {
+        Duration::from_millis(ms.min(120_000))
+    }
+}
 
 /// The error codes of a probe result (Core API v1's), as opposed to the
 /// error of the call.
@@ -64,15 +73,6 @@ fn require_online(network: DefaultInterface) -> Result<(), Error> {
             "the host has no default network interface; probe again once the network is back",
         )),
         DefaultInterface::Unknown | DefaultInterface::Present => Ok(()),
-    }
-}
-
-/// A request's timeout: `fallback` for 0, at most two minutes (Core API v1).
-fn timeout_of(ms: u64, fallback: Duration) -> Duration {
-    if ms == 0 {
-        fallback
-    } else {
-        Duration::from_millis(ms.min(120_000))
     }
 }
 

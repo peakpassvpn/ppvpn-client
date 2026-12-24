@@ -111,6 +111,12 @@ impl Health {
         self.settling_until.is_some_and(|until| now < until)
     }
 
+    /// Whether a `Round::PathFailed` at `now` will reach `Verdict::Recover`
+    /// when passed to [`Self::judge`].
+    pub fn deciding_path_failure(&self, now: Instant) -> bool {
+        !self.settling(now) && self.strike == Strike::Failed
+    }
+
     /// The pause before the next round, `base` being the host's interval.
     pub fn interval(&self, base: Duration, now: Instant) -> Duration {
         if self.settling(now) {

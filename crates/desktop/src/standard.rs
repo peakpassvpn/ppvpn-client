@@ -97,7 +97,8 @@ pub(crate) struct Launched {
     pub credentials_reset: bool,
 }
 
-pub(crate) type HostNetworkListener = Arc<dyn Fn(bool, Option<&str>, Option<u32>) + Send + Sync>;
+pub(crate) type HostNetworkListener =
+    Arc<dyn Fn(bool, Option<ppvpn_core::NetworkKind>, bool) + Send + Sync>;
 
 /// Starts one core instance. The production implementation creates the
 /// engine ([`crate::engine::EngineLauncher`]); tests substitute a fake.

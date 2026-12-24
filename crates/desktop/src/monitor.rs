@@ -131,15 +131,18 @@ impl Client {
             }
         }
 
-        // Latency of the current node.
+        // Latency of the current node (probed only while the UI is in the
+        // foreground, preferring the active TUN engine's physical-interface
+        // direct transport over the unbound user-space standard engine).
         let mut latency = None;
         if let Some(node) = selected.as_deref() {
             let fresh = latency_fresh(&self.session_state().latency, node, Instant::now());
-            if !fresh {
+            if !fresh && self.is_ui_foreground() {
                 let probe_transport = self
                     .tunnel
                     .as_ref()
                     .and_then(crate::tunnel_mode::TunnelMode::active_transport)
+                    .or_else(|| self.enhanced.active_transport())
                     .or_else(|| standard.clone());
                 if let Some(transport) = probe_transport.as_ref() {
                     let ids = [node.to_string()];

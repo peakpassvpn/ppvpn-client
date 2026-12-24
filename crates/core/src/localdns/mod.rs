@@ -18,12 +18,13 @@ pub mod servers;
 pub(crate) mod source;
 
 use std::fmt;
+use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use hickory_proto::op::{Message, MessageType, ResponseCode};
+use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::{A, AAAA};
-use hickory_proto::rr::{RData, Record, RecordType};
+use hickory_proto::rr::{Name, RData, Record, RecordType};
 
 pub use cache::{Cache, Change};
 #[cfg(test)]
@@ -163,6 +164,47 @@ impl LocalDns {
                 )
             }
         }
+    }
+
+    /// Resolves `host` (A and AAAA) directly through `LocalDns` (hosts file,
+    /// then the physical default interface's DNS servers bound via `DIRECT_TAG`).
+    pub(crate) async fn lookup_ips(&self, host: &str) -> io::Result<Vec<IpAddr>> {
+        let trimmed = host.trim().trim_end_matches('.');
+        if trimmed.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty host"));
+        }
+        let ascii = idna::domain_to_ascii(trimmed)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("idna: {e}")))?;
+        let name = Name::from_ascii(format!("{ascii}."))
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("dns name: {e}")))?;
+        let build_query = |id: u16, qtype: RecordType| {
+            let mut q = Message::new(id, MessageType::Query, OpCode::Query);
+            q.metadata.recursion_desired = true;
+            q.add_query(Query::query(name.clone(), qtype));
+            q
+        };
+        let q4 = build_query(0x5041, RecordType::A);
+        let q6 = build_query(0x5042, RecordType::AAAA);
+        let (a4, a6) = futures_util::future::join(self.exchange(&q4), self.exchange(&q6)).await;
+        let mut ips = Vec::new();
+        for answer in [&a4, &a6] {
+            if answer.metadata.response_code != ResponseCode::NoError {
+                continue;
+            }
+            for record in &answer.answers {
+                match &record.data {
+                    RData::A(a) => ips.push(IpAddr::V4(a.0)),
+                    RData::AAAA(aaaa) => ips.push(IpAddr::V6(aaaa.0)),
+                    _ => {}
+                }
+            }
+        }
+        if ips.is_empty() {
+            return Err(io::Error::other(format!(
+                "dns-local resolved no addresses for {host}"
+            )));
+        }
+        Ok(ips)
     }
 
     /// An answer from the hosts file for a single A or AAAA question whose

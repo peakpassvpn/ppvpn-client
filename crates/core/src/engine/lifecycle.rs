@@ -759,7 +759,16 @@ impl Inner {
     /// The default interface changed (`None`: none). Offline while running
     /// is `Degraded{NoDefaultInterface}`; `NetworkChanged` is sent while
     /// running, as Go's. Its source is sail's network watch (network.rs).
+    #[cfg(test)]
     pub(super) fn on_network(&self, interface: Option<(&str, u32)>) {
+        self.on_network_with_kind(interface, None);
+    }
+
+    pub(super) fn on_network_with_kind(
+        &self,
+        interface: Option<(&str, u32)>,
+        network_kind: Option<crate::mobile::NetworkKind>,
+    ) {
         let mut live = self.live();
         live.offline = interface.is_none();
         if live.running {
@@ -769,6 +778,7 @@ impl Inner {
                 has_default_interface: interface.is_some(),
                 interface_name: name.into(),
                 interface_index: index,
+                network_kind: interface.and(network_kind),
             });
         }
         self.settle(&mut live);

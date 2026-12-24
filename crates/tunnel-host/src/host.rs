@@ -3,7 +3,6 @@
 
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -14,7 +13,7 @@ use ppvpn_engine_host::ApiError;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::runtime::Runtime;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, watch};
 
 use crate::log::HostLog;
 use crate::{api_error, request_invalid};
@@ -57,27 +56,14 @@ impl ExitCallback {
     }
 }
 
-/// What the health loop hears besides the engine's events.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Signal {
-    /// The native side reported a network change.
-    Network,
-    /// The UI process started the engine (a user's connect): a new
-    /// recovery episode.
-    UserStart,
-}
-
 /// The host's channels, shared by the server and the health loop.
 #[derive(Clone)]
 pub(crate) struct Shared {
     pub engine: Engine,
     /// `true` once the host stops.
     pub shutdown: watch::Receiver<bool>,
-    /// `true` while the health loop restarts the engine in process (`stop` -> `start`).
-    pub recovering: Arc<AtomicBool>,
     /// Health frames for the watch connections.
     pub health: broadcast::Sender<serde_json::Value>,
-    pub signals: mpsc::UnboundedSender<Signal>,
     pub log: Arc<HostLog>,
 }
 
@@ -85,7 +71,6 @@ struct Host {
     runtime: Runtime,
     engine: Engine,
     shutdown: watch::Sender<bool>,
-    signals: mpsc::UnboundedSender<Signal>,
     socket: PathBuf,
     log: Arc<HostLog>,
     exit: Option<ExitCallback>,
@@ -154,8 +139,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Whether the device is offline, as the native side last said.
-pub(crate) fn offline() -> bool {
+#[cfg(test)]
+fn offline() -> bool {
     lock(&NETWORK)
         .as_ref()
         .is_some_and(|state| state.interface.is_none())
@@ -263,17 +248,14 @@ pub(crate) fn start_with(
     };
     let (shutdown, shutdown_rx) = watch::channel(false);
     let (health, _) = broadcast::channel(16);
-    let (signals, signals_rx) = mpsc::unbounded_channel();
     let shared = Shared {
         engine: engine.clone(),
         shutdown: shutdown_rx,
-        recovering: Arc::new(AtomicBool::new(false)),
         health,
-        signals: signals.clone(),
         log: log.clone(),
     };
     runtime.spawn(crate::server::serve(listener, shared.clone()));
-    runtime.spawn(crate::health::run(shared, signals_rx, exit.clone()));
+    runtime.spawn(crate::health::run(shared, exit.clone()));
     log.line(&format!(
         "started: ppvpn-core {}, {platform:?}, socket {}",
         Engine::version().core_version,
@@ -283,7 +265,6 @@ pub(crate) fn start_with(
         runtime,
         engine,
         shutdown,
-        signals,
         socket: socket.to_path_buf(),
         log,
         exit,
@@ -414,7 +395,6 @@ pub(crate) fn network_changed(state: NetworkState) -> Result<(), ApiError> {
         host.engine
             .set_network_state(state)
             .map_err(ApiError::from)?;
-        let _ = host.signals.send(Signal::Network);
     }
     Ok(())
 }
