@@ -77,6 +77,27 @@ class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
     );
   }
 
+  Widget _loadFailure(BuildContext context) {
+    final t = Tokens.of(context);
+    final s = S.current;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Semantics(
+          liveRegion: true,
+          child: Text(s('msgErrT'), style: t.phoneBodyStrong),
+        ),
+        const SizedBox(height: 8),
+        Button(
+          kind: ButtonKind.secondary,
+          height: Tokens.phoneControl,
+          label: s('retry'),
+          onPress: () => unawaited(messages.retry()),
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) => ValueListenableBuilder(
     valueListenable: messages.view,
@@ -103,6 +124,9 @@ class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
                     final unread = widget.app.fixed
                         ? view.items.where((m) => !m.read).length
                         : snapshot.unread;
+                    if (unread == 0 && view.items.isEmpty) {
+                      return const SizedBox.shrink();
+                    }
                     return Row(
                       children: [
                         Expanded(
@@ -127,15 +151,11 @@ class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
                 ),
               ),
             ),
-            if (view.failed)
+            if (view.failed && !messages.failedMore)
               SliverToBoxAdapter(
                 child: Padding(
                   padding: const EdgeInsets.all(16),
-                  child: Button(
-                    kind: ButtonKind.secondary,
-                    label: s('retry'),
-                    onPress: () => unawaited(messages.retry()),
-                  ),
+                  child: _loadFailure(context),
                 ),
               ),
             if (!view.loaded && !view.failed)
@@ -143,12 +163,12 @@ class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
                 hasScrollBody: false,
                 child: Center(child: Spinner(size: 24, color: t.accent)),
               )
-            else if (view.items.isEmpty)
+            else if (view.items.isEmpty && !view.failed)
               SliverFillRemaining(
                 hasScrollBody: false,
-                child: Center(child: Text(s('allRead'), style: t.phoneNote)),
+                child: Center(child: Text(s('msgEmptyT'), style: t.phoneNote)),
               )
-            else
+            else if (view.items.isNotEmpty)
               SliverPadding(
                 padding: const EdgeInsets.symmetric(horizontal: 16),
                 sliver: SliverList.builder(
@@ -249,6 +269,13 @@ class _PhoneMessagesPageState extends State<PhoneMessagesPage> {
                       ),
                     );
                   },
+                ),
+              ),
+            if (messages.failedMore)
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: _loadFailure(context),
                 ),
               ),
             if (view.loadingMore)
