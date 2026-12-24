@@ -33,6 +33,7 @@ fn wifi() -> NetworkSnapshot {
     NetworkSnapshot {
         interface: Some("wlan0".into()),
         index: Some(3),
+        kind: Some(crate::NetworkKind::Wifi),
         addresses: vec!["192.168.50.22/24".into()],
         ..NetworkSnapshot::default()
     }
@@ -42,6 +43,7 @@ fn wired() -> NetworkSnapshot {
     NetworkSnapshot {
         interface: Some("eth0".into()),
         index: Some(2),
+        kind: Some(crate::NetworkKind::Ethernet),
         addresses: vec!["192.168.60.5/24".into()],
         ..NetworkSnapshot::default()
     }
@@ -103,6 +105,43 @@ async fn every_change_of_the_running_engine_is_network_changed() {
         changes(&drain(&mut rx)),
         vec![Some(("wlan0".into(), 3)), None, Some(("eth0".into(), 2))]
     );
+    assert_eq!(engine.network_kind(), Some(crate::NetworkKind::Ethernet));
+}
+
+#[tokio::test]
+async fn network_kind_tracks_initial_snapshot_changes_offline_and_stop() {
+    let (engine, fake, _) = instance(Role::Standard);
+    fake.set_network(wifi());
+    assert_eq!(engine.network_kind(), None, "not running yet");
+    running(&engine).await;
+    assert_eq!(engine.network_kind(), Some(crate::NetworkKind::Wifi));
+
+    let mut rx = engine.subscribe(&[EventKind::NetworkChanged]);
+    fake.change_network(wired(), "default_interface");
+    settle().await;
+    assert_eq!(engine.network_kind(), Some(crate::NetworkKind::Ethernet));
+    match drain(&mut rx).as_slice() {
+        [Event::NetworkChanged { network_kind, .. }] => {
+            assert_eq!(*network_kind, Some(crate::NetworkKind::Ethernet));
+        }
+        other => panic!("{other:?}"),
+    }
+
+    fake.change_network(offline(), "state");
+    settle().await;
+    assert_eq!(engine.network_kind(), None);
+    match drain(&mut rx).as_slice() {
+        [Event::NetworkChanged { network_kind, .. }] => {
+            assert_eq!(*network_kind, None);
+        }
+        other => panic!("{other:?}"),
+    }
+
+    fake.change_network(wifi(), "default_interface");
+    settle().await;
+    assert_eq!(engine.network_kind(), Some(crate::NetworkKind::Wifi));
+    engine.stop().await.unwrap();
+    assert_eq!(engine.network_kind(), None);
 }
 
 /// The watch keeps the latest change only: offline and back between two

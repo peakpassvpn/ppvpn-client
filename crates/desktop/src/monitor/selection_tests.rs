@@ -371,3 +371,31 @@ async fn pending_status_is_ignored_after_sign_out() {
     assert!(matches!(snapshot.standard, StandardState::Stopped));
     assert_eq!(snapshot.connection.detail, ConnectionDetail::default());
 }
+
+#[tokio::test]
+async fn backgrounded_ui_skips_periodic_latency_probes_until_foregrounded() {
+    let (client, _transport, dir) = ready_client().await;
+    let session = client.current_session().unwrap();
+    client.session_state().latency = None;
+    client.set_notification_foreground(false);
+    client.monitor_tick(session).await;
+    assert!(
+        client.session_state().latency.is_none(),
+        "backgrounded UI must not trigger entrance latency probes"
+    );
+
+    client.set_notification_foreground(true);
+    client.monitor_tick(session).await;
+    let populated = client.session_state().latency.is_some();
+    tokio::task::spawn_blocking(move || {
+        client.shutdown();
+        drop(client);
+    })
+    .await
+    .unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+    assert!(
+        populated,
+        "foregrounded UI refreshes latency on monitor tick"
+    );
+}

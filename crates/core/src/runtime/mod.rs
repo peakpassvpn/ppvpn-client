@@ -326,6 +326,7 @@ pub(crate) struct RuntimeConnection {
 pub(crate) struct NetworkSnapshot {
     pub interface: Option<String>,
     pub index: Option<u32>,
+    pub kind: Option<crate::mobile::NetworkKind>,
     pub gateway: Option<IpAddr>,
     /// With their prefixes (`192.168.1.2/24`).
     pub addresses: Vec<String>,

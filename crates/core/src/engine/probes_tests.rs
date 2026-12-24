@@ -241,3 +241,34 @@ async fn a_tun_instance_does_not_probe_availability() {
     let err = engine.probe_availability(request).await.unwrap_err();
     assert_eq!(err.code, codes::LOCAL_PROXY_DISABLED);
 }
+
+#[tokio::test]
+async fn running_desktop_tun_probe_entrances_dials_through_direct_outbound() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            drop(stream);
+        }
+    });
+    let fake = Arc::new(FakeRuntime::default());
+    fake.route_tcp_to(addr);
+    let engine = Engine::with_runtime(
+        EngineConfig::new(Role::Tun, Platform::Macos, "/nonexistent"),
+        fake.clone(),
+    );
+    running(&engine).await;
+    let request =
+        ProbeEntrancesRequest::new(ProbeMethod::Tcp, 1000, 2).with_node_ids(vec![NODE_1.into()]);
+    let results = engine.probe_entrances(request).await.unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(results[0].success, "{results:?}");
+    let direct_dials = dials(&fake);
+    assert!(
+        !direct_dials.is_empty()
+            && direct_dials
+                .iter()
+                .all(|tag| tag == crate::translate::DIRECT_TAG),
+        "expected all entrance probe dials on DIRECT_TAG, got {direct_dials:?}"
+    );
+}

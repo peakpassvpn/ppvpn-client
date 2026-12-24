@@ -64,6 +64,10 @@ impl Listener {
         self.addr
     }
 
+    pub(crate) fn dns(&self) -> &Arc<LocalDns> {
+        &self.dns
+    }
+
     /// The network changed: the next query reads the interface again.
     pub(crate) fn invalidate(&self) {
         self.dns.cache().invalidate();

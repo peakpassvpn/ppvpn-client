@@ -632,6 +632,10 @@ pub struct Client {
     settings_change: tokio::sync::Mutex<()>,
     /// Set by `shutdown`; no core is started afterwards.
     shut_down: AtomicBool,
+    /// Whether the client UI is currently visible in the foreground (used to
+    /// pause periodic UI-only entrance latency refreshes while hidden in tray
+    /// or backgrounded).
+    ui_foreground: AtomicBool,
     /// Official-push hosts pause the unread poll while their UI is in the background.
     notification_foreground: AtomicBool,
     /// Serialises push device registration, token rotation and logout unbinding.
@@ -663,7 +667,10 @@ impl Client {
             sysproxy::platform_writer(),
         );
         if !cores::PHONE {
-            net_observer::spawn_desktop_observer(Arc::downgrade(&client), client.runtime.handle());
+            net_observer::spawn_desktop_wake_observer(
+                Arc::downgrade(&client),
+                client.runtime.handle(),
+            );
         }
         client
     }
@@ -808,12 +815,15 @@ impl Client {
             }
             listener.on_probe_result(result);
         };
-        let result = match self
-            .tunnel
-            .as_ref()
-            .filter(|_| matches!(method, ProbeMethod::Icmp | ProbeMethod::Tcp))
-            .and_then(tunnel_mode::TunnelMode::active_transport)
-        {
+        let active_tun = matches!(method, ProbeMethod::Icmp | ProbeMethod::Tcp)
+            .then(|| {
+                self.tunnel
+                    .as_ref()
+                    .and_then(tunnel_mode::TunnelMode::active_transport)
+                    .or_else(|| self.enhanced.active_transport())
+            })
+            .flatten();
+        let result = match active_tun {
             Some(transport) => {
                 core_ipc::run_probe(transport, method, node_ids, None, &deliver).await
             }
@@ -1011,6 +1021,7 @@ impl Client {
                 settings_change: tokio::sync::Mutex::new(()),
                 cores: tokio::sync::Mutex::new(cores::CoreSync::default()),
                 shut_down: AtomicBool::new(false),
+                ui_foreground: AtomicBool::new(true),
                 notification_foreground: AtomicBool::new(true),
                 device_registration: tokio::sync::Mutex::new(()),
                 push_generation: std::sync::atomic::AtomicU64::new(0),

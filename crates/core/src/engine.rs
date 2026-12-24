@@ -399,6 +399,12 @@ impl Engine {
         Ok(())
     }
 
+    /// The active default interface's network kind while running, as Sail's
+    /// monitor reports it; `None` when not running, offline, or unclassified.
+    pub fn network_kind(&self) -> Option<crate::mobile::NetworkKind> {
+        self.inner.network_kind()
+    }
+
     /// The authoritative snapshot (section 5).
     pub fn status(&self) -> Status {
         self.inner.host_read();
@@ -511,12 +517,7 @@ impl Engine {
         request: ProbeEntrancesRequest,
     ) -> Result<Vec<EntranceResult>, Error> {
         self.inner.admit()?;
-        self.inner
-            .probe_entrances(
-                request,
-                &crate::probe::SystemNet::protected(self.inner.config.socket_protect.clone()),
-            )
-            .await
+        self.inner.probe_entrances_default(request).await
     }
 
     /// An availability probe through the node's outbound (4.5):

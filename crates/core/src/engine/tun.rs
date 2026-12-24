@@ -134,7 +134,7 @@ fn sail_local_dns(servers: &[Server]) -> LocalDns {
 
 /// Desktop TUNs own the default route (auto_route); mobile hosts build the
 /// tunnel themselves.
-fn desktop(platform: Platform) -> bool {
+pub(super) fn desktop(platform: Platform) -> bool {
     matches!(
         platform,
         Platform::Linux | Platform::Macos | Platform::Windows
@@ -285,6 +285,15 @@ impl Inner {
         if let Some(listener) = self.tun.listener.lock().expect("dns-local").as_ref() {
             listener.cancel_queries();
         }
+    }
+
+    pub(super) fn local_dns(&self) -> Option<Arc<localdns::LocalDns>> {
+        self.tun
+            .listener
+            .lock()
+            .expect("dns-local")
+            .as_ref()
+            .map(|listener| listener.dns().clone())
     }
 
     pub(super) fn local_dns_network(&self, snapshot: &NetworkSnapshot) {

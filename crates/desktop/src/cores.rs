@@ -93,11 +93,20 @@ pub(crate) fn build_cores(
     let weak_reset = this.clone();
     if !PHONE {
         let weak_net = this.clone();
-        launcher.set_host_network_listener(Arc::new(move |has_default, name, index| {
-            if let Some(client) = ClientRef::upgrade(&weak_net) {
-                client.on_desktop_network_event(has_default, name, index);
-            }
-        }));
+        launcher.set_host_network_listener(Arc::new(
+            move |has_default, network_kind, is_initial_seed| {
+                if let Some(client) = ClientRef::upgrade(&weak_net) {
+                    if is_initial_seed {
+                        let net_type = crate::route_dispatch::map_network_kind(network_kind);
+                        if net_type != ppvpn_account::route_dispatch::NetworkType::Unknown {
+                            client.seed_initial_network_type(net_type);
+                        }
+                    } else {
+                        client.on_desktop_network_event(has_default, network_kind);
+                    }
+                }
+            },
+        ));
     }
     let standard = StandardCore::with_settings(
         launcher,
@@ -287,29 +296,29 @@ impl Client {
 
     /// Desktop host network event forwarded from `StandardCore`'s Sail network
     /// monitor (`Event::NetworkChanged`): puts `Enhanced` into its network-settle
-    /// grace window and refreshes `route-dispatch` with the active physical
-    /// interface's [`ppvpn_account::route_dispatch::NetworkType`] (`#1030`).
+    /// grace window and refreshes `route-dispatch` with Sail's authoritative
+    /// [`ppvpn_core::NetworkKind`].
     pub(crate) fn on_desktop_network_event(
         &self,
         has_default_interface: bool,
-        interface_name: Option<&str>,
-        interface_index: Option<u32>,
+        network_kind: Option<ppvpn_core::NetworkKind>,
     ) {
         let net_type = if has_default_interface {
-            crate::net_observer::probe_desktop_network(interface_name, interface_index).network_type
+            crate::route_dispatch::map_network_kind(network_kind)
         } else {
             ppvpn_account::route_dispatch::NetworkType::Unknown
         };
-        self.on_desktop_network_or_wake(net_type);
-    }
-
-    /// Invoked on desktop system sleep-wake or physical default-route change.
-    pub(crate) fn on_desktop_network_or_wake(
-        &self,
-        net_type: ppvpn_account::route_dispatch::NetworkType,
-    ) {
         self.enhanced.network_changed();
         self.on_route_dispatch_network_change(net_type);
+    }
+
+    /// Invoked when desktop wall-clock drift detects a system sleep/wake jump
+    /// without a default-route change: grants `Enhanced` its post-wake settle
+    /// window and triggers a fresh `route-dispatch` check keeping the current
+    /// `NetworkType`.
+    pub(crate) fn on_desktop_system_wake(&self) {
+        self.enhanced.network_changed();
+        self.trigger_route_dispatch_refresh();
     }
 
     /// The native mobile host supplies the real physical network; sail's
@@ -2219,7 +2228,7 @@ mod tests {
             NetworkType::Cellular
         );
 
-        client.on_desktop_network_or_wake(NetworkType::Wired);
+        client.on_desktop_network_event(true, Some(ppvpn_core::NetworkKind::Ethernet));
         assert_eq!(
             client.current_route_dispatch_network_type(),
             NetworkType::Wired

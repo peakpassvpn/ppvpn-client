@@ -92,7 +92,7 @@ private final class ChromePlatformView: NSObject, @preconcurrency FlutterPlatfor
     }
     surface.onWindowAttached = { [weak self] in
       guard let self else { return }
-      self.reapplyNavigation(rebuildBar: true)
+      self.reapplyNavigation()
     }
     surface.navigation.delegate = self
     surface.tabController.delegate = self
@@ -113,7 +113,7 @@ private final class ChromePlatformView: NSObject, @preconcurrency FlutterPlatfor
         return
       }
       if call.method == "settle" {
-        self.reapplyNavigation(rebuildBar: true)
+        self.reapplyNavigation()
         result(nil)
         return
       }
@@ -182,16 +182,13 @@ private final class ChromePlatformView: NSObject, @preconcurrency FlutterPlatfor
 
   private func emit(_ action: String) { channel.invokeMethod("action", arguments: action) }
 
-  private func reapplyNavigation(rebuildBar: Bool) {
+  private func reapplyNavigation() {
     guard surface.kind == "navigation", surface.window != nil,
       surface.bounds.width > 0, surface.bounds.height > 0 else {
       applied = false
       return
     }
     UIView.performWithoutAnimation {
-      if rebuildBar {
-        surface.replaceNavigationBar(delegate: self)
-      }
       applied = false
       apply(config)
       surface.layoutNavigation()
@@ -293,7 +290,7 @@ private final class ChromePlatformView: NSObject, @preconcurrency FlutterPlatfor
   func navigationBar(_ navigationBar: UINavigationBar, shouldPop item: UINavigationItem) -> Bool {
     emit("back")
     DispatchQueue.main.async { [weak self] in
-      self?.reapplyNavigation(rebuildBar: false)
+      self?.reapplyNavigation()
     }
     return false // Flutter owns the route; it disposes this view after popping.
   }
@@ -345,19 +342,6 @@ private final class ChromeSurface: UIView {
     if navigation.frame != target {
       navigation.frame = target
     }
-  }
-
-  func replaceNavigationBar(delegate: UINavigationBarDelegate) {
-    guard kind == "navigation" else { return }
-    let previous = navigation
-    let fresh = Self.makeNavigationBar()
-    fresh.delegate = delegate
-    fresh.tintColor = previous.tintColor
-    fresh.frame = CGRect(x: 0, y: topInset, width: bounds.width, height: max(0, bounds.height - topInset))
-    navigation = fresh
-    addSubview(fresh)
-    previous.delegate = nil
-    previous.removeFromSuperview()
   }
 
   override func didMoveToWindow() {

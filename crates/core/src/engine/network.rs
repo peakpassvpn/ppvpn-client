@@ -78,6 +78,14 @@ fn interface_if(snapshot: &NetworkSnapshot, offline: bool) -> Option<(&str, u32)
     ))
 }
 
+fn kind_if(snapshot: &NetworkSnapshot, offline: bool) -> Option<crate::mobile::NetworkKind> {
+    if offline {
+        None
+    } else {
+        snapshot.kind
+    }
+}
+
 /// What says where the network is: offline, and which interface. Addresses
 /// and the gateway may differ in a way that is no step of its own.
 fn same_place(s: &NetworkSnapshot) -> (bool, Option<&str>, Option<u32>) {
@@ -186,6 +194,20 @@ impl Inner {
         waiting
     }
 
+    /// The active default interface's network kind while running, as Sail's
+    /// monitor last reported it (`None` when stopped, offline, or unknown).
+    pub(super) fn network_kind(&self) -> Option<crate::mobile::NetworkKind> {
+        if !self.live().running {
+            return None;
+        }
+        self.network
+            .track()
+            .last
+            .as_ref()
+            .filter(|s| !s.offline)
+            .and_then(|s| s.kind)
+    }
+
     /// One change from sail's network watch, while it runs.
     pub(super) fn on_network_change(self: &Arc<Self>, change: NetworkChange) {
         {
@@ -209,13 +231,19 @@ impl Inner {
             // The watch kept only this change: the step that led to `old`
             // happened unseen.
             log_default_interface("changed", &change.old);
-            self.on_network(interface(&change.old));
+            self.on_network_with_kind(
+                interface(&change.old),
+                kind_if(&change.old, change.old.offline),
+            );
         }
         // The change's kind decides offline (sail's one definition).
         let offline = change.change == "offline";
         log_default_interface("changed", &change.new);
         self.local_dns_network(&change.new);
-        self.on_network(interface_if(&change.new, offline));
+        self.on_network_with_kind(
+            interface_if(&change.new, offline),
+            kind_if(&change.new, offline),
+        );
         self.guard_check("network changed");
         self.arm_reprobe();
     }
