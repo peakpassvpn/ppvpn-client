@@ -7,6 +7,8 @@
 //! Filter planning (`build_filter_specs`) compiles on all platforms so unit
 //! and snapshot tests run in Linux CI as well as on Windows.
 
+#![cfg_attr(not(any(windows, test)), allow(dead_code))]
+
 use crate::killswitch::policy::{
     lan_v4_prefixes, lan_v6_prefixes, tun_v4_cidr, tun_v6_cidr, Ipv4Cidr, Ipv6Cidr,
     KillSwitchPolicy,

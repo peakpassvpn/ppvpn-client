@@ -26,6 +26,7 @@ pub const ERR_ARM_FAILED: &str = "KILL_SWITCH_ARM_FAILED";
 /// Stable error code when disarming the platform firewall fails.
 pub const ERR_DISARM_FAILED: &str = "KILL_SWITCH_DISARM_FAILED";
 /// Stable error code when the service build has no Kill Switch backend.
+#[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
 pub const ERR_UNSUPPORTED: &str = "KILL_SWITCH_UNSUPPORTED";
 
 /// Whether this platform's service supports Kill Switch.
@@ -81,6 +82,7 @@ pub fn cleanup_leftover_at_start(when: &str) {
 }
 
 #[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
 pub fn cleanup_leftover_at_start(_when: &str) {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]

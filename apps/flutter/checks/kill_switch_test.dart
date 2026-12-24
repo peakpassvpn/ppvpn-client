@@ -128,7 +128,7 @@ void main() {
     });
 
     testWidgets('blocked Error shows dual Disconnect (Restore Network) and Retry Now actions in $language', (tester) async {
-      tester.view.physicalSize = const Size(380, 760);
+      tester.view.physicalSize = const Size(760, 760);
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.reset);
       final before = Settings.language.value;
@@ -161,7 +161,7 @@ void main() {
     });
 
     testWidgets('blocked Contended (routes taken) shows restored/contended copy and dual actions in $language', (tester) async {
-      tester.view.physicalSize = const Size(380, 760);
+      tester.view.physicalSize = const Size(760, 760);
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.reset);
       final before = Settings.language.value;

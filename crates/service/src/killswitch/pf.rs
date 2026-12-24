@@ -8,6 +8,8 @@
 //! Rule rendering and hook manipulation compile on all platforms so unit and
 //! snapshot tests run in Linux CI as well as on macOS.
 
+#![cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+
 use crate::killswitch::policy::{
     is_valid_tun_interface, lan_v4_prefixes, lan_v6_prefixes, KillSwitchPolicy, TUN_V4_PREFIX,
     TUN_V6_PREFIX,

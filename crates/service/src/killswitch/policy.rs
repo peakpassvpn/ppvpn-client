@@ -78,6 +78,7 @@ pub struct Ipv4Cidr {
 }
 
 impl Ipv4Cidr {
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     pub fn mask_u32(self) -> u32 {
         if self.prefix_len == 0 {
             0
@@ -86,6 +87,7 @@ impl Ipv4Cidr {
         }
     }
 
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub fn format_cidr(self) -> String {
         format!("{}/{}", self.addr, self.prefix_len)
     }
@@ -99,6 +101,7 @@ pub struct Ipv6Cidr {
 }
 
 impl Ipv6Cidr {
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub fn format_cidr(self) -> String {
         format!("{}/{}", self.addr, self.prefix_len)
     }
@@ -106,6 +109,7 @@ impl Ipv6Cidr {
 
 /// Validates a TUN interface name before interpolation into platform firewall
 /// rules or OS queries.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub fn is_valid_tun_interface(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 32
@@ -221,6 +225,7 @@ pub fn lan_v6_prefixes() -> Vec<Ipv6Cidr> {
     out
 }
 
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub fn tun_v4_cidr() -> Ipv4Cidr {
     let ((net, _), bits) = parse_prefix(TUN_V4_PREFIX);
     Ipv4Cidr {
@@ -229,6 +234,7 @@ pub fn tun_v4_cidr() -> Ipv4Cidr {
     }
 }
 
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub fn tun_v6_cidr() -> Ipv6Cidr {
     let ((net, _), bits) = parse_prefix(TUN_V6_PREFIX);
     Ipv6Cidr {
