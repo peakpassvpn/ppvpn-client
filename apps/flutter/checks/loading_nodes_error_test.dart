@@ -351,7 +351,7 @@ void main() {
   }
 
   for (final name in ['desktop-nodes', 'phone-nodes']) {
-    testWidgets('$name keeps spinner when profile is nodesNotReady', (
+    testWidgets('$name shows server setup without a stale loading error', (
       tester,
     ) async {
       tester.view.physicalSize = name.startsWith('phone')
@@ -374,7 +374,11 @@ void main() {
       await tester.pumpWidget(PrototypeApp(notice: _page(name, app)));
       await tester.pump();
 
-      expect(find.byType(Spinner), findsOneWidget);
+      expect(find.byType(Spinner), findsNothing);
+      expect(find.text(S.current('nodesWaitingT')), findsOneWidget);
+      expect(find.text(S.current('nodesWaitingD')), findsOneWidget);
+      expect(find.text(S.current('refresh')), findsOneWidget);
+      expect(find.text(S.current('errNetT')), findsNothing);
       expect(find.byKey(const ValueKey('loading-nodes-retry')), findsNothing);
       expect(tester.takeException(), isNull);
     });
