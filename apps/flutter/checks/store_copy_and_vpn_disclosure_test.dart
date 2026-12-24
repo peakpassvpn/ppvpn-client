@@ -121,9 +121,10 @@ void main() {
     });
   });
 
-  tearDown(() async {
+  tearDown(() {
     SystemVpn.requestDisclosure = null;
-    await SystemVpn.stop();
+    SystemVpn.cancelPending();
+    SystemVpn.state.value = VpnState.off;
     binding.defaultBinaryMessenger.setMockMethodCallHandler(vpnChannel, null);
     Settings.language.value = rust.UiLanguage.system;
     Settings.vpnDisclosureAccepted.value = false;
@@ -236,6 +237,7 @@ void main() {
         expect(vpnCalls, ['prepare', 'start']);
         expect(bridge.connects, 2);
 
+        await tester.runAsync(() => SystemVpn.stop());
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump();
       },
@@ -264,6 +266,7 @@ void main() {
         expect(bridge.connects, 1);
         expect(Settings.vpnDisclosureAccepted.value, isFalse);
 
+        await tester.runAsync(() => SystemVpn.stop());
         await tester.pumpWidget(const SizedBox.shrink());
         await tester.pump();
       },
@@ -281,17 +284,18 @@ void main() {
         };
         final app = AppState.fixed(_snapshot(), useSystemVpn: true);
 
-        await app.connect();
+        await tester.runAsync(() => app.connect());
         expect(prompts, 1);
         expect(vpnCalls, isEmpty);
         expect(SystemVpn.permissionDenied.value, isFalse);
 
         allow = true;
-        await app.connect();
+        await tester.runAsync(() => app.connect());
         expect(prompts, 2);
         expect(Settings.vpnDisclosureAccepted.value, isTrue);
         expect(vpnCalls, ['prepare', 'start']);
         expect(bridge.connects, 1);
+        await tester.runAsync(() => SystemVpn.stop());
       },
       variant: TargetPlatformVariant.only(TargetPlatform.android),
     );
