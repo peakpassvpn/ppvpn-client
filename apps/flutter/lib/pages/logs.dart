@@ -209,9 +209,9 @@ class _LogsPageState extends State<LogsPage> {
   void initState() {
     super.initState();
     _scroll.addListener(_onScroll);
-    if (samplePage != null && widget.clientLogDirOverride == null) {
+    if (samplePage != null) {
       // Screenshot mode: fixed lines, no file is read.
-      _dir = sampleLogDir;
+      _dir = widget.clientLogDirOverride ?? sampleLogDir;
       _serviceDir = widget.serviceLogDirOverride ?? defaultServiceLogDir();
       _lines.addAll(sampleLogLines);
       return;
@@ -284,23 +284,27 @@ class _LogsPageState extends State<LogsPage> {
       _serviceKind = null;
       _kind = kind;
       _day = day;
-      // A poll under way for the old file is dropped (see [_poll]).
-      _tail = null;
-      _lines.clear();
+      if (samplePage == null) {
+        // A poll under way for the old file is dropped (see [_poll]).
+        _tail = null;
+        _lines.clear();
+      }
       _following = true;
     });
-    unawaited(_poll());
+    if (samplePage == null) unawaited(_poll());
   }
 
   void _selectService(ServiceLogKind kind) {
     if (_serviceKind == kind) return;
     setState(() {
       _serviceKind = kind;
-      _tail = null;
-      _lines.clear();
+      if (samplePage == null) {
+        _tail = null;
+        _lines.clear();
+      }
       _following = true;
     });
-    unawaited(_poll());
+    if (samplePage == null) unawaited(_poll());
   }
 
   /// Only a scroll the user makes changes [_following]; content growing

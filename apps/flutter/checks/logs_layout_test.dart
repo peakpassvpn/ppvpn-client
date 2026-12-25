@@ -137,33 +137,11 @@ void main() {
     }
   }
 
-  testWidgets('desktop service logs can be selected and tailed read-only', (
+  testWidgets('desktop service logs can be selected in menu and reveal path', (
     tester,
   ) async {
-    final temp = (await tester.runAsync(
-      () => Directory.systemTemp.createTemp('ppvpn-logs-test-'),
-    ))!;
-    addTearDown(() async {
-      samplePage = null;
-      await tester.runAsync(() async {
-        if (await temp.exists()) await temp.delete(recursive: true);
-      });
-    });
-    late final Directory clientDir;
-    late final Directory serviceDir;
-    await tester.runAsync(() async {
-      clientDir = Directory('${temp.path}${Platform.pathSeparator}client')
-        ..createSync(recursive: true);
-      serviceDir = Directory('${temp.path}${Platform.pathSeparator}service')
-        ..createSync(recursive: true);
-      File(
-        '${serviceDir.path}${Platform.pathSeparator}${serviceLogFileName(ServiceLogKind.enhancedCore)}',
-      ).writeAsStringSync('enhanced core tun started\n');
-      File(
-        '${serviceDir.path}${Platform.pathSeparator}${serviceLogFileName(ServiceLogKind.service)}',
-      ).writeAsStringSync('privileged service ready\n');
-    });
-    samplePage = null;
+    addTearDown(() => samplePage = null);
+    samplePage = 'logs';
     forcedBrightness = Brightness.light;
     Settings.language.value = rust.UiLanguage.english;
     final s = S.current;
@@ -193,9 +171,9 @@ void main() {
                   data: t.forui,
                   child: DefaultTextStyle(
                     style: t.body,
-                    child: LogsPage(
-                      clientLogDirOverride: clientDir.path,
-                      serviceLogDirOverride: serviceDir.path,
+                    child: const LogsPage(
+                      clientLogDirOverride: '/var/tmp/client-logs',
+                      serviceLogDirOverride: '/var/tmp/service-logs',
                     ),
                   ),
                 ),
@@ -205,7 +183,6 @@ void main() {
         ),
       ),
     );
-    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
     await tester.pump(const Duration(milliseconds: 300));
     expect(tester.takeException(), isNull);
 
@@ -215,17 +192,48 @@ void main() {
     expect(find.text(s('serviceLog')), findsOneWidget);
 
     await tester.tap(find.text(s('enhancedCore')));
-    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
     await tester.pump(const Duration(milliseconds: 300));
-    expect(find.textContaining('ppvpn-core.log'), findsWidgets);
-    expect(find.text('enhanced core tun started'), findsOneWidget);
+    expect(
+      find.text('/var/tmp/service-logs${Platform.pathSeparator}ppvpn-core.log'),
+      findsOneWidget,
+    );
 
     await tester.tap(find.text(s('enhancedCore')).first);
     await tester.pump(const Duration(milliseconds: 300));
     await tester.tap(find.text(s('serviceLog')));
-    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
     await tester.pump(const Duration(milliseconds: 300));
-    expect(find.textContaining('ppvpn-service.log'), findsWidgets);
-    expect(find.text('privileged service ready'), findsOneWidget);
+    expect(
+      find.text(
+        '/var/tmp/service-logs${Platform.pathSeparator}ppvpn-service.log',
+      ),
+      findsOneWidget,
+    );
+  });
+
+  test('LogTail tails rotated service log files read-only', () async {
+    final temp = await Directory.systemTemp.createTemp('ppvpn-service-tail-');
+    addTearDown(() async {
+      if (await temp.exists()) await temp.delete(recursive: true);
+    });
+    for (final (kind, expectedName, sampleLine) in [
+      (
+        ServiceLogKind.enhancedCore,
+        'ppvpn-core.log',
+        'enhanced core tun started',
+      ),
+      (
+        ServiceLogKind.service,
+        'ppvpn-service.log',
+        'privileged service ready',
+      ),
+    ]) {
+      expect(serviceLogFileName(kind), expectedName);
+      final file = File('${temp.path}${Platform.pathSeparator}$expectedName');
+      await file.writeAsString('$sampleLine\n');
+      final tail = LogTail(file.path);
+      final (:lines, :reset) = await tail.poll();
+      expect(reset, isFalse);
+      expect(lines, [sampleLine]);
+    }
   });
 }
