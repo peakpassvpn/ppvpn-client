@@ -58,6 +58,7 @@ import os
 import platform
 import shutil
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -112,19 +113,26 @@ def log(*parts):
     print(*parts, file=sys.stderr, flush=True)
 
 
+_HASH_CACHE = {}
+
+
 def sha256_of(url):
-    for attempt in range(4):
+    if url in _HASH_CACHE:
+        return _HASH_CACHE[url]
+    for attempt in range(7):
         try:
             with urllib.request.urlopen(url, timeout=30) as r:
                 body = r.read()
-            return hashlib.sha256(body).hexdigest(), len(body)
+            result = (hashlib.sha256(body).hexdigest(), len(body))
+            _HASH_CACHE[url] = result
+            return result
         except urllib.error.HTTPError as e:
-            if attempt == 3 or (e.code < 500 and e.code != 429):
+            if attempt == 6 or (e.code < 500 and e.code != 429):
                 raise
         except urllib.error.URLError:
-            if attempt == 3:
+            if attempt == 6:
                 raise
-        time.sleep(1 << attempt)
+        time.sleep(min(1 << attempt, 30))
 
 
 def rule_sets(revision_index):
@@ -266,6 +274,7 @@ def apply_rule_sets(engine, revision, ports, index, sizes, start=False):
         try:
             return wait_rule_sets(engine)
         except RuleSetChanged:
+            _HASH_CACHE.clear()
             if attempt == 2:
                 raise
             log("ne-mem: a rule set changed upstream, hashing again (#425)")
@@ -311,11 +320,80 @@ class PeakCounter:
         return self.peak
 
 
+def dns_query(i):
+    name = f"n{i}-{os.getpid()}.example.net"
+    q = struct.pack(">HHHHHH", i & 0xFFFF, 0x0100, 1, 0, 0, 0)
+    q += b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\0"
+    return q + struct.pack(">HH", 1, 1)
+
+
+def _recv_exact(conn, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def warm_public_dot(count, host="1.1.1.1", workers=16):
+    """Pre-warms the public DoT resolver's PoP negative/NSEC cache for this
+    run's query set before any ne-mem child starts, so the first variant does
+    not suffer authoritative RRL timeouts while later variants hit PoP cache.
+    Each ne-mem child still starts with an empty DNS cache of its own."""
+    if count <= 0:
+        return
+    ctx = ssl.create_default_context()
+    pending = list(range(count))
+    for _ in range(3):
+        if not pending:
+            return
+        chunks = [pending[w::workers] for w in range(min(workers, len(pending)))]
+        done = set()
+        lock = threading.Lock()
+
+        def worker(indices):
+            payload = b"".join(struct.pack(">H", len(q)) + q for q in (dns_query(i) for i in indices))
+            got = []
+            try:
+                with socket.create_connection((host, 853), timeout=8) as raw:
+                    with ctx.wrap_socket(raw, server_hostname=host) as tls:
+                        tls.settimeout(8)
+                        tls.sendall(payload)
+                        for idx in indices:
+                            hdr = _recv_exact(tls, 2)
+                            if not hdr:
+                                break
+                            (length,) = struct.unpack(">H", hdr)
+                            if not _recv_exact(tls, length):
+                                break
+                            got.append(idx)
+            except OSError:
+                pass
+            if got:
+                with lock:
+                    done.update(got)
+
+        threads = [threading.Thread(target=worker, args=(c,), daemon=True) for c in chunks if c]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        pending = [i for i in pending if i not in done]
+
+
 def dns_burst(count, rate=400):
     """count A queries for distinct names under example.net, through the
     TUN's DNS (any address port 53 is hijacked), rate a second; returns the
     answers that came back."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    for rcvbuf in (4 << 20, 1 << 20):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+            break
+        except OSError:
+            pass
     sock.settimeout(0.2)
     answered = 0
     stop = threading.Event()
@@ -331,11 +409,7 @@ def dns_burst(count, rate=400):
     t = threading.Thread(target=receive, daemon=True)
     t.start()
     for i in range(count):
-        name = f"n{i}-{os.getpid()}.example.net"
-        q = struct.pack(">HHHHHH", i & 0xFFFF, 0x0100, 1, 0, 0, 0)
-        q += b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\0"
-        q += struct.pack(">HH", 1, 1)
-        sock.sendto(q, (DNS_IP, 53))
+        sock.sendto(dns_query(i), (DNS_IP, 53))
         time.sleep(1 / rate)
     time.sleep(5)
     stop.set()
@@ -491,6 +565,7 @@ def main():
     rows = []
     try:
         ports = json.loads(node.stdout.readline())
+        warm_public_dot(args.dns_queries)
         for variant, settings in variants:
             for workers in (int(w) for w in args.workers.split(",")):
                 # A fresh state directory each run: start downloads the rule sets.
