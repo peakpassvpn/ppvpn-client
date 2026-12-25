@@ -1,5 +1,5 @@
 //! Session lifecycle wiring for automatic ingress route dispatch and
-//! anonymized 60s `route-reports` batch submission.
+//! anonymized 300s (5-minute) `route-reports` batch submission.
 //!
 //! - Loads `entry-route-cache.json` immediately on launch, sign-in, team
 //!   switch, and profile load (stale cache stays usable for offline fallback).
@@ -11,7 +11,7 @@
 //!   references an `endpoint_key` absent from the current profile.
 //! - Keeps manual `ingress_pins` at 100% priority (pins are never overwritten).
 //! - Drains anonymized telemetry from active standard + enhanced/tunnel cores
-//!   every 60s and submits up to 16 samples per batch via
+//!   every 300s and submits up to 16 samples per batch via
 //!   `POST /api/v1/teams/{team_id}/route-reports`, honoring `429 Retry-After`
 //!   and exponential backoff while dropping old windows without accumulation.
 
@@ -48,8 +48,9 @@ const DISPATCH_BACKOFF_MAX_SECS: u64 = 600;
 /// deterministic denial (`401`, `403`, or `404`), cleared early on team switch,
 /// session reset, explicit user profile refresh, or profile revision change.
 const DENIED_DISPATCH_COOLDOWN: Duration = Duration::from_secs(30 * 60);
-/// Periodic `route-reports` flush window.
-const REPORT_WINDOW_INTERVAL: Duration = Duration::from_secs(60);
+/// Periodic `route-reports` flush window (5 minutes, matching backend
+/// multi-minute route quality snapshot aggregation).
+const REPORT_WINDOW_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// Exponential backoff bounds for `route-reports` on `429` or offline errors.
 const REPORT_BACKOFF_INITIAL_SECS: u64 = 60;
 const REPORT_BACKOFF_MAX_SECS: u64 = 600;
