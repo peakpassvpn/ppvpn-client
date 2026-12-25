@@ -29,8 +29,11 @@ pub(crate) enum BearerApiError {
     Api(ApiError),
 }
 
-/// Profile refresh period while signed in.
-const PROFILE_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// Steady-state profile refresh period while connected or foreground-visible.
+const PROFILE_REFRESH_INTERVAL: Duration = Duration::from_secs(20 * 60);
+/// Minimum cooldown between foreground-resume rechecks while parked in a
+/// steady blocking profile status (`NoSubscription`, `SubscriptionExpired`, etc.).
+const STEADY_FAILURE_WAKE_COOLDOWN: Duration = Duration::from_secs(15);
 /// Retry period after a failed background refresh, e.g. offline at launch.
 const RETRY_INTERVAL: Duration = Duration::from_secs(30);
 /// Re-fetch delays while the profile status is `NodesNotReady`: 30 s, 60 s,
@@ -113,9 +116,10 @@ pub(crate) struct SessionState {
     /// and the next launch starts from it (#532).
     accepted: Option<SavedProfile>,
     refresh_task: Option<tokio::task::JoinHandle<()>>,
-    /// Wakes the refresh loop when the profile status moves into or out of
-    /// `NodesNotReady` outside the loop (a manual refresh, a team switch), so
-    /// it starts or ends the nodes-not-ready schedule.
+    /// Timestamp of the last completed `proxy-profile` check in this session.
+    last_profile_check_at: Option<tokio::time::Instant>,
+    /// Wakes the refresh loop when the profile status, UI foreground state, or
+    /// active connection state changes outside the loop.
     refresh_wake: Arc<tokio::sync::Notify>,
     /// Notification poll of this session.
     pub(crate) notifications: crate::notifications::NotificationState,
@@ -148,6 +152,7 @@ impl SessionState {
         self.teams.clear();
         self.core_rejected = None;
         self.accepted = None;
+        self.last_profile_check_at = None;
         if let Some(task) = self.refresh_task.take() {
             task.abort();
         }
@@ -252,7 +257,8 @@ fn blocking_status(error: &ClientError) -> Option<ProfileStatus> {
     }
 }
 
-/// Failures the next scheduled refresh (not the fast retry) should revisit.
+/// Failures that indicate a deterministic account/subscription block rather
+/// than a transient network error.
 fn is_steady_failure(error: &ClientError) -> bool {
     blocking_status(error).is_some()
         || matches!(
@@ -262,6 +268,16 @@ fn is_steady_failure(error: &ClientError) -> bool {
                 ..
             }
         )
+}
+
+fn is_steady_blocking_status(status: &ProfileStatus) -> bool {
+    matches!(
+        status,
+        ProfileStatus::NoSubscription
+            | ProfileStatus::SubscriptionExpired { .. }
+            | ProfileStatus::TeamDisabled
+            | ProfileStatus::Invalid { .. }
+    )
 }
 
 #[derive(Serialize, Deserialize)]
@@ -399,10 +415,13 @@ impl Client {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let was_waiting = snapshot.profile_status == ProfileStatus::NodesNotReady;
+            let was_blocking = is_steady_blocking_status(&snapshot.profile_status);
             if !change(&mut state, &mut snapshot) {
                 return false;
             }
-            if was_waiting != (snapshot.profile_status == ProfileStatus::NodesNotReady) {
+            if was_waiting != (snapshot.profile_status == ProfileStatus::NodesNotReady)
+                || was_blocking != is_steady_blocking_status(&snapshot.profile_status)
+            {
                 state.refresh_wake.notify_one();
             }
             self.queue_snapshot(&snapshot)
@@ -1319,13 +1338,14 @@ impl Client {
         // selection and pin cleanup so a late reply cannot undo either one.
         let mut published = published.lock().await;
         {
-            let state = self.session_state();
+            let mut state = self.session_state();
             if !state.is_session(session) {
                 return Err(ClientError::NotSignedIn);
             }
             if state.team_epoch != epoch || request <= *published {
                 return Ok(());
             }
+            state.last_profile_check_at = Some(tokio::time::Instant::now());
         }
         let raw = match response {
             Ok(raw) => raw,
@@ -1471,15 +1491,55 @@ impl Client {
 
     // --- background refresh ------------------------------------------------------
 
+    pub(crate) fn is_steady_blocking_profile_status(&self) -> bool {
+        let snapshot = self
+            .snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        is_steady_blocking_status(&snapshot.profile_status)
+    }
+
+    /// Whether periodic background `proxy-profile` polling must stay parked:
+    /// - initial `account_loaded` bootstrap and `NodesNotReady` provisioning
+    ///   retries always run;
+    /// - steady blocking states (`NoSubscription`, `SubscriptionExpired`,
+    ///   `TeamDisabled`, `Invalid`) park without periodic timers;
+    /// - disconnected clients hidden in the tray / background (`!is_ui_foreground`)
+    ///   park without periodic timers (also allowing access-token refresh to idle).
+    pub(crate) fn should_pause_periodic_profile_refresh(&self) -> bool {
+        if !self.session_state().account_loaded {
+            return false;
+        }
+        if self.profile_status_is(&ProfileStatus::NodesNotReady) {
+            return false;
+        }
+        if self.is_steady_blocking_profile_status() {
+            return true;
+        }
+        !self.has_active_connection() && !self.is_ui_foreground()
+    }
+
+    /// Wakes [`Self::spawn_refresh_loop`] when UI visibility, active connection
+    /// phase, or profile status changes.
+    pub(crate) fn wake_profile_refresh(&self) {
+        let wake = {
+            let state = self.session_state();
+            if !state.signed_in {
+                return;
+            }
+            state.refresh_wake.clone()
+        };
+        wake.notify_one();
+    }
+
     /// Load session data now (after `first_delay`), then refresh the profile
-    /// every 5 minutes; failures retry sooner.
+    /// every 20 minutes while connected or foreground-visible (parking with
+    /// zero periodic requests when disconnected in the background or in a
+    /// steady blocking subscription state).
     ///
     /// While the status is `NodesNotReady` the profile is fetched again after
     /// [`NODES_NOT_READY_RETRY`] (30 s, 60 s, then every 2 minutes) until the
-    /// status changes. The schedule lives in this one loop, so it never piles
-    /// up; it ends with the session (logout aborts the task) and restarts or
-    /// ends through `refresh_wake` when another path moves the status into or
-    /// out of `NodesNotReady`.
+    /// status changes.
     fn spawn_refresh_loop(&self, session: u64, first_delay: Duration) {
         let weak = self.this.clone();
         let wake = self.session_state().refresh_wake.clone();
@@ -1488,9 +1548,23 @@ impl Client {
             // Re-fetches in a row while the nodes are not ready.
             let mut not_ready = 0;
             loop {
-                let woken = tokio::select! {
-                    () = tokio::time::sleep_until(due) => false,
-                    () = wake.notified() => true,
+                let paused = {
+                    let Some(client) = ClientRef::upgrade(&weak) else {
+                        return;
+                    };
+                    if !client.session_is(session) {
+                        return;
+                    }
+                    client.should_pause_periodic_profile_refresh()
+                };
+                let woken = if paused {
+                    wake.notified().await;
+                    true
+                } else {
+                    tokio::select! {
+                        () = tokio::time::sleep_until(due) => false,
+                        () = wake.notified() => true,
+                    }
                 };
                 let Some(client) = ClientRef::upgrade(&weak) else {
                     return;
@@ -1499,21 +1573,53 @@ impl Client {
                     return;
                 }
                 if woken {
+                    let now = tokio::time::Instant::now();
                     let waiting = client.profile_status_is(&ProfileStatus::NodesNotReady);
-                    if waiting && not_ready == 0 {
-                        due = tokio::time::Instant::now() + nodes_not_ready_delay(0);
-                        not_ready = 1;
-                    } else if !waiting && not_ready > 0 {
-                        due = tokio::time::Instant::now() + PROFILE_REFRESH_INTERVAL;
+                    if waiting {
+                        if not_ready == 0 {
+                            due = now + nodes_not_ready_delay(0);
+                            not_ready = 1;
+                        }
+                        continue;
+                    }
+                    if not_ready > 0 {
                         not_ready = 0;
                     }
-                    continue;
+                    if client.should_pause_periodic_profile_refresh() {
+                        let check_steady_on_fg = client.is_steady_blocking_profile_status()
+                            && client.is_ui_foreground()
+                            && client
+                                .session_state()
+                                .last_profile_check_at
+                                .is_none_or(|at| {
+                                    now.saturating_duration_since(at)
+                                        >= STEADY_FAILURE_WAKE_COOLDOWN
+                                });
+                        if !check_steady_on_fg {
+                            continue;
+                        }
+                    } else {
+                        if let Some(last) = client.session_state().last_profile_check_at {
+                            let next_due = last + PROFILE_REFRESH_INTERVAL;
+                            if next_due > now {
+                                due = next_due;
+                                continue;
+                            }
+                        }
+                        due = now;
+                        continue;
+                    }
                 }
                 let loaded = client.session_state().account_loaded;
                 let result = if loaded {
                     client.fetch_profile(session, false).await
                 } else {
-                    client.load_session_data(session, false).await
+                    let res = client.load_session_data(session, false).await;
+                    if client.session_is(session) {
+                        client.session_state().last_profile_check_at =
+                            Some(tokio::time::Instant::now());
+                    }
+                    res
                 };
                 if client.session_state().account_loaded {
                     client.ensure_device_registered(session).await;
@@ -2770,6 +2876,80 @@ mod tests {
         assert_eq!(snapshot.profile_status, ProfileStatus::Ready);
         assert!(snapshot.last_error.is_none(), "{:?}", snapshot.last_error);
         assert_eq!(snapshot.profile.as_ref().unwrap().node_count, 3);
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn periodic_profile_refresh_pauses_when_disconnected_in_background_and_resumes_on_wake() {
+        let (base, paths) = serve(restore_then([
+            ("200 OK", FIXTURE.into()),
+            ("200 OK", FIXTURE.into()),
+        ]));
+        let (client, data_dir) = client(&base, saved_login());
+        wait_for(&client, |s| s.profile_status == ProfileStatus::Ready);
+        assert_eq!(profile_fetches(&paths), 1);
+
+        // Foreground + disconnected: periodic fallback stays armed (20m).
+        assert!(!client.should_pause_periodic_profile_refresh());
+
+        // Backgrounded + disconnected: periodic refresh parks immediately.
+        client.set_notification_foreground(false);
+        assert!(client.should_pause_periodic_profile_refresh());
+
+        // While connected in the background, periodic fallback stays armed.
+        client.on_enhanced_state(crate::EnhancedState {
+            phase: crate::ConnectionPhase::On,
+            ..Default::default()
+        });
+        assert!(!client.should_pause_periodic_profile_refresh());
+        client.on_enhanced_state(crate::EnhancedState::default());
+        assert!(client.should_pause_periodic_profile_refresh());
+
+        // Simulate > 20m elapsed while parked in the background; returning to
+        // foreground immediately triggers an on-demand profile sync.
+        client.session_state().last_profile_check_at = Some(
+            tokio::time::Instant::now() - super::PROFILE_REFRESH_INTERVAL - Duration::from_secs(5),
+        );
+        client.set_notification_foreground(true);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while profile_fetches(&paths) < 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(profile_fetches(&paths), 2);
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn steady_blocking_subscription_status_pauses_periodic_polling_until_foreground_resume() {
+        let (base, paths) = serve(restore_then([
+            (
+                "403 Forbidden",
+                r#"{"code":"SUBSCRIPTION_REQUIRED","detail":"no active subscription"}"#.into(),
+            ),
+            ("200 OK", FIXTURE.into()),
+        ]));
+        let (client, data_dir) = client(&base, saved_login());
+        wait_for(&client, |s| {
+            s.profile_status == ProfileStatus::NoSubscription
+        });
+        assert!(client.should_pause_periodic_profile_refresh());
+        assert_eq!(profile_fetches(&paths), 1);
+
+        // User switches to browser (`foreground = false`), purchases a plan,
+        // and switches back (`foreground = true`) after the 15s cooldown:
+        // automatically re-checks and transitions to `Ready`.
+        client.set_notification_foreground(false);
+        client.session_state().last_profile_check_at = Some(
+            tokio::time::Instant::now()
+                - super::STEADY_FAILURE_WAKE_COOLDOWN
+                - Duration::from_secs(1),
+        );
+        client.set_notification_foreground(true);
+        let snapshot = wait_for(&client, |s| s.profile_status == ProfileStatus::Ready);
+        assert_eq!(snapshot.profile.as_ref().unwrap().node_count, 3);
+        assert_eq!(profile_fetches(&paths), 2);
         client.shutdown();
         let _ = std::fs::remove_dir_all(data_dir);
     }

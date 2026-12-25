@@ -225,7 +225,10 @@ impl Client {
     /// all platforms) and, on official-push hosts, pauses background unread
     /// polling and refreshes on resume.
     pub fn set_notification_foreground(&self, foreground: bool) {
-        self.ui_foreground.store(foreground, Ordering::SeqCst);
+        let prev_ui = self.ui_foreground.swap(foreground, Ordering::SeqCst);
+        if prev_ui != foreground {
+            self.wake_profile_refresh();
+        }
         if !ppvpn_account::device::official_push(&self.config.platform) {
             return;
         }

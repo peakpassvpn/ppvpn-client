@@ -331,7 +331,12 @@ impl Client {
             }
             _ => {}
         });
-        if !is_active_connection_phase(previous.phase) && is_active_connection_phase(state.phase) {
+        let prev_active = is_active_connection_phase(previous.phase);
+        let next_active = is_active_connection_phase(state.phase);
+        if prev_active != next_active {
+            self.wake_profile_refresh();
+        }
+        if !prev_active && next_active {
             self.wake_route_dispatch_if_active();
         }
     }
@@ -361,7 +366,12 @@ impl Client {
             }
             _ => {}
         });
-        if !is_active_connection_phase(previous.phase) && is_active_connection_phase(state.phase) {
+        let prev_active = is_active_connection_phase(previous.phase);
+        let next_active = is_active_connection_phase(state.phase);
+        if prev_active != next_active {
+            self.wake_profile_refresh();
+        }
+        if !prev_active && next_active {
             self.wake_route_dispatch_if_active();
         }
     }
