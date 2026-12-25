@@ -214,15 +214,17 @@ impl Inner {
                     };
                     let record_active = !topologies.is_empty();
                     let pins_clone = applied.pins.clone();
+                    let selected_clone = applied.selected.clone();
                     drop(live);
-                    self.route_failover
-                        .lock()
-                        .expect("route_failover")
-                        .configure(
+                    {
+                        let mut failover = self.route_failover.lock().expect("route_failover");
+                        failover.configure(
                             route_failover_policy.unwrap_or_default(),
                             topologies,
                             pins_clone,
                         );
+                        failover.set_selected_node(Some(selected_clone));
+                    }
                     if is_running {
                         self.runtime.set_record_interval(
                             record_active.then_some(std::time::Duration::from_secs(5)),
@@ -346,10 +348,11 @@ impl Inner {
             }
         }
         let record_active = !failover_topos.is_empty();
-        self.route_failover
-            .lock()
-            .expect("route_failover")
-            .configure(failover_policy, failover_topos, failover_pins);
+        {
+            let mut failover = self.route_failover.lock().expect("route_failover");
+            failover.configure(failover_policy, failover_topos, failover_pins);
+            failover.set_selected_node(Some(selected.clone()));
+        }
         if running.is_some() {
             self.runtime
                 .set_record_interval(record_active.then_some(std::time::Duration::from_secs(5)));
@@ -465,14 +468,15 @@ impl Inner {
                     Vec::new()
                 };
                 record_active = !topos.is_empty();
-                self.route_failover
-                    .lock()
-                    .expect("route_failover")
-                    .configure(
+                {
+                    let mut failover = self.route_failover.lock().expect("route_failover");
+                    failover.configure(
                         applied.route_failover_policy.clone().unwrap_or_default(),
                         topos,
                         applied.pins.clone(),
                     );
+                    failover.set_selected_node(Some(applied.selected.clone()));
+                }
             }
             self.settle(&mut live);
             self.publish(Event::CoreStarted { at: now() });

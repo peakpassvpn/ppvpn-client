@@ -136,4 +136,104 @@ void main() {
       }
     }
   }
+
+  testWidgets('desktop service logs can be selected in menu and reveal path', (
+    tester,
+  ) async {
+    addTearDown(() => samplePage = null);
+    samplePage = 'logs';
+    forcedBrightness = Brightness.light;
+    Settings.language.value = rust.UiLanguage.english;
+    final s = S.current;
+
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(960, 720);
+    addTearDown(tester.view.reset);
+
+    await tester.pumpWidget(
+      AppearanceScope(
+        notifier: Settings.appearance,
+        child: WidgetsApp(
+          color: Tokens.light.accent,
+          localizationsDelegates: FLocalizations.localizationsDelegates,
+          supportedLocales: FLocalizations.supportedLocales,
+          locale: s.locale,
+          pageRouteBuilder: <T>(settings, builder) => PageRouteBuilder<T>(
+            settings: settings,
+            pageBuilder: (context, _, __) => builder(context),
+          ),
+          home: Builder(
+            builder: (context) {
+              final t = Tokens.of(context);
+              return MediaQuery(
+                data: MediaQuery.of(context).copyWith(disableAnimations: true),
+                child: FTheme(
+                  data: t.forui,
+                  child: DefaultTextStyle(
+                    style: t.body,
+                    child: const LogsPage(
+                      clientLogDirOverride: '/var/tmp/client-logs',
+                      serviceLogDirOverride: '/var/tmp/service-logs',
+                    ),
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(tester.takeException(), isNull);
+
+    await tester.tap(find.text('${s('client')} · ${s('today')}'));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text(s('enhancedCore')), findsOneWidget);
+    expect(find.text(s('serviceLog')), findsOneWidget);
+
+    await tester.tap(find.text(s('enhancedCore')));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(
+      find.text('/var/tmp/service-logs${Platform.pathSeparator}ppvpn-core.log'),
+      findsOneWidget,
+    );
+
+    await tester.tap(find.text(s('enhancedCore')).first);
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.tap(find.text(s('serviceLog')));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(
+      find.text(
+        '/var/tmp/service-logs${Platform.pathSeparator}ppvpn-service.log',
+      ),
+      findsOneWidget,
+    );
+  });
+
+  test('LogTail tails rotated service log files read-only', () async {
+    final temp = await Directory.systemTemp.createTemp('ppvpn-service-tail-');
+    addTearDown(() async {
+      if (await temp.exists()) await temp.delete(recursive: true);
+    });
+    for (final (kind, expectedName, sampleLine) in [
+      (
+        ServiceLogKind.enhancedCore,
+        'ppvpn-core.log',
+        'enhanced core tun started',
+      ),
+      (
+        ServiceLogKind.service,
+        'ppvpn-service.log',
+        'privileged service ready',
+      ),
+    ]) {
+      expect(serviceLogFileName(kind), expectedName);
+      final file = File('${temp.path}${Platform.pathSeparator}$expectedName');
+      await file.writeAsString('$sampleLine\n');
+      final tail = LogTail(file.path);
+      final (:lines, :reset) = await tail.poll();
+      expect(reset, isFalse);
+      expect(lines, [sampleLine]);
+    }
+  });
 }

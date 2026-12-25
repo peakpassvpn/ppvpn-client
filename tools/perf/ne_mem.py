@@ -64,6 +64,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 
 TEST_NET = "203.0.113.0/24"
@@ -112,9 +113,18 @@ def log(*parts):
 
 
 def sha256_of(url):
-    with urllib.request.urlopen(url, timeout=30) as r:
-        body = r.read()
-    return hashlib.sha256(body).hexdigest(), len(body)
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(url, timeout=30) as r:
+                body = r.read()
+            return hashlib.sha256(body).hexdigest(), len(body)
+        except urllib.error.HTTPError as e:
+            if attempt == 3 or (e.code < 500 and e.code != 429):
+                raise
+        except urllib.error.URLError:
+            if attempt == 3:
+                raise
+        time.sleep(1 << attempt)
 
 
 def rule_sets(revision_index):

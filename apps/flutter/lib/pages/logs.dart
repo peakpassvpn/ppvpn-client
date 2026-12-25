@@ -34,12 +34,37 @@ enum LogKind { client, core }
 
 enum LogDay { today, yesterday }
 
+/// Privileged service rotating logs (`crates/service/src/logfile.rs`):
+/// `/Library/Logs/PPVPN` on macOS, `%ProgramData%\PPVPN\logs` on Windows.
+enum ServiceLogKind { enhancedCore, service }
+
 /// crates/desktop's daily file, e.g. `ppvpn-client.2026-10-21.log`, dated
 /// in UTC.
 String logFileName(LogKind kind, LogDay day, DateTime nowUtc) {
   final date = day == LogDay.today ? nowUtc : nowUtc.subtract(const Duration(days: 1));
   String two(int n) => n.toString().padLeft(2, '0');
   return 'ppvpn-${kind.name}.${date.year}-${two(date.month)}-${two(date.day)}.log';
+}
+
+/// crates/service's size-rotated log file (`ppvpn-core.log`, `ppvpn-service.log`).
+String serviceLogFileName(ServiceLogKind kind) => switch (kind) {
+  ServiceLogKind.enhancedCore => 'ppvpn-core.log',
+  ServiceLogKind.service => 'ppvpn-service.log',
+};
+
+String serviceLogStringKey(ServiceLogKind kind) => switch (kind) {
+  ServiceLogKind.enhancedCore => 'enhancedCore',
+  ServiceLogKind.service => 'serviceLog',
+};
+
+/// Default privileged service log directory on desktop platforms.
+String? defaultServiceLogDir() {
+  if (Platform.isMacOS) return '/Library/Logs/PPVPN';
+  if (Platform.isWindows) {
+    final programData = Platform.environment['ProgramData'] ?? r'C:\ProgramData';
+    return '$programData\\PPVPN\\logs';
+  }
+  return null;
 }
 
 /// Follows one file. Each [poll] reads what was appended since the previous
@@ -145,7 +170,14 @@ class LogTail {
 }
 
 class LogsPage extends StatefulWidget {
-  const LogsPage({super.key});
+  const LogsPage({
+    super.key,
+    this.clientLogDirOverride,
+    this.serviceLogDirOverride,
+  });
+
+  final String? clientLogDirOverride;
+  final String? serviceLogDirOverride;
 
   @override
   State<LogsPage> createState() => _LogsPageState();
@@ -160,7 +192,9 @@ class _LogsPageState extends State<LogsPage> {
 
   LogKind _kind = LogKind.client;
   LogDay _day = LogDay.today;
+  ServiceLogKind? _serviceKind;
   String? _dir;
+  String? _serviceDir;
   LogTail? _tail;
   final _lines = ListQueue<String>();
   final _scroll = ScrollController();
@@ -177,15 +211,21 @@ class _LogsPageState extends State<LogsPage> {
     _scroll.addListener(_onScroll);
     if (samplePage != null) {
       // Screenshot mode: fixed lines, no file is read.
-      _dir = sampleLogDir;
+      _dir = widget.clientLogDirOverride ?? sampleLogDir;
+      _serviceDir = widget.serviceLogDirOverride ?? defaultServiceLogDir();
       _lines.addAll(sampleLogLines);
       return;
     }
-    try {
-      _dir = rust.logDir();
-    } catch (error) {
-      debugPrint('log_dir: $error');
-      return;
+    _serviceDir = widget.serviceLogDirOverride ?? defaultServiceLogDir();
+    if (widget.clientLogDirOverride != null) {
+      _dir = widget.clientLogDirOverride;
+    } else {
+      try {
+        _dir = rust.logDir();
+      } catch (error) {
+        debugPrint('log_dir: $error');
+        return;
+      }
     }
     _timer = Timer.periodic(_pollEvery, (_) => unawaited(_poll()));
     unawaited(_poll());
@@ -200,7 +240,14 @@ class _LogsPageState extends State<LogsPage> {
 
   DateTime get _nowUtc => samplePage != null ? sampleLogDate : DateTime.now().toUtc();
 
+  String? get _activeDir => _serviceKind != null ? _serviceDir : _dir;
+
   String? get _path {
+    final serviceKind = _serviceKind;
+    if (serviceKind != null) {
+      final dir = _serviceDir;
+      return dir == null ? null : '$dir${Platform.pathSeparator}${serviceLogFileName(serviceKind)}';
+    }
     final dir = _dir;
     return dir == null ? null : '$dir${Platform.pathSeparator}${logFileName(_kind, _day, _nowUtc)}';
   }
@@ -232,16 +279,32 @@ class _LogsPageState extends State<LogsPage> {
   }
 
   void _select(LogKind kind, LogDay day) {
-    if (kind == _kind && day == _day) return;
+    if (_serviceKind == null && kind == _kind && day == _day) return;
     setState(() {
+      _serviceKind = null;
       _kind = kind;
       _day = day;
-      // A poll under way for the old file is dropped (see [_poll]).
-      _tail = null;
-      _lines.clear();
+      if (samplePage == null) {
+        // A poll under way for the old file is dropped (see [_poll]).
+        _tail = null;
+        _lines.clear();
+      }
       _following = true;
     });
-    unawaited(_poll());
+    if (samplePage == null) unawaited(_poll());
+  }
+
+  void _selectService(ServiceLogKind kind) {
+    if (_serviceKind == kind) return;
+    setState(() {
+      _serviceKind = kind;
+      if (samplePage == null) {
+        _tail = null;
+        _lines.clear();
+      }
+      _following = true;
+    });
+    if (samplePage == null) unawaited(_poll());
   }
 
   /// Only a scroll the user makes changes [_following]; content growing
@@ -282,7 +345,7 @@ class _LogsPageState extends State<LogsPage> {
   /// file is not there (yet). Arguments go to the program as they are; no
   /// shell.
   Future<void> _reveal() async {
-    final dir = _dir;
+    final dir = _activeDir;
     final path = _path;
     if (dir == null || path == null) return;
     final exists = File(path).existsSync();
@@ -314,11 +377,14 @@ class _LogsPageState extends State<LogsPage> {
               inset: inset,
               kind: _kind,
               day: _day,
+              serviceKind: _serviceKind,
+              showServiceLogs: _serviceDir != null,
               nowUtc: _nowUtc,
               onSelect: _select,
+              onSelectService: _selectService,
               following: _following,
               onFollow: _follow,
-              onReveal: _dir == null ? null : _reveal,
+              onReveal: _activeDir == null ? null : _reveal,
             ),
             Expanded(
               child: Padding(
@@ -377,8 +443,11 @@ class _Tools extends StatelessWidget {
     required this.inset,
     required this.kind,
     required this.day,
+    required this.serviceKind,
+    required this.showServiceLogs,
     required this.nowUtc,
     required this.onSelect,
+    required this.onSelectService,
     required this.following,
     required this.onFollow,
     required this.onReveal,
@@ -387,8 +456,11 @@ class _Tools extends StatelessWidget {
   final double inset;
   final LogKind kind;
   final LogDay day;
+  final ServiceLogKind? serviceKind;
+  final bool showServiceLogs;
   final DateTime nowUtc;
   final void Function(LogKind kind, LogDay day) onSelect;
+  final void Function(ServiceLogKind kind) onSelectService;
   final bool following;
   final VoidCallback onFollow;
   final VoidCallback? onReveal;
@@ -397,7 +469,11 @@ class _Tools extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = Tokens.of(context);
     final s = S.current;
-    String label(LogKind k, LogDay d) => '${s(k.name)} · ${s(d.name)}';
+    String dailyLabel(LogKind k, LogDay d) => '${s(k.name)} · ${s(d.name)}';
+    String serviceLabel(ServiceLogKind sk) => s(serviceLogStringKey(sk));
+    final activeLabel = serviceKind != null
+        ? serviceLabel(serviceKind!)
+        : dailyLabel(kind, day);
     final reveal = Platform.isMacOS
         ? s('revealMac')
         : Platform.isWindows
@@ -419,17 +495,29 @@ class _Tools extends StatelessWidget {
                   for (final k in LogKind.values)
                     for (final d in LogDay.values)
                       FItem(
-                        selected: k == kind && d == day,
-                        title: Text(label(k, d)),
+                        selected: serviceKind == null && k == kind && d == day,
+                        title: Text(dailyLabel(k, d)),
                         subtitle: Text(logFileName(k, d, nowUtc)),
                         onPress: () => onSelect(k, d),
                       ),
                 ],
               ),
+              if (showServiceLogs)
+                FItemGroup(
+                  children: [
+                    for (final sk in ServiceLogKind.values)
+                      FItem(
+                        selected: serviceKind == sk,
+                        title: Text(serviceLabel(sk)),
+                        subtitle: Text(serviceLogFileName(sk)),
+                        onPress: () => onSelectService(sk),
+                      ),
+                  ],
+                ),
             ],
             builder: (context, controller, _) => Pressable(
               onPress: controller.toggle,
-              label: '${s('logFile')}: ${label(kind, day)}',
+              label: '${s('logFile')}: $activeLabel',
               builder: (context, hovered) => Container(
                 width: compact ? null : Tokens.logMenuWidth,
                 height: compact ? Tokens.phoneControl : Tokens.controlHeight,
@@ -443,7 +531,7 @@ class _Tools extends StatelessWidget {
                   children: [
                     Expanded(
                       child: Text(
-                        label(kind, day),
+                        activeLabel,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: t.control.copyWith(color: t.t1),
