@@ -38,6 +38,10 @@ impl Inner {
             };
             applied.selected = node_id.to_owned();
             let revision = applied.profile.revision.clone();
+            self.route_failover
+                .lock()
+                .expect("route_failover")
+                .set_selected_node(Some(node_id.to_owned()));
             self.publish(Event::NodeSelected {
                 at: now(),
                 revision,

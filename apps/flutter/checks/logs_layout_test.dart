@@ -136,4 +136,83 @@ void main() {
       }
     }
   }
+
+  testWidgets('desktop service logs can be selected and tailed read-only', (
+    tester,
+  ) async {
+    final temp = await Directory.systemTemp.createTemp('ppvpn-logs-test-');
+    addTearDown(() async {
+      samplePage = null;
+      if (await temp.exists()) await temp.delete(recursive: true);
+    });
+    final clientDir = Directory('${temp.path}${Platform.pathSeparator}client')
+      ..createSync(recursive: true);
+    final serviceDir = Directory('${temp.path}${Platform.pathSeparator}service')
+      ..createSync(recursive: true);
+    samplePage = null;
+    forcedBrightness = Brightness.light;
+    Settings.language.value = rust.UiLanguage.english;
+    final s = S.current;
+
+    File(
+      '${serviceDir.path}${Platform.pathSeparator}${serviceLogFileName(ServiceLogKind.enhancedCore)}',
+    ).writeAsStringSync('enhanced core tun started\n');
+    File(
+      '${serviceDir.path}${Platform.pathSeparator}${serviceLogFileName(ServiceLogKind.service)}',
+    ).writeAsStringSync('privileged service ready\n');
+
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(960, 720);
+    addTearDown(tester.view.reset);
+
+    await tester.pumpWidget(
+      AppearanceScope(
+        notifier: Settings.appearance,
+        child: WidgetsApp(
+          color: Tokens.light.accent,
+          localizationsDelegates: FLocalizations.localizationsDelegates,
+          supportedLocales: FLocalizations.supportedLocales,
+          locale: s.locale,
+          pageRouteBuilder: <T>(settings, builder) => PageRouteBuilder<T>(
+            settings: settings,
+            pageBuilder: (context, _, __) => builder(context),
+          ),
+          home: Builder(
+            builder: (context) {
+              final t = Tokens.of(context);
+              return FTheme(
+                data: t.forui,
+                child: DefaultTextStyle(
+                  style: t.body,
+                  child: LogsPage(
+                    clientLogDirOverride: clientDir.path,
+                    serviceLogDirOverride: serviceDir.path,
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(tester.takeException(), isNull);
+
+    await tester.tap(find.text('${s('client')} · ${s('today')}'));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text(s('enhancedCore')), findsOneWidget);
+    expect(find.text(s('serviceLog')), findsOneWidget);
+
+    await tester.tap(find.text(s('enhancedCore')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('ppvpn-core.log'), findsWidgets);
+    expect(find.text('enhanced core tun started'), findsOneWidget);
+
+    await tester.tap(find.text(s('enhancedCore')).first);
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.tap(find.text(s('serviceLog')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('ppvpn-service.log'), findsWidgets);
+    expect(find.text('privileged service ready'), findsOneWidget);
+  });
 }
