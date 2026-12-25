@@ -238,18 +238,42 @@ pub(crate) fn next_report_backoff(
     (exp, wait)
 }
 
+fn sample_throughput_weight(sample: &RouteTelemetrySample) -> u128 {
+    if sample.download_bps_p50 == 0 {
+        0
+    } else if sample.download_bytes > 0 {
+        u128::from(sample.download_bytes)
+    } else if sample.download_sample_count > 0 {
+        u128::from(sample.download_sample_count)
+    } else {
+        1
+    }
+}
+
 /// Merges anonymized telemetry drained from standard and enhanced/tunnel cores
 /// by `endpoint_key`, attaches `network_type`, and truncates to the 16-sample
-/// batch cap. Strictly zero IP/PII.
+/// batch cap. Cores without valid download throughput samples (`0`) are ignored
+/// for `download_bps_p50`; when multiple cores carry active downloads,
+/// `download_bps_p50` is weighted by carried download byte volume rather than
+/// taking `.min()`. Strictly zero IP/PII.
 pub(crate) fn merge_telemetry_samples(
     samples: Vec<RouteTelemetrySample>,
     network_type: NetworkType,
 ) -> Vec<RouteReportSample> {
-    let mut merged: BTreeMap<String, RouteReportSample> = BTreeMap::new();
+    struct MergedEntry {
+        report: RouteReportSample,
+        weighted_bps_num: u128,
+        weighted_bps_den: u128,
+    }
+
+    let mut merged: BTreeMap<String, MergedEntry> = BTreeMap::new();
     for sample in samples {
+        let weight = sample_throughput_weight(&sample);
+        let weighted_term = u128::from(sample.download_bps_p50).saturating_mul(weight);
         merged
             .entry(sample.endpoint_key.clone())
-            .and_modify(|existing| {
+            .and_modify(|entry| {
+                let existing = &mut entry.report;
                 existing.attempts = existing.attempts.saturating_add(sample.attempts);
                 existing.successes = existing.successes.saturating_add(sample.successes);
                 existing.handshake_timeouts = existing
@@ -264,13 +288,12 @@ pub(crate) fn merge_telemetry_samples(
                     existing.rtt_p50_ms.max(sample.rtt_p50_ms)
                 };
                 existing.rtt_p90_ms = existing.rtt_p90_ms.max(sample.rtt_p90_ms);
-                existing.download_bps_p50 = if existing.download_bps_p50 == 0 {
-                    sample.download_bps_p50
-                } else if sample.download_bps_p50 == 0 {
-                    existing.download_bps_p50
-                } else {
-                    existing.download_bps_p50.min(sample.download_bps_p50)
-                };
+                if weight > 0 {
+                    entry.weighted_bps_num = entry.weighted_bps_num.saturating_add(weighted_term);
+                    entry.weighted_bps_den = entry.weighted_bps_den.saturating_add(weight);
+                    let avg = entry.weighted_bps_num / entry.weighted_bps_den;
+                    existing.download_bps_p50 = u64::try_from(avg).unwrap_or(u64::MAX);
+                }
                 existing.window_seconds = existing.window_seconds.max(sample.window_seconds);
                 existing.loss_ppm = if existing.attempts == 0 {
                     0
@@ -280,24 +303,33 @@ pub(crate) fn merge_telemetry_samples(
                     u32::try_from(ppm.min(1_000_000)).unwrap_or(1_000_000)
                 };
             })
-            .or_insert_with(|| RouteReportSample {
-                endpoint_key: sample.endpoint_key,
-                sampled_at: sample.sampled_at,
-                window_seconds: sample.window_seconds,
-                network_type,
-                attempts: sample.attempts,
-                successes: sample.successes,
-                handshake_timeouts: sample.handshake_timeouts,
-                rtt_p50_ms: sample.rtt_p50_ms,
-                rtt_p90_ms: sample.rtt_p90_ms,
-                loss_ppm: sample.loss_ppm,
-                download_bps_p50: sample.download_bps_p50,
-                stall_events: sample.stall_events,
+            .or_insert_with(|| MergedEntry {
+                report: RouteReportSample {
+                    endpoint_key: sample.endpoint_key,
+                    sampled_at: sample.sampled_at,
+                    window_seconds: sample.window_seconds,
+                    network_type,
+                    attempts: sample.attempts,
+                    successes: sample.successes,
+                    handshake_timeouts: sample.handshake_timeouts,
+                    rtt_p50_ms: sample.rtt_p50_ms,
+                    rtt_p90_ms: sample.rtt_p90_ms,
+                    loss_ppm: sample.loss_ppm,
+                    download_bps_p50: if weight > 0 {
+                        sample.download_bps_p50
+                    } else {
+                        0
+                    },
+                    stall_events: sample.stall_events,
+                },
+                weighted_bps_num: weighted_term,
+                weighted_bps_den: weight,
             });
     }
     merged
         .into_values()
         .take(MAX_ROUTE_REPORT_SAMPLES)
+        .map(|entry| entry.report)
         .collect()
 }
 
@@ -651,7 +683,7 @@ impl Client {
         };
         raw_samples.extend(enhanced_samples);
 
-        if in_backoff || raw_samples.is_empty() {
+        if !self.is_route_dispatch_active() || in_backoff || raw_samples.is_empty() {
             return;
         }
         let batch = merge_telemetry_samples(raw_samples, network_type);
@@ -866,6 +898,8 @@ mod tests {
             loss_ppm: 0,
             download_bps_p50: 500_000,
             stall_events: 1,
+            download_bytes: 2_500_000,
+            download_sample_count: 1,
         }
     }
 
@@ -894,6 +928,54 @@ mod tests {
                 "unexpected PII field {forbidden}"
             );
         }
+    }
+
+    #[test]
+    fn merge_telemetry_weights_download_bps_by_carried_volume_and_ignores_idle_cores() {
+        // 1. Auxiliary core has 0 valid throughput samples (`download_bps_p50 == 0`),
+        //    primary TUN core has 12 MB/s over 60 MB: merged keeps 12 MB/s.
+        let mut aux_idle = telemetry("ep-tun", 2, 2, 45);
+        aux_idle.download_bps_p50 = 0;
+        aux_idle.download_bytes = 0;
+        aux_idle.download_sample_count = 0;
+        aux_idle.stall_events = 0;
+
+        let mut primary_tun = telemetry("ep-tun", 40, 40, 42);
+        primary_tun.download_bps_p50 = 12_000_000;
+        primary_tun.download_bytes = 60_000_000;
+        primary_tun.download_sample_count = 12;
+        primary_tun.stall_events = 0;
+
+        let merged_idle = merge_telemetry_samples(
+            vec![aux_idle.clone(), primary_tun.clone()],
+            NetworkType::Wifi,
+        );
+        assert_eq!(merged_idle.len(), 1);
+        assert_eq!(merged_idle[0].download_bps_p50, 12_000_000);
+        assert_eq!(merged_idle[0].stall_events, 0);
+
+        // 2. Auxiliary core carried one small 200 KB download at 200 KB/s while
+        //    primary TUN core carried 60 MB at 12 MB/s: volume-weighted average
+        //    reflects the primary data plane (~11.96 MB/s) instead of `.min()` (200 KB/s).
+        let mut aux_light = aux_idle.clone();
+        aux_light.download_bps_p50 = 200_000;
+        aux_light.download_bytes = 200_000;
+        aux_light.download_sample_count = 1;
+
+        let merged_weighted =
+            merge_telemetry_samples(vec![aux_light, primary_tun], NetworkType::Wifi);
+        assert!(
+            merged_weighted[0].download_bps_p50 > 11_900_000,
+            "expected primary-dominated weighted bps, got {}",
+            merged_weighted[0].download_bps_p50
+        );
+
+        // 3. When neither core observed a bulk download, merged `download_bps_p50` stays 0.
+        let mut second_idle = aux_idle.clone();
+        second_idle.attempts = 5;
+        second_idle.successes = 5;
+        let merged_zero = merge_telemetry_samples(vec![aux_idle, second_idle], NetworkType::Wifi);
+        assert_eq!(merged_zero[0].download_bps_p50, 0);
     }
 
     #[test]
