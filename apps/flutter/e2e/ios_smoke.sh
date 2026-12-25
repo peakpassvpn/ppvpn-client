@@ -31,9 +31,10 @@ mkdir -p build
 log=build/ios-smoke.log
 
 # A launch crash leaves flutter test waiting for the app's VM service with
-# no output, so the test gets 12 minutes and a failure prints what the
-# simulator saw: the end of flutter's verbose log, the app's own log and
-# any crash report.
+# no output. Because flutter test performs a full Xcode debug build and
+# simulator install before launching Runner (often 10-13 minutes on shared
+# macOS runners), give the wall-clock watchdog 25 minutes (inside the CI
+# step's 30-minute budget) and print simulator diagnostics on failure.
 diagnose() {
   echo "--- flutter test -v, last 120 lines" >&2
   tail -120 "$log" >&2 || true
@@ -47,9 +48,9 @@ diagnose() {
   done
 }
 
-flutter test -v integration_test/mobile_smoke_test.dart -d "$udid" >"$log" 2>&1 &
+flutter test -v --timeout 20m integration_test/mobile_smoke_test.dart -d "$udid" >"$log" 2>&1 &
 test_pid=$!
-( sleep 720 && kill "$test_pid" 2>/dev/null ) &
+( sleep 1500 && kill "$test_pid" 2>/dev/null ) &
 watchdog=$!
 status=0
 wait "$test_pid" || status=$?
