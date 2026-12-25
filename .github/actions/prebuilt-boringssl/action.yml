@@ -35,8 +35,11 @@ runs:
           apt-get install -y --no-install-recommends gh
         fi
         script="$RUNNER_TEMP/prebuilt-boringssl.sh"
-        curl -fsSL --retry 3 -o "$script" \
-          https://raw.githubusercontent.com/peakpassvpn/sail/d728d55bafe2ca0dc1c495fedf00c4e4c3e054d3/scripts/prebuilt-boringssl.sh
+        if ! curl -fsSL --retry 6 --retry-delay 3 -o "$script" \
+          https://raw.githubusercontent.com/peakpassvpn/sail/d728d55bafe2ca0dc1c495fedf00c4e4c3e054d3/scripts/prebuilt-boringssl.sh; then
+          gh api "repos/peakpassvpn/sail/contents/scripts/prebuilt-boringssl.sh?ref=d728d55bafe2ca0dc1c495fedf00c4e4c3e054d3" \
+            -H "Accept: application/vnd.github.raw" > "$script"
+        fi
         for target in $TARGETS; do
           bash "$script" "$target"
         done

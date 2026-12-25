@@ -140,26 +140,33 @@ void main() {
   testWidgets('desktop service logs can be selected and tailed read-only', (
     tester,
   ) async {
-    final temp = await Directory.systemTemp.createTemp('ppvpn-logs-test-');
+    final temp = (await tester.runAsync(
+      () => Directory.systemTemp.createTemp('ppvpn-logs-test-'),
+    ))!;
     addTearDown(() async {
       samplePage = null;
-      if (await temp.exists()) await temp.delete(recursive: true);
+      await tester.runAsync(() async {
+        if (await temp.exists()) await temp.delete(recursive: true);
+      });
     });
-    final clientDir = Directory('${temp.path}${Platform.pathSeparator}client')
-      ..createSync(recursive: true);
-    final serviceDir = Directory('${temp.path}${Platform.pathSeparator}service')
-      ..createSync(recursive: true);
+    late final Directory clientDir;
+    late final Directory serviceDir;
+    await tester.runAsync(() async {
+      clientDir = Directory('${temp.path}${Platform.pathSeparator}client')
+        ..createSync(recursive: true);
+      serviceDir = Directory('${temp.path}${Platform.pathSeparator}service')
+        ..createSync(recursive: true);
+      File(
+        '${serviceDir.path}${Platform.pathSeparator}${serviceLogFileName(ServiceLogKind.enhancedCore)}',
+      ).writeAsStringSync('enhanced core tun started\n');
+      File(
+        '${serviceDir.path}${Platform.pathSeparator}${serviceLogFileName(ServiceLogKind.service)}',
+      ).writeAsStringSync('privileged service ready\n');
+    });
     samplePage = null;
     forcedBrightness = Brightness.light;
     Settings.language.value = rust.UiLanguage.english;
     final s = S.current;
-
-    File(
-      '${serviceDir.path}${Platform.pathSeparator}${serviceLogFileName(ServiceLogKind.enhancedCore)}',
-    ).writeAsStringSync('enhanced core tun started\n');
-    File(
-      '${serviceDir.path}${Platform.pathSeparator}${serviceLogFileName(ServiceLogKind.service)}',
-    ).writeAsStringSync('privileged service ready\n');
 
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(960, 720);
@@ -180,13 +187,16 @@ void main() {
           home: Builder(
             builder: (context) {
               final t = Tokens.of(context);
-              return FTheme(
-                data: t.forui,
-                child: DefaultTextStyle(
-                  style: t.body,
-                  child: LogsPage(
-                    clientLogDirOverride: clientDir.path,
-                    serviceLogDirOverride: serviceDir.path,
+              return MediaQuery(
+                data: MediaQuery.of(context).copyWith(disableAnimations: true),
+                child: FTheme(
+                  data: t.forui,
+                  child: DefaultTextStyle(
+                    style: t.body,
+                    child: LogsPage(
+                      clientLogDirOverride: clientDir.path,
+                      serviceLogDirOverride: serviceDir.path,
+                    ),
                   ),
                 ),
               );
@@ -195,6 +205,7 @@ void main() {
         ),
       ),
     );
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
     await tester.pump(const Duration(milliseconds: 300));
     expect(tester.takeException(), isNull);
 
@@ -204,14 +215,16 @@ void main() {
     expect(find.text(s('serviceLog')), findsOneWidget);
 
     await tester.tap(find.text(s('enhancedCore')));
-    await tester.pumpAndSettle();
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+    await tester.pump(const Duration(milliseconds: 300));
     expect(find.textContaining('ppvpn-core.log'), findsWidgets);
     expect(find.text('enhanced core tun started'), findsOneWidget);
 
     await tester.tap(find.text(s('enhancedCore')).first);
     await tester.pump(const Duration(milliseconds: 300));
     await tester.tap(find.text(s('serviceLog')));
-    await tester.pumpAndSettle();
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+    await tester.pump(const Duration(milliseconds: 300));
     expect(find.textContaining('ppvpn-service.log'), findsWidgets);
     expect(find.text('privileged service ready'), findsOneWidget);
   });
