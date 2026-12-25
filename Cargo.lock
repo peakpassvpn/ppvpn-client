@@ -3363,8 +3363,8 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "sail"
-version = "0.26.2"
-source = "git+https://github.com/peakpassvpn/sail.git?tag=v0.26.2#d026bfa81df57bc00dcf3d4478506f5efc79c967"
+version = "0.26.3"
+source = "git+https://github.com/peakpassvpn/sail.git?tag=v0.26.3#02eda009042d856b77042640056faa1de1057783"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",
@@ -3453,7 +3453,7 @@ dependencies = [
 [[package]]
 name = "sail-netstack"
 version = "0.1.0"
-source = "git+https://github.com/peakpassvpn/sail.git?tag=v0.26.2#d026bfa81df57bc00dcf3d4478506f5efc79c967"
+source = "git+https://github.com/peakpassvpn/sail.git?tag=v0.26.3#02eda009042d856b77042640056faa1de1057783"
 dependencies = [
  "foldhash",
 ]
