@@ -685,3 +685,103 @@ fn idle_keepalive_and_upload_after_download_do_not_trigger_stall_failover() {
         );
     }
 }
+
+#[test]
+fn lightweight_and_idle_multiplexed_flows_do_not_pollute_download_bps_or_stall_events() {
+    let mut tracker = tracker_with_three_ingresses();
+    let t0 = Instant::now();
+    let sys0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_730_000_000);
+
+    // 1. Twenty small web/IM/DNS responses (3 KiB every 5s = 60 KiB cumulative)
+    //    are application-limited and must produce download_bps_p50 == 0 and
+    //    stall_events == 0.
+    for step in 1..=20u64 {
+        let rec = conn_record(
+            101,
+            "node-1:ep-1",
+            step * 3072,
+            sys0 + Duration::from_secs(5 * step),
+            step == 20,
+            false,
+        );
+        assert_eq!(
+            tracker.on_connection_record(&rec, t0 + Duration::from_secs(5 * step)),
+            None
+        );
+    }
+
+    // 2. An HTTP/2 connection downloads 200 KiB once, pauses silently for 120s
+    //    (or sits idle across 5s ticks), and then receives 2 KiB frames before
+    //    closing: must NOT synthesize a sub-KB/s download_bps sample or stall.
+    assert_eq!(
+        tracker.on_connection_record(
+            &conn_record(102, "node-1:ep-1", 200 * 1024, sys0, false, false),
+            t0
+        ),
+        None
+    );
+    // Idle 120s gap followed by a 2 KiB close tail.
+    assert_eq!(
+        tracker.on_connection_record(
+            &conn_record(
+                102,
+                "node-1:ep-1",
+                200 * 1024 + 2048,
+                sys0 + Duration::from_secs(120),
+                true,
+                false,
+            ),
+            t0 + Duration::from_secs(120),
+        ),
+        None
+    );
+    // Multiplexed connection that went idle on a 5s tick and then exchanges
+    // small 2 KiB push frames for 25s.
+    assert_eq!(
+        tracker.on_connection_record(
+            &conn_record(103, "node-1:ep-1", 256 * 1024, sys0, false, false),
+            t0
+        ),
+        None
+    );
+    assert_eq!(
+        tracker.on_connection_record(
+            &conn_record(
+                103,
+                "node-1:ep-1",
+                256 * 1024,
+                sys0 + Duration::from_secs(5),
+                false,
+                false,
+            ),
+            t0 + Duration::from_secs(5),
+        ),
+        None
+    );
+    for step in 2..=7u64 {
+        let rec = conn_record(
+            103,
+            "node-1:ep-1",
+            256 * 1024 + (step - 1) * 2048,
+            sys0 + Duration::from_secs(5 * step),
+            step == 7,
+            false,
+        );
+        assert_eq!(
+            tracker.on_connection_record(&rec, t0 + Duration::from_secs(5 * step)),
+            None
+        );
+    }
+
+    let drained = tracker.drain_telemetry(Utc::now() + chrono::Duration::seconds(180));
+    let ep1 = drained.iter().find(|s| s.endpoint_key == "ep-1").unwrap();
+    assert_eq!(ep1.attempts, 3);
+    assert_eq!(ep1.successes, 3);
+    assert_eq!(
+        ep1.download_bps_p50, 0,
+        "lightweight/idle flows must report 0 (no bulk throughput sample)"
+    );
+    assert_eq!(ep1.download_bytes, 0);
+    assert_eq!(ep1.download_sample_count, 0);
+    assert_eq!(ep1.stall_events, 0);
+}

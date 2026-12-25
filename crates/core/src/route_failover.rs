@@ -29,6 +29,18 @@ const ACTIVE_TRANSFER_BURST_BYTES: u64 = 16 * 1024;
 /// connection to be treated as actively transferring rather than sitting idle
 /// on HTTP keep-alive / HTTP/2 / WebSocket between requests.
 const MIN_ACTIVE_INTERVAL_BYTES: u64 = 1024;
+/// Active connection sampling interval bounds (ms). Sail's interim record
+/// cadence is 5s; intervals wider than 15s span an idle gap (e.g. a quiet
+/// keep-alive connection closing later) and are excluded from rate math.
+const MIN_ACTIVE_SAMPLE_INTERVAL_MS: u128 = 500;
+const MAX_ACTIVE_SAMPLE_INTERVAL_MS: u128 = 15_000;
+/// Minimum cumulative download bytes on a connection and minimum download
+/// bytes moved within one active interval before recording a `download_bps`
+/// throughput sample. Filters out DNS, IM, heartbeats, and small web/API
+/// responses whose apparent `bytes / poll_interval` reflects payload size
+/// rather than link capacity.
+const MIN_THROUGHPUT_FLOW_DOWN_BYTES: u64 = 128 * 1024;
+const MIN_THROUGHPUT_INTERVAL_DOWN_BYTES: u64 = 64 * 1024;
 /// Consecutive handshake timeouts (within [`HANDSHAKE_WINDOW`]) required to
 /// declare an ingress degraded.
 const HANDSHAKE_TIMEOUT_TRIGGER: u32 = 2;
@@ -57,6 +69,14 @@ pub struct RouteTelemetrySample {
     pub loss_ppm: u32,
     pub download_bps_p50: u64,
     pub stall_events: u32,
+    /// Total downloaded bytes across valid throughput measurement intervals in
+    /// this window (`0` when `download_bps_p50 == 0`), used by multi-core hosts
+    /// to weight `download_bps_p50` by actual carried download volume.
+    #[serde(default)]
+    pub download_bytes: u64,
+    /// Number of valid throughput measurement intervals in this window.
+    #[serde(default)]
+    pub download_sample_count: u32,
 }
 
 /// Action requested by [`RouteFailoverTracker`] for the Engine to execute on
@@ -139,6 +159,7 @@ struct EndpointHealthState {
     last_handshake_timeout: Option<Instant>,
     consecutive_high_rtt: u32,
     stalled_since: Option<Instant>,
+    last_stall_sample_at: Option<Instant>,
     last_probe_check: Option<SystemTime>,
     last_alive: Option<bool>,
     last_delay_ms: Option<u32>,
@@ -159,6 +180,7 @@ struct EndpointTelemetryBucket {
     handshake_timeouts: u32,
     rtt_ms: Vec<u32>,
     download_bps: Vec<u64>,
+    download_bytes: u64,
     stall_events: u32,
 }
 
@@ -169,7 +191,8 @@ impl EndpointTelemetryBucket {
         }
     }
 
-    fn push_download_bps(&mut self, bps: u64) {
+    fn push_download_bps(&mut self, bps: u64, interval_bytes: u64) {
+        self.download_bytes = self.download_bytes.saturating_add(interval_bytes);
         if self.download_bps.len() < MAX_TELEMETRY_SAMPLES_PER_ENDPOINT {
             self.download_bps.push(bps);
         }
@@ -392,29 +415,35 @@ impl RouteFailoverTracker {
             let delta_down = sample.down_total.saturating_sub(prev.down_total);
             let delta_up = sample.up_total.saturating_sub(prev.up_total);
             let delta_bytes = delta_down.saturating_add(delta_up);
-            if total_bytes >= ACTIVE_TRANSFER_MIN_BYTES
-                || delta_bytes >= ACTIVE_TRANSFER_BURST_BYTES
-            {
+            let dt_ms = sample
+                .at
+                .duration_since(prev.last_at)
+                .ok()
+                .map(|dt| dt.as_millis());
+            let valid_window = dt_ms.is_some_and(|ms| {
+                (MIN_ACTIVE_SAMPLE_INTERVAL_MS..=MAX_ACTIVE_SAMPLE_INTERVAL_MS).contains(&ms)
+            });
+            if !valid_window || delta_bytes < MIN_ACTIVE_INTERVAL_BYTES {
+                // Connection paused or sat idle on keep-alive: unlatch active
+                // transfer state until a fresh >= 16 KiB burst arrives.
+                active_transfer = false;
+            } else if delta_bytes >= ACTIVE_TRANSFER_BURST_BYTES {
                 active_transfer = true;
             }
-            if let Ok(dt) = sample.at.duration_since(prev.last_at) {
-                if dt.as_millis() >= 500 && active_transfer {
-                    if delta_down >= MIN_ACTIVE_INTERVAL_BYTES {
-                        let down_bps = ((delta_down as u128) * 1000) / dt.as_millis();
-                        let down_bps = u64::try_from(down_bps).unwrap_or(u64::MAX);
-                        self.telemetry
-                            .entry(endpoint_key.clone())
-                            .or_default()
-                            .push_download_bps(down_bps);
-                    }
-                    // Only evaluate throughput collapse while bytes are actively
-                    // trickling (`delta_bytes >= MIN_ACTIVE_INTERVAL_BYTES`);
-                    // an idle keep-alive connection sitting at 0 B/s between
-                    // requests is not an active transfer collapsing.
-                    if delta_bytes >= MIN_ACTIVE_INTERVAL_BYTES {
-                        let bps = ((delta_bytes as u128) * 1000) / dt.as_millis();
-                        interval_bps = Some(u64::try_from(bps).unwrap_or(u64::MAX));
-                    }
+            if let Some(ms) = dt_ms.filter(|_| valid_window) {
+                if sample.down_total >= MIN_THROUGHPUT_FLOW_DOWN_BYTES
+                    && delta_down >= MIN_THROUGHPUT_INTERVAL_DOWN_BYTES
+                {
+                    let down_bps = ((delta_down as u128) * 1000) / ms;
+                    let down_bps = u64::try_from(down_bps).unwrap_or(u64::MAX);
+                    self.telemetry
+                        .entry(endpoint_key.clone())
+                        .or_default()
+                        .push_download_bps(down_bps, delta_down);
+                }
+                if active_transfer && delta_bytes >= MIN_ACTIVE_INTERVAL_BYTES {
+                    let bps = ((delta_bytes as u128) * 1000) / ms;
+                    interval_bps = Some(u64::try_from(bps).unwrap_or(u64::MAX));
                 }
             }
         } else if total_bytes >= ACTIVE_TRANSFER_MIN_BYTES {
@@ -442,7 +471,7 @@ impl RouteFailoverTracker {
         }
 
         // WriteStall on an active connection is an unambiguous degradation signal.
-        if sample.is_write_stall {
+        if sample.is_write_stall && total_bytes > 0 {
             self.telemetry
                 .entry(endpoint_key.clone())
                 .or_default()
@@ -460,10 +489,19 @@ impl RouteFailoverTracker {
         if let Some(bps) = interval_bps {
             let health = self.health.entry(endpoint_key.clone()).or_default();
             if bps < self.policy.stall_min_bps {
+                let max_gap = Duration::from_millis(MAX_ACTIVE_SAMPLE_INTERVAL_MS as u64);
+                if health
+                    .last_stall_sample_at
+                    .is_some_and(|last| now.saturating_duration_since(last) > max_gap)
+                {
+                    health.stalled_since = None;
+                }
+                health.last_stall_sample_at = Some(now);
                 let started = *health.stalled_since.get_or_insert(now);
                 let window = Duration::from_secs(self.policy.stall_window_seconds);
                 if now.saturating_duration_since(started) >= window {
                     health.stalled_since = None;
+                    health.last_stall_sample_at = None;
                     self.telemetry
                         .entry(endpoint_key.clone())
                         .or_default()
@@ -482,6 +520,7 @@ impl RouteFailoverTracker {
                 }
             } else {
                 health.stalled_since = None;
+                health.last_stall_sample_at = None;
             }
         }
         None
@@ -642,7 +681,14 @@ impl RouteFailoverTracker {
             .map(|(endpoint_key, mut bucket)| {
                 let rtt_p50_ms = percentile_u32(&mut bucket.rtt_ms, 50);
                 let rtt_p90_ms = percentile_u32(&mut bucket.rtt_ms, 90);
+                let download_sample_count =
+                    u32::try_from(bucket.download_bps.len()).unwrap_or(u32::MAX);
                 let download_bps_p50 = percentile_u64(&mut bucket.download_bps, 50);
+                let download_bytes = if download_bps_p50 > 0 {
+                    bucket.download_bytes
+                } else {
+                    0
+                };
                 let loss_ppm = if bucket.attempts == 0 {
                     0
                 } else {
@@ -662,6 +708,8 @@ impl RouteFailoverTracker {
                     loss_ppm,
                     download_bps_p50,
                     stall_events: bucket.stall_events,
+                    download_bytes,
+                    download_sample_count,
                 }
             })
             .collect()
