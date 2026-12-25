@@ -671,6 +671,7 @@ mod tests {
                 _: Option<&'a SessionRef>,
                 _: RoutingMode,
                 _: &'a ApplyChoices,
+                _: bool,
             ) -> BoxFuture<'a, Result<u32, ServiceError>> {
                 unreachable!()
             }
@@ -692,6 +693,7 @@ mod tests {
             fn disconnect<'a>(
                 &'a self,
                 _: &'a SessionRef,
+                _: bool,
             ) -> BoxFuture<'a, Result<(), ServiceError>> {
                 unreachable!()
             }

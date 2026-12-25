@@ -17,25 +17,34 @@ String? serviceFailureCode(String? detail) {
     'TUN_INSTANCE_EXISTS',
     'TUN_NAME_TAKEN',
     'STATE_DIR_IN_USE',
+    'KILL_SWITCH_UNSUPPORTED',
+    'KILL_SWITCH_ARM_FAILED',
+    'KILL_SWITCH_RESTORED_BLOCKED',
   };
   return known.contains(code) ? code : null;
 }
 
-String enhancedFailureMessage(String? code, String? detail) => switch (code) {
-  'ServiceInstallCancelled' => 'fr_auth',
-  'ServiceInstallFailed' => 'fr_install',
-  'ServiceUnavailable' || 'ServiceIncompatible' => 'fr_service',
-  'ServiceClientRejected' => 'fr_clientRejected',
-  'NetworkPathContended' => 'fr_contended',
-  'Timeout' => 'fr_timeout',
-  'ConnectHealthCheckFailed' => 'fr_health',
-  _ => switch (serviceFailureCode(detail)) {
-    'WINTUN_UNAVAILABLE' => 'fr_driver',
-    'PERMISSION_DENIED' => 'fr_permission',
-    'TUN_INSTANCE_EXISTS' || 'TUN_NAME_TAKEN' || 'STATE_DIR_IN_USE' => 'fr_tunBusy',
-    _ => 'fr_connect',
-  },
-};
+String enhancedFailureMessage(String? code, String? detail) {
+  final reason = serviceFailureCode(detail);
+  if (reason == 'KILL_SWITCH_UNSUPPORTED') return 'fr_killSwitchUnsupported';
+  if (reason == 'KILL_SWITCH_ARM_FAILED') return 'fr_killSwitchArmFailed';
+  if (reason == 'KILL_SWITCH_RESTORED_BLOCKED') return 'd_killSwitchRestored';
+  return switch (code) {
+    'ServiceInstallCancelled' => 'fr_auth',
+    'ServiceInstallFailed' => 'fr_install',
+    'ServiceUnavailable' || 'ServiceIncompatible' => 'fr_service',
+    'ServiceClientRejected' => 'fr_clientRejected',
+    'NetworkPathContended' => 'fr_contended',
+    'Timeout' => 'fr_timeout',
+    'ConnectHealthCheckFailed' => 'fr_health',
+    _ => switch (reason) {
+      'WINTUN_UNAVAILABLE' => 'fr_driver',
+      'PERMISSION_DENIED' => 'fr_permission',
+      'TUN_INSTANCE_EXISTS' || 'TUN_NAME_TAKEN' || 'STATE_DIR_IN_USE' => 'fr_tunBusy',
+      _ => 'fr_connect',
+    },
+  };
+}
 
 String enhancedFailureReport({required String version, required String platform, String? code, String? detail}) {
   String safe(String? value) =>

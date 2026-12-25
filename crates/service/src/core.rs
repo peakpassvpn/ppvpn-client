@@ -20,6 +20,8 @@
 //! process: the filters belong to the process, and the service manager
 //! restarts the service.
 
+use crate::killswitch::policy::{extract_ingresses, merge_ingresses, KillSwitchPolicy};
+use crate::killswitch::KillSwitchManager;
 use crate::logfile::RotatingLog;
 use crate::protocol::{ApplyChoices, ConnectPayload, SessionRef, Status, UpdateProfilePayload};
 use anyhow::{anyhow, Result};
@@ -105,6 +107,8 @@ pub trait Instance: Send + Sync {
     fn call(&self, path: &str, body: Value, timeout: Duration) -> Result<Value>;
     /// The reason (JSON) once the instance is `Fatal`.
     fn fatal(&self) -> Option<String>;
+    /// Active TUN interface name while running (e.g. `utun5`, `PPVPN`).
+    fn tun_name(&self) -> Option<String>;
     /// Stops and releases everything; what could not be undone.
     fn shutdown(&self) -> Vec<Leftover>;
 }
@@ -141,6 +145,10 @@ impl Instance for EngineInstance {
 
     fn fatal(&self) -> Option<String> {
         self.fatal.lock().clone()
+    }
+
+    fn tun_name(&self) -> Option<String> {
+        self.engine.tun_name()
     }
 
     fn shutdown(&self) -> Vec<Leftover> {
@@ -322,6 +330,9 @@ pub struct CoreManager {
     launched: u64,
     /// Watch connections, told when a session's instance stops.
     watchers: Arc<crate::watch::Hub>,
+    /// Session-scoped Kill Switch state machine, independent of any single
+    /// `ppvpn-core` instance lifecycle.
+    kill_switch: KillSwitchManager,
 }
 
 impl Default for CoreManager {
@@ -332,6 +343,7 @@ impl Default for CoreManager {
             state: None,
             launched: 0,
             watchers: Default::default(),
+            kill_switch: KillSwitchManager::default(),
         }
     }
 }
@@ -387,7 +399,11 @@ impl CoreManager {
                 .lease_deadline
                 .saturating_duration_since(Instant::now()),
         });
-        describe(view, caller_user)
+        describe(
+            view,
+            caller_user,
+            self.kill_switch.is_armed_for_user(caller_user),
+        )
     }
 
     /// Start (or keep) the TUN instance for `body.session`. `caller_user` is
@@ -395,6 +411,12 @@ impl CoreManager {
     /// same-user ownership and takeover checks. Returns the service's pid.
     pub fn connect(&mut self, body: ConnectPayload, caller_user: Option<&str>) -> Result<u32> {
         validate_session(&body.session)?;
+        if self.state.is_none()
+            && self.kill_switch.is_armed()
+            && !same_user(self.kill_switch.owner_user(), caller_user)
+        {
+            return Err(anyhow!("CONNECTION_OWNED_BY_ANOTHER_USER"));
+        }
         let decision = match self.state.as_ref() {
             None => Ownership::Free,
             Some(current) => {
@@ -419,10 +441,22 @@ impl CoreManager {
                 self.stop_because(stop_reason::LEASE_EXPIRED).ok();
             }
             Ownership::Same => {
-                if let Some(current) = self.state.as_mut() {
-                    current.lease_deadline = Instant::now() + LEASE_DURATION;
-                    return Ok(std::process::id());
+                let (tun_name, profile) = match self.state.as_mut() {
+                    Some(current) => {
+                        current.lease_deadline = Instant::now() + LEASE_DURATION;
+                        (current.instance.tun_name(), current.profile.clone())
+                    }
+                    None => return Ok(std::process::id()),
+                };
+                if body.kill_switch {
+                    self.kill_switch.arm(
+                        caller_user.map(str::to_string),
+                        KillSwitchPolicy::from_profile(&profile, tun_name),
+                    )?;
+                } else {
+                    self.kill_switch.disarm()?;
                 }
+                return Ok(std::process::id());
             }
             Ownership::Replaced => {
                 if let Some(current) = self.state.as_ref() {
@@ -460,7 +494,8 @@ impl CoreManager {
 
     /// Creates a new instance and brings it up. Any failure after the
     /// creation stops the instance again, so a failed attempt leaves nothing
-    /// behind.
+    /// behind. When `body.kill_switch` is `true`, Kill Switch is armed
+    /// atomically before creating or starting `ppvpn-core` (fail-closed).
     fn start_core(&mut self, body: ConnectPayload, caller_user: Option<String>) -> Result<u32> {
         let profile_revision = body
             .profile
@@ -477,6 +512,15 @@ impl CoreManager {
         check_routing_mode(body.routing_mode.as_deref())?;
         // Whatever ran before must be gone: it shares our state directory.
         self.stop_because(stop_reason::REPLACED).ok();
+
+        if body.kill_switch {
+            self.kill_switch.arm(
+                caller_user.clone(),
+                KillSwitchPolicy::from_profile(&body.profile, None),
+            )?;
+        } else {
+            self.kill_switch.disarm()?;
+        }
 
         let debug = debug_log_flag(&self.state_dir);
         if let Some(flag) = &debug {
@@ -521,6 +565,14 @@ impl CoreManager {
             self.stop_because(stop_reason::START_FAILED).ok();
             return Err(error);
         }
+        if self.kill_switch.is_armed() {
+            let tun_name = instance.tun_name();
+            if let Err(error) = self.kill_switch.set_tun_interface(tun_name) {
+                log::error!("kill switch failed to allow active TUN interface: {error:#}");
+                self.stop_because(stop_reason::START_FAILED).ok();
+                return Err(error);
+            }
+        }
         info!("ppvpn-core TUN started");
         Ok(std::process::id())
     }
@@ -535,9 +587,56 @@ impl CoreManager {
         Ok(self.status_for(caller_user))
     }
 
+    #[cfg(test)]
     pub fn disconnect(&mut self, session: &SessionRef, caller_user: Option<&str>) -> Result<()> {
+        self.disconnect_with(session, caller_user, false)
+    }
+
+    pub fn disconnect_with(
+        &mut self,
+        session: &SessionRef,
+        caller_user: Option<&str>,
+        keep_kill_switch: bool,
+    ) -> Result<()> {
+        if self.state.is_none() {
+            if !keep_kill_switch && self.kill_switch.is_armed() {
+                if !same_user(self.kill_switch.owner_user(), caller_user) {
+                    return Err(anyhow!("CONNECTION_OWNED_BY_ANOTHER_USER"));
+                }
+                return self.kill_switch.disarm();
+            }
+            return Err(anyhow!("CONNECTION_NOT_ACTIVE"));
+        }
         self.authorize(session, caller_user)?;
-        self.stop_because(stop_reason::DISCONNECTED)
+        self.stop_because_with(stop_reason::DISCONNECTED, keep_kill_switch)
+    }
+
+    /// Arms Kill Switch live while a core owned by `caller_user` is running,
+    /// or immediately disarms Kill Switch (whether or not a core is running).
+    /// Cold idle state never locks the network when `enabled == true`.
+    pub fn set_kill_switch(&mut self, enabled: bool, caller_user: Option<&str>) -> Result<Status> {
+        if let Some(current) = self.state.as_ref() {
+            if !same_user(current.owner_user.as_deref(), caller_user) {
+                return Err(anyhow!("CONNECTION_OWNED_BY_ANOTHER_USER"));
+            }
+        } else if self.kill_switch.is_armed()
+            && !same_user(self.kill_switch.owner_user(), caller_user)
+        {
+            return Err(anyhow!("CONNECTION_OWNED_BY_ANOTHER_USER"));
+        }
+
+        if !enabled {
+            self.kill_switch.disarm()?;
+        } else if let Some(current) = self.state.as_ref() {
+            let live = current.lease_deadline > Instant::now() && current.alive();
+            if live {
+                let policy =
+                    KillSwitchPolicy::from_profile(&current.profile, current.instance.tun_name());
+                self.kill_switch
+                    .arm(caller_user.map(str::to_string), policy)?;
+            }
+        }
+        Ok(self.status_for(caller_user))
     }
 
     /// Registers a watch connection for the owner's session (see
@@ -654,6 +753,15 @@ impl CoreManager {
     /// [`Self::stop`], telling the session's watchers `reason` (see
     /// [`stop_reason`]) before the instance is shut down.
     pub fn stop_because(&mut self, reason: &str) -> Result<()> {
+        self.stop_because_with(reason, false)
+    }
+
+    fn stop_because_with(
+        &mut self,
+        reason: &str,
+        keep_kill_switch_on_disconnect: bool,
+    ) -> Result<()> {
+        let mut restart = false;
         if let Some(core) = self.state.take() {
             self.watchers.core_stopped(&core.session, reason);
             let started = Instant::now();
@@ -666,13 +774,16 @@ impl CoreManager {
                     describe_leftovers(&leftovers)
                 );
             }
-            if reason != stop_reason::SERVICE_STOPPING
-                && needs_process_restart(&leftovers, cfg!(windows))
-            {
-                restart_process();
-            }
+            restart = reason != stop_reason::SERVICE_STOPPING
+                && needs_process_restart(&leftovers, cfg!(windows));
         }
-        Ok(())
+        let ks_result = self
+            .kill_switch
+            .on_core_stopped(reason, keep_kill_switch_on_disconnect);
+        if restart {
+            restart_process();
+        }
+        ks_result
     }
 }
 
@@ -858,13 +969,21 @@ pub fn update_profile(
     let (id, instance, previous, previous_hosts, previous_mode) = {
         let mut manager = core.lock();
         let current = manager.authorize(&body.session, caller_user)?;
-        (
+        let out = (
             current.id,
             current.instance.clone(),
             current.profile.clone(),
             current.rule_set_hosts.clone(),
             current.routing_mode.clone(),
-        )
+        );
+        if manager.kill_switch.is_armed() {
+            let merged = merge_ingresses(
+                &extract_ingresses(&out.2),
+                &extract_ingresses(&body.profile),
+            );
+            manager.kill_switch.update_ingresses(merged)?;
+        }
+        out
     };
 
     let none = serde_json::json!({});
@@ -899,7 +1018,15 @@ pub fn update_profile(
         // candidate, this is an idempotent no-op.
         let rollback = apply(&previous, &previous_hosts, previous_mode.as_deref());
         return match rollback {
-            Ok(_) => Err(anyhow!("PROFILE_UPDATE_ROLLED_BACK: {error}")),
+            Ok(_) => {
+                let mut manager = core.lock();
+                if manager.is_current(id) && manager.kill_switch.is_armed() {
+                    let _ = manager
+                        .kill_switch
+                        .update_ingresses(extract_ingresses(&previous));
+                }
+                Err(anyhow!("PROFILE_UPDATE_ROLLED_BACK: {error}"))
+            }
             Err(rollback_error) => {
                 let mut manager = core.lock();
                 if manager.is_current(id) {
@@ -912,15 +1039,24 @@ pub fn update_profile(
         };
     }
     let mut manager = core.lock();
-    let current = manager.authorize(&body.session, caller_user)?;
-    if current.id != id {
-        return Err(anyhow!("CONNECTION_NOT_ACTIVE"));
+    let (tun_name, new_ingresses) = {
+        let current = manager.authorize(&body.session, caller_user)?;
+        if current.id != id {
+            return Err(anyhow!("CONNECTION_NOT_ACTIVE"));
+        }
+        let ingresses = extract_ingresses(&body.profile);
+        let tun_name = current.instance.tun_name();
+        current.profile = body.profile;
+        current.rule_set_hosts = body.allowed_rule_set_hosts;
+        current.routing_mode = body.routing_mode;
+        current.profile_revision = revision;
+        current.lease_deadline = Instant::now() + LEASE_DURATION;
+        (tun_name, ingresses)
+    };
+    if manager.kill_switch.is_armed() {
+        let _ = manager.kill_switch.update_ingresses(new_ingresses);
+        let _ = manager.kill_switch.set_tun_interface(tun_name);
     }
-    current.profile = body.profile;
-    current.rule_set_hosts = body.allowed_rule_set_hosts;
-    current.routing_mode = body.routing_mode;
-    current.profile_revision = revision;
-    current.lease_deadline = Instant::now() + LEASE_DURATION;
     Ok(manager.status_for(caller_user))
 }
 
@@ -1078,7 +1214,11 @@ struct CoreView<'a> {
 }
 
 /// `GetStatus` for `caller_user`: session details only for the owner's user.
-fn describe(core: Option<CoreView<'_>>, caller_user: Option<&str>) -> Status {
+fn describe(
+    core: Option<CoreView<'_>>,
+    caller_user: Option<&str>,
+    kill_switch_armed: bool,
+) -> Status {
     let idle = Status {
         running: false,
         pid: -1,
@@ -1090,6 +1230,8 @@ fn describe(core: Option<CoreView<'_>>, caller_user: Option<&str>) -> Status {
         generation: 0,
         profile_revision: None,
         lease_expires_at_ms: None,
+        kill_switch_supported: crate::killswitch::platform_supported(),
+        kill_switch_armed,
     };
     let Some(core) = core else {
         return idle;
@@ -1462,26 +1604,28 @@ pub(crate) mod tests {
             profile_revision: "r1",
             lease_remaining: Duration::from_secs(30),
         };
-        let own = describe(Some(view()), Some("501"));
+        let own = describe(Some(view()), Some("501"), true);
         assert!(own.running);
+        assert!(own.kill_switch_armed);
         assert_eq!(own.session_id.as_deref(), Some("a"));
         assert_eq!(own.generation, 3);
         assert_eq!(own.pid, 42);
 
-        let other = describe(Some(view()), Some("502"));
+        let other = describe(Some(view()), Some("502"), false);
         assert!(other.running);
+        assert!(!other.kill_switch_armed);
         assert_eq!(other.session_id, None);
         assert_eq!(other.generation, 0);
         assert_eq!(other.pid, -1);
         assert_eq!(other.profile_revision, None);
         assert_eq!(other.lease_expires_at_ms, None);
 
-        let unknown = describe(Some(view()), None);
+        let unknown = describe(Some(view()), None, false);
         assert_eq!(unknown.session_id, None);
-        assert!(!describe(None, Some("501")).running);
+        assert!(!describe(None, Some("501"), false).running);
 
         // Every status names this build, idle, owned or foreign.
-        for status in [own, other, unknown, describe(None, Some("501"))] {
+        for status in [own, other, unknown, describe(None, Some("501"), false)] {
             assert_eq!(status.service_build_id, crate::protocol::SERVICE_BUILD_ID);
         }
     }
@@ -1624,6 +1768,10 @@ pub(crate) mod tests {
             self.fatal.lock().clone()
         }
 
+        fn tun_name(&self) -> Option<String> {
+            (!self.is_shut_down()).then(|| format!("utun{}", self.index))
+        }
+
         fn shutdown(&self) -> Vec<Leftover> {
             self.shut_down
                 .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1657,11 +1805,13 @@ pub(crate) mod tests {
 
     /// A manager whose instances are fakes that follow `plans`.
     pub(crate) fn fake_manager(plans: Vec<FakePlan>) -> (CoreManager, FakeEngines) {
+        let (fw, _) = crate::killswitch::tests::FakeFirewall::new();
         let engines = FakeEngines::default();
         engines.0.lock().plans = plans;
         let manager = CoreManager {
             launcher: Box::new(FakeLauncher(engines.clone())),
             state_dir: std::env::temp_dir().join("ppvpn-service-test-unused"),
+            kill_switch: KillSwitchManager::with_backend(Box::new(fw)),
             ..CoreManager::default()
         };
         (manager, engines)
@@ -1676,6 +1826,7 @@ pub(crate) mod tests {
             allowed_rule_set_hosts: vec!["api.example.com".into()],
             routing_mode: Some("rules".into()),
             choices: ApplyChoices::default(),
+            kill_switch: false,
         }
     }
 
@@ -2002,5 +2153,156 @@ pub(crate) mod tests {
         assert!(ALLOWED_PATHS.contains(&"/v1/pin-ingress"));
         assert!(ALLOWED_PATHS.contains(&"/v1/sleep") && ALLOWED_PATHS.contains(&"/v1/wake"));
         assert!(!ALLOWED_PATHS.contains(&"/v1/set-system-proxy"));
+    }
+
+    fn fake_manager_with_fw(
+        plans: Vec<FakePlan>,
+    ) -> (
+        CoreManager,
+        FakeEngines,
+        Arc<std::sync::Mutex<crate::killswitch::tests::FakeFirewallState>>,
+    ) {
+        let (fw, fw_state) = crate::killswitch::tests::FakeFirewall::new();
+        let engines = FakeEngines::default();
+        engines.0.lock().plans = plans;
+        let manager = CoreManager {
+            launcher: Box::new(FakeLauncher(engines.clone())),
+            state_dir: std::env::temp_dir().join("ppvpn-service-test-unused"),
+            kill_switch: KillSwitchManager::with_backend(Box::new(fw)),
+            ..CoreManager::default()
+        };
+        (manager, engines, fw_state)
+    }
+
+    #[test]
+    fn kill_switch_arms_before_core_updates_tun_and_fails_closed() {
+        let (mut manager, engines, fw_state) = fake_manager_with_fw(vec![FakePlan::default()]);
+        let s1 = new_session(1);
+        let mut req = connect_payload(&s1);
+        req.kill_switch = true;
+        req.profile = serde_json::json!({
+            "revision": "r1",
+            "schema_version": 1,
+            "nodes": [{ "id": "hk1", "ingresses": [{ "endpoint": { "ip": "203.0.113.10", "port": 443 } }] }]
+        });
+
+        // Fail-closed: if firewall mount fails, core is never launched.
+        fw_state.lock().unwrap().fail_apply = true;
+        let err = manager.connect(req.clone(), Some("501")).unwrap_err();
+        assert!(err.to_string().starts_with("KILL_SWITCH_ARM_FAILED"));
+        assert!(
+            engines.events().is_empty(),
+            "core must not launch when arm fails"
+        );
+        assert!(!manager.status(Some("501")).kill_switch_armed);
+
+        // Normal arm: armed before core start (tun=None), updated with utun1 after start.
+        fw_state.lock().unwrap().fail_apply = false;
+        manager.connect(req, Some("501")).unwrap();
+        let applied = fw_state.lock().unwrap().applied.clone();
+        assert_eq!(applied.len(), 2);
+        assert_eq!(applied[0].tun_interface, None);
+        assert_eq!(applied[0].ingresses.len(), 1);
+        assert_eq!(applied[1].tun_interface.as_deref(), Some("utun1"));
+        assert!(manager.status(Some("501")).kill_switch_armed);
+        assert!(!manager.status(Some("502")).kill_switch_armed);
+    }
+
+    #[test]
+    fn kill_switch_persists_across_crash_and_recover_and_disarms_on_explicit_stop() {
+        let (mut manager, engines, fw_state) =
+            fake_manager_with_fw(vec![FakePlan::default(), FakePlan::default()]);
+        let s1 = new_session(1);
+        let mut req = connect_payload(&s1);
+        req.kill_switch = true;
+        manager.connect(req, Some("501")).unwrap();
+        assert!(manager.status(Some("501")).kill_switch_armed);
+
+        // Engine Fatal (EXITED): core stops, kill switch stays armed without TUN.
+        engines.fail_last();
+        manager.reap_exited();
+        let st = manager.status(Some("501"));
+        assert!(!st.running);
+        assert!(st.kill_switch_armed);
+        assert!(fw_state.lock().unwrap().currently_armed);
+        assert_eq!(
+            fw_state
+                .lock()
+                .unwrap()
+                .applied
+                .last()
+                .unwrap()
+                .tun_interface,
+            None
+        );
+
+        // Other OS user cannot disarm or take over leftover armed kill switch.
+        assert_eq!(
+            manager
+                .disconnect_with(&s1, Some("502"), false)
+                .unwrap_err()
+                .to_string(),
+            "CONNECTION_OWNED_BY_ANOTHER_USER"
+        );
+        assert_eq!(
+            manager
+                .set_kill_switch(false, Some("502"))
+                .unwrap_err()
+                .to_string(),
+            "CONNECTION_OWNED_BY_ANOTHER_USER"
+        );
+
+        // Same user explicit disconnect (even with no running core) disarms immediately.
+        manager.disconnect_with(&s1, Some("501"), false).unwrap();
+        assert!(!manager.status(Some("501")).kill_switch_armed);
+        assert!(!fw_state.lock().unwrap().currently_armed);
+
+        // Reconnect and test lease expiry + service stopping disarm.
+        let s2 = new_session(2);
+        let mut req2 = connect_payload(&s2);
+        req2.kill_switch = true;
+        manager.connect(req2, Some("501")).unwrap();
+        manager.stop_because(stop_reason::LEASE_EXPIRED).unwrap();
+        assert!(!manager.status(Some("501")).running);
+        assert!(manager.status(Some("501")).kill_switch_armed);
+
+        // SERVICE_STOPPING disarms even when core is already stopped.
+        manager.stop_because(stop_reason::SERVICE_STOPPING).unwrap();
+        assert!(!manager.status(Some("501")).kill_switch_armed);
+        assert!(!fw_state.lock().unwrap().currently_armed);
+    }
+
+    #[test]
+    fn set_kill_switch_does_not_lock_when_idle_and_toggles_live_when_connected() {
+        let (mut manager, _, fw_state) = fake_manager_with_fw(vec![FakePlan::default()]);
+
+        // Idle: enabling kill switch never locks network before connect.
+        let st = manager.set_kill_switch(true, Some("501")).unwrap();
+        assert!(!st.kill_switch_armed);
+        assert!(!fw_state.lock().unwrap().currently_armed);
+
+        // Connected without kill switch -> enable live arms immediately with active TUN.
+        let s1 = new_session(1);
+        manager.connect(connect_payload(&s1), Some("501")).unwrap();
+        assert!(!manager.status(Some("501")).kill_switch_armed);
+        let st = manager.set_kill_switch(true, Some("501")).unwrap();
+        assert!(st.kill_switch_armed);
+        assert_eq!(
+            fw_state
+                .lock()
+                .unwrap()
+                .applied
+                .last()
+                .unwrap()
+                .tun_interface
+                .as_deref(),
+            Some("utun1")
+        );
+
+        // Disabling live disarms immediately while keeping core running.
+        let st = manager.set_kill_switch(false, Some("501")).unwrap();
+        assert!(st.running);
+        assert!(!st.kill_switch_armed);
+        assert!(!fw_state.lock().unwrap().currently_armed);
     }
 }

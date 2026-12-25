@@ -11,6 +11,7 @@
 
 mod core;
 mod ipc;
+mod killswitch;
 mod logfile;
 mod macdns;
 #[cfg(target_os = "macos")]
@@ -50,6 +51,7 @@ fn clean_up_after_previous_instance() {
     // Not under the lock: nothing the service or Sail writes now uses this
     // key, so a Connect cannot race it, and `scutil` can be slow.
     macdns::remove_leftover("service start");
+    killswitch::cleanup_leftover_at_start("service start");
     update::settle_at_start();
     info!(
         "startup clean-up done in {} ms",

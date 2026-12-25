@@ -89,3 +89,14 @@ FlowConnection 的 `timeoutMS <= 0` 表示不安装 I/O deadline，适合长连�
 4. `routing.final`
 
 selected-node 切换只影响新 flow；Profile revision 更新走候选构建、受控替换和失败回滚。
+
+## 增强模式断线保护（Kill Switch）
+
+Windows 与 macOS 的增强模式提供会话级断线保护（独立开关，默认关闭，持久化于 `client-settings.json`）：
+
+- **严格 Fail-Closed**：开启断线保护后，建连前先校验 `GetVersion.kill_switch_supported` 并在特权 `ppvpn-service` 内原子挂载防火墙规则；若已安装服务版本不支持（`KILL_SWITCH_UNSUPPORTED`）或挂载失败（`KILL_SWITCH_ARM_FAILED`），拒绝建连而不静默降级。
+- **平台防火墙边界**：
+  - **macOS**：仅操作独立 `pf` anchor `com.peakpassvpn.ppvpn/killswitch`，以 `pfctl -E` / `-X <token>` 维护引用计数，不修改 `/etc/pf.conf`；服务启动与卸载时幂等清理残留 anchor。
+  - **Windows**：在 `ppvpn-service` 内持有独立动态 WFP 会话（`FWPM_SESSION_FLAG_DYNAMIC`）、专属 Provider 与 Sublayer（权重 `0xFFFE`，与 core 的 `strict_route` 随机 Sublayer 互不干扰），以事务原子更新过滤器并在服务退出或撤防时随动态会话自动清理。
+- **放行与阻断策略**：默认放行回环（`127.0.0.0/8`、`::1/128`）、DHCPv4/DHCPv6/NDP、与 `TUN_ROUTE_EXCLUDED_PRIVATE` 一致的局域网/链路本地/组播网段（显式剔除并阻断 TUN 自身网段 `10.60.159.88/30` 与 `fde2:ec40:9312:c7fd::/126` 经物理网卡外泄）、活跃 TUN 接口、`ppvpn-service` 自身进程及 Profile 候选入口端点，阻断其余全部公网 IPv4/IPv6 出站与非 TUN 接口的外部 DNS（TCP/UDP 53、853）。
+- **会话生命周期与恢复**：`recover` 重连间隙、核心启动失败或退出、以及 UI 崩溃触发 45 秒 `LEASE_EXPIRED` 后保持阻断；常规快速退避耗尽后转入 60 秒慢退避自动重连（收到网络变更在冷却后提前唤醒，不抢占其他会话/用户占用）；用户主动断开、切兼容模式、关闭断线保护开关、退出登录、客户端正常退出或特权服务停止时立即撤防。详细信息见 [安全模型](security.md#增强模式断线保护kill-switch)。

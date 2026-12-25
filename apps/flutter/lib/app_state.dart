@@ -564,6 +564,9 @@ class AppState with WidgetsBindingObserver {
   Future<void> setRoutingMode(rust.UiRoutingMode mode) =>
       _run(() => rust.setRoutingMode(mode: mode));
 
+  Future<void> setKillSwitch(bool enabled) =>
+      _run(() => rust.setKillSwitch(enabled: enabled));
+
   final Map<String, String> _fixedPins = {};
   String? pinnedLine(String nodeId) =>
       fixed ? _fixedPins[nodeId] : rust.pinnedIngress(nodeId: nodeId);

@@ -161,6 +161,18 @@ class _General extends StatelessWidget {
             onChanged: app.setRoutingMode,
           ),
         ),
+        SettingRow(
+          icon: AppIcons.shield,
+          title: s('killSwitch'),
+          description: s('killSwitchD'),
+          divider: true,
+          trailing: TriSwitch(
+            key: const ValueKey('switch-kill-switch'),
+            label: s('killSwitch'),
+            state: snapshot.killSwitch ? SwitchState.on : SwitchState.off,
+            onChanged: (enabled) => unawaited(app.setKillSwitch(enabled)),
+          ),
+        ),
         const _LaunchAtLogin(),
         const VersionSettings(),
       ],

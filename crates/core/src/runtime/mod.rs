@@ -455,10 +455,7 @@ pub(crate) trait Runtime: Send + Sync + 'static {
 
     /// The TUN device's actual name while a configuration with a TUN runs:
     /// for the Engine's log and status, and tunrules' `iif` rules. None
-    /// without a TUN, and where the name is not known yet: on macOS the
-    /// kernel picks the utun and sail does not report it (until sail::embed
-    /// does, the configured name is all there is, and macOS sets none).
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// without a TUN, and where the name is not known yet.
     fn tun_name(&self) -> Option<String>;
 
     /// The network now; None while the runtime does not run.

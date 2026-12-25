@@ -72,6 +72,7 @@ pub struct UiDeviceCode {
     pub browser_opened: bool,
 }
 
+#[frb]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiSnapshot {
     pub auth: UiAuth,
@@ -120,6 +121,13 @@ pub struct UiSnapshot {
     /// Enhanced, on: the tunnel works but the PPVPN API cannot be reached
     /// on the direct path; checks go on (#438).
     pub api_unreachable: bool,
+    /// Desktop Enhanced Mode Kill Switch preference (off by default, #665).
+    #[frb(default = false)]
+    pub kill_switch: bool,
+    /// Enhanced Mode Kill Switch is armed and currently blocking direct traffic
+    /// outside an active tunnel (`Error` / `Contended` / `Reconnecting`).
+    #[frb(default = false)]
+    pub kill_switch_blocked: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -716,6 +724,13 @@ pub async fn set_routing_mode(mode: UiRoutingMode) -> Result<(), String> {
     let mode = bridge::routing_mode(mode);
     bridge::get()?
         .call(move |client| async move { client.set_routing_mode(mode).await })
+        .await
+}
+
+/// Desktop Enhanced Mode session-scoped Kill Switch (persisted, off by default).
+pub async fn set_kill_switch(enabled: bool) -> Result<(), String> {
+    bridge::get()?
+        .call(move |client| async move { client.set_kill_switch(enabled).await })
         .await
 }
 

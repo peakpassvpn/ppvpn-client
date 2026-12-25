@@ -329,6 +329,7 @@ if [ "${PPVPN_SKIP_ANALYZE:-}" != 1 ]; then
     flutter test checks/authentication_browser_test.dart checks/native_chrome_test.dart \
       checks/distribution_test.dart checks/update_settings_test.dart \
       checks/ipad_adaptive_layout_test.dart --no-pub
+    flutter test checks/kill_switch_test.dart --no-pub
     cjk_font="${PPVPN_UI_TEST_CJK_FONT:-/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc}"
     if [ -n "${PPVPN_UI_TEST_CJK_FONT:-}" ] || [ -f "$cjk_font" ]; then
       PPVPN_UI_TEST_CJK_FONT="$cjk_font" \
