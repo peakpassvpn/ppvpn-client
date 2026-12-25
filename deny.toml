@@ -11,10 +11,6 @@ ignore = [
   # ppvpn-core and log4rs (ppvpn-service); sail v0.25.0 no longer depends on
   # `chrono`. Remove once the workspace crates and log4rs path replace `chrono`.
   { id = "RUSTSEC-2026-0543", reason = "chrono, through ppvpn-core and log4rs; remove after workspace chrono migration (#644)" },
-  # Transitive dependency of `sail v0.26.1` (`maxminddb = "0.27"`), unused by
-  # `ppvpn-core` (which translates `.srs` rule-sets only and never opens `.mmdb`
-  # files). Remove once `sail` upgrades to `maxminddb >= 0.31.0` (#1063).
-  { id = "RUSTSEC-2026-0712", reason = "maxminddb 0.27 via sail v0.26.1, unused by ppvpn-core; remove after sail bump (#1063)" },
 ]
 
 [sources]
