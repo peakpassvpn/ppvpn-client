@@ -6,6 +6,7 @@
 // context menu.
 
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/widgets.dart';
 
@@ -176,7 +177,10 @@ class _Tools extends StatelessWidget {
         Tokens.pageInset,
         12,
       ),
-      child: Row(
+      child: Wrap(
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        runSpacing: 8,
         children: [
           Segmented(
             label: s('probe'),
@@ -188,18 +192,22 @@ class _Tools extends StatelessWidget {
             value: method,
             onChanged: onMethod,
           ),
-          const Spacer(),
-          Button(
-            kind: ButtonKind.secondary,
-            label: refreshLabel,
-            onPress: refreshing ? null : onRefresh,
-          ),
-          const SizedBox(width: 8),
-          Button(
-            kind: ButtonKind.primary,
-            height: Tokens.controlHeight,
-            label: s('testAll'),
-            onPress: testing || !canTest ? null : onTestAll,
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Button(
+                kind: ButtonKind.secondary,
+                label: refreshLabel,
+                onPress: refreshing ? null : onRefresh,
+              ),
+              const SizedBox(width: 8),
+              Button(
+                kind: ButtonKind.primary,
+                height: Tokens.controlHeight,
+                label: s('testAll'),
+                onPress: testing || !canTest ? null : onTestAll,
+              ),
+            ],
           ),
         ],
       ),
@@ -261,59 +269,102 @@ class _Table extends StatelessWidget {
   final String? selected;
   final ValueChanged<String> onSelect;
 
-  // Columns: mark 20, node (flex), tier, region, lines 150, latency 84; 12
-  // apart. Tier and region are the design's 52 and 68 for Chinese, wider
-  // for longer (English) labels.
-  static final _wide = S.current('colTier') != '入口';
-  static final double _tierWidth = _wide ? 76 : 52;
-  static final double _regionWidth = _wide ? 104 : 68;
-  static Widget _cells(List<Widget> c) => Row(
-    children: [
-      SizedBox(width: 20, child: c[0]),
-      const SizedBox(width: 12),
-      Expanded(child: c[1]),
-      const SizedBox(width: 12),
-      SizedBox(width: _tierWidth, child: c[2]),
-      const SizedBox(width: 12),
-      SizedBox(width: _regionWidth, child: c[3]),
-      const SizedBox(width: 12),
-      SizedBox(width: 150, child: c[4]),
-      const SizedBox(width: 12),
-      SizedBox(
-        width: 84,
-        child: Align(alignment: Alignment.centerRight, child: c[5]),
-      ),
-    ],
-  );
-
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => LayoutBuilder(builder: _table);
+
+  Widget _table(BuildContext context, BoxConstraints box) {
     final t = Tokens.of(context);
     final s = S.current;
     final head = t.note.copyWith(fontWeight: FontWeight.w500);
+    // Keep space for the flag and name. On narrow windows, stack each
+    // region above its routes rather than losing the only flexible column.
+    final scale = math.max(
+      1.0,
+      MediaQuery.textScalerOf(context).scale(12) / 12,
+    );
+    // The latency pill and the name both grow with text size. Reserve
+    // their extra space before moving the routes into a separate column.
+    final extra = (84 + 100) * (scale - 1);
+    final compact = box.maxWidth < (s.zh ? 640 : 700) + extra;
+    final stacked = box.maxWidth < (s.zh ? 430 : 454) + extra;
+    final padding = EdgeInsets.symmetric(horizontal: compact ? 8 : 16);
+    Widget cells(List<Widget> c, {bool header = false}) => Row(
+      spacing: compact ? 6 : 12,
+      children: [
+        SizedBox(width: compact ? 16 : 20, child: c[0]),
+        if (stacked)
+          Expanded(
+            child: header
+                ? c[1]
+                : Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      c[1],
+                      Row(
+                        spacing: 6,
+                        children: [
+                          SizedBox(width: s.zh ? 52 : 76, child: c[2]),
+                          Flexible(child: c[3]),
+                          Flexible(child: c[4]),
+                        ],
+                      ),
+                    ],
+                  ),
+          )
+        else ...[
+          Expanded(child: c[1]),
+          SizedBox(width: s.zh ? 52 : 76, child: c[2]),
+        ],
+        if (!stacked && compact)
+          SizedBox(
+            width: 116,
+            child: header
+                ? Text(
+                    '${s('colRegion')} / ${s('colRoutes')}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: head,
+                  )
+                : Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [c[3], c[4]],
+                  ),
+          )
+        else if (!stacked) ...[
+          SizedBox(width: s.zh ? 68 : 104, child: c[3]),
+          SizedBox(width: 150, child: c[4]),
+        ],
+        SizedBox(
+          width: 84 * scale,
+          child: Align(alignment: Alignment.centerRight, child: c[5]),
+        ),
+      ],
+    );
     return CardBox(
       child: Column(
         children: [
           Container(
             height: Tokens.tableHeaderHeight,
-            padding: const EdgeInsets.symmetric(horizontal: 16),
+            padding: padding,
             decoration: BoxDecoration(
               color: t.sunk,
               border: Border(bottom: BorderSide(color: t.hair)),
             ),
-            child: _cells([
+            child: cells([
               const SizedBox(),
               Text('${s('colName')} · ${nodes.length}', style: head),
               Text(s('colTier'), style: head),
               Text(s('colRegion'), style: head),
               Text(s('colRoutes'), style: head),
               Text(s('colLatency'), style: head),
-            ]),
+            ], header: true),
           ),
           Expanded(
             child: ListView.builder(
               itemCount: nodes.length,
-              itemExtent: Tokens.tableRowHeight,
+              itemExtent: (stacked ? 56 : Tokens.tableRowHeight) * scale,
               itemBuilder: (context, index) {
                 final node = nodes[index];
                 final isCurrent = node.id == current;
@@ -328,7 +379,7 @@ class _Table extends StatelessWidget {
                   builder: (context, hovered) => AnimatedContainer(
                     duration: Tokens.motion(context, Tokens.motionFast),
                     curve: Tokens.motionFastCurve,
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    padding: padding,
                     decoration: BoxDecoration(
                       color: isSelected
                           ? t.accentSoft
@@ -342,7 +393,7 @@ class _Table extends StatelessWidget {
                             : BorderSide.none,
                       ),
                     ),
-                    child: _cells([
+                    child: cells([
                       AnimatedOpacity(
                         opacity: isCurrent ? 1 : 0,
                         duration: Tokens.motion(context, Tokens.motionBase),
@@ -360,10 +411,7 @@ class _Table extends StatelessWidget {
                           Flag(countryCode: node.exitCountryCode),
                           const SizedBox(width: 10),
                           Flexible(
-                            child: NodeIdentity(
-                              node: node,
-                              strong: isCurrent,
-                            ),
+                            child: NodeIdentity(node: node, strong: isCurrent),
                           ),
                         ],
                       ),
@@ -380,10 +428,7 @@ class _Table extends StatelessWidget {
                         overflow: TextOverflow.ellipsis,
                         style: t.monoText(12, color: t.t2),
                       ),
-                      _NodeLatencyCell(
-                        latency: app.latency,
-                        nodeId: node.id,
-                      ),
+                      _NodeLatencyCell(latency: app.latency, nodeId: node.id),
                     ]),
                   ),
                 );
