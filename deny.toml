@@ -11,6 +11,10 @@ ignore = [
   # ppvpn-core and log4rs (ppvpn-service); sail v0.25.0 no longer depends on
   # `chrono`. Remove once the workspace crates and log4rs path replace `chrono`.
   { id = "RUSTSEC-2026-0543", reason = "chrono, through ppvpn-core and log4rs; remove after workspace chrono migration (#644)" },
+  # Linux-only CLI keyring client (`ppvpn-cli -> secret-service` on the user's
+  # session bus, never a long-lived D-Bus daemon); `zbus >= 6.9.0` requires
+  # `libc >= 0.2.191`, which removed XNU symbols still used by `sail` on iOS.
+  { id = "RUSTSEC-2026-0724", reason = "zbus via Linux ppvpn-cli secret-service client; upgrade once sail builds with libc >= 0.2.191 on iOS (#1086)" },
 ]
 
 [sources]
