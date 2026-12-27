@@ -379,3 +379,67 @@ jq -r --argjson limit "$limit" ".[:\\$limit] | ($query)" releases.json
   assert.equal(readFileSync(join(directory, "tags"), "utf8"), "v1.0.0\n");
   assert.notEqual(select(releases.slice(0, 1), true).status, 0);
 });
+
+test("testflight channel parses version and optional build and runs only ios-testflight after approval", t => {
+  const directory = mkdtempSync(join(tmpdir(), "testflight-channel-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const script = jobs.prepare.steps.find(step => step.id === "resolve").run;
+  for (const [input, wantVersion, wantBuild] of [
+    ["0.8.6", "0.8.6", ""],
+    ["v0.8.6+570", "0.8.6", "570"],
+    ["1.2.3+1", "1.2.3", "1"],
+    ["0.8.6+0", null, null],
+    ["0.8.6+0570", null, null],
+    ["0.8.6+abc", null, null],
+    ["", null, null],
+  ]) {
+    const output = join(directory, "output");
+    rmSync(output, { force: true });
+    const result = spawnSync("bash", ["-e", "-c", script], {
+      cwd: directory, encoding: "utf8",
+      env: {
+        PATH: process.env.PATH, EVENT: "workflow_dispatch", CHANNEL: "testflight", VERSION: input,
+        REHEARSAL: "false", REF_TYPE: "branch", REF_NAME: "main",
+        BUILD_OFFSET: "5", RUN_NUMBER: "10", GITHUB_OUTPUT: output,
+        GITHUB_STEP_SUMMARY: join(directory, "summary"),
+      },
+    });
+    if (result.error) throw result.error;
+    if (wantVersion === null) {
+      assert.equal(result.status, 1, input);
+    } else {
+      assert.equal(result.status, 0, result.stderr);
+      const text = readFileSync(output, "utf8");
+      assert.equal(text.match(/^version=(.*)$/m)?.[1], wantVersion);
+      assert.equal(text.match(/^target_build=(.*)$/m)?.[1], wantBuild);
+      assert.equal(text.match(/^package=(.*)$/m)?.[1], "false");
+      assert.equal(text.match(/^publish=(.*)$/m)?.[1], "false");
+    }
+  }
+
+  const tfCtx = {
+    github: { event_name: "workflow_dispatch" },
+    inputs: { channel: "testflight", rehearsal: false },
+    vars: { ANDROID_APK_SIGNER_SHA256: "ab".repeat(32) },
+    needs: {
+      prepare: { result: "success", outputs: { channel: "", publish: "false", package: "false" } },
+      approve: { result: "success" },
+      windows: { result: "skipped" },
+      macos: { result: "skipped" },
+      "cli-linux": { result: "skipped" },
+      "cli-macos": { result: "skipped" },
+      "android-apk": { result: "skipped" },
+      "release-files": { result: "skipped" },
+      publish: { result: "skipped" },
+      site: { result: "skipped" },
+    },
+  };
+  assert.equal(enabled("approve", tfCtx), true);
+  assert.equal(enabled("ios-testflight", tfCtx), true);
+  for (const skippedJob of ["windows-app", "macos-app", "ios", "android", "android-apk", "cli-linux", "cli-macos", "release-files", "site"]) {
+    assert.equal(runsInActions(skippedJob, tfCtx), false, `${skippedJob} must not run on channel=testflight`);
+  }
+  const unapproved = structuredClone(tfCtx);
+  unapproved.needs.approve.result = "failure";
+  assert.equal(enabled("ios-testflight", unapproved), false);
+});
