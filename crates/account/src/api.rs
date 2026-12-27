@@ -253,6 +253,12 @@ const COMPILED_DEFAULT_API_BASE: Option<&str> = match option_env!("PPVPN_API_BAS
     _ => None,
 };
 
+const COMPILED_DEFAULT_TELEMETRY_BASE: Option<&str> =
+    match option_env!("PPVPN_TELEMETRY_BASE_DEFAULT") {
+        Some(base) if !base.is_empty() => Some(base),
+        _ => None,
+    };
+
 fn compile_target_os() -> &'static str {
     if cfg!(target_os = "macos") {
         "macos"
@@ -293,9 +299,27 @@ fn same_http_origin(a: &str, b: &str) -> bool {
         && ua.port_or_known_default() == ub.port_or_known_default()
 }
 
+fn configured_telemetry_override() -> Option<String> {
+    if let Ok(raw) = std::env::var("PPVPN_TELEMETRY_BASE") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    COMPILED_DEFAULT_TELEMETRY_BASE
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn is_dev_api_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    lower.starts_with("dev.") || lower.contains("-dev.")
+}
+
 /// Resolves the default write-only telemetry base for `api_base`:
 /// `Some(PRODUCTION_TELEMETRY_BASE)` when `api_base` matches `compiled_default`
-/// on a non-loopback HTTPS origin, else `None` (falling back to `api_base`).
+/// on a non-loopback, non-dev HTTPS origin, else `None` (falling back to `api_base`).
 pub fn resolve_default_telemetry_base(
     api_base: &str,
     compiled_default: Option<&str>,
@@ -308,7 +332,11 @@ pub fn resolve_default_telemetry_base(
         return None;
     }
     let parsed = Url::parse(api_base.trim()).ok()?;
-    if parsed.scheme() != "https" || !same_http_origin(api_base, default_base) {
+    let host = parsed.host_str()?;
+    if parsed.scheme() != "https"
+        || is_dev_api_host(host)
+        || !same_http_origin(api_base, default_base)
+    {
         return None;
     }
     Some(PRODUCTION_TELEMETRY_BASE.to_string())
@@ -364,7 +392,8 @@ impl ApiConfig {
     pub fn desktop(base: &str, accept_language: Option<String>, trust_local_backend: bool) -> Self {
         Self {
             base: base.to_string(),
-            telemetry_base: resolve_default_telemetry_base(base, COMPILED_DEFAULT_API_BASE),
+            telemetry_base: configured_telemetry_override()
+                .or_else(|| resolve_default_telemetry_base(base, COMPILED_DEFAULT_API_BASE)),
             header_audience: Some(DESKTOP_AUDIENCE.to_string()),
             token_audience: DESKTOP_AUDIENCE.to_string(),
             accept_language,
@@ -379,7 +408,8 @@ impl ApiConfig {
     pub fn cli(base: &str, accept_language: Option<String>, trust_local_backend: bool) -> Self {
         Self {
             base: base.to_string(),
-            telemetry_base: resolve_default_telemetry_base(base, COMPILED_DEFAULT_API_BASE),
+            telemetry_base: configured_telemetry_override()
+                .or_else(|| resolve_default_telemetry_base(base, COMPILED_DEFAULT_API_BASE)),
             header_audience: None,
             token_audience: CLI_AUDIENCE.to_string(),
             accept_language,
@@ -1594,6 +1624,13 @@ mod tests {
             resolve_default_telemetry_base(
                 "http://127.0.0.1:18080",
                 Some("http://127.0.0.1:18080")
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_default_telemetry_base(
+                "https://dev.example.test",
+                Some("https://dev.example.test")
             ),
             None
         );
