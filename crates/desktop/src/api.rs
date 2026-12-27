@@ -15,6 +15,7 @@ use crate::{Account, Node, ProfileSummary, Replica, Team};
 
 /// The API client for `base`, honouring the local-backend test switch
 /// ([`crate::testmode`]) and sending the system language.
+#[cfg(test)]
 pub(crate) fn client_api(base: &str) -> Api {
     client_api_with_test_mode(base, crate::testmode::env_enabled())
 }
@@ -32,6 +33,7 @@ pub(crate) fn client_api_for_config(config: &crate::ClientConfig) -> Api {
 }
 
 /// [`client_api`] with the test switch given explicitly.
+#[cfg(test)]
 pub(crate) fn client_api_with_test_mode(base: &str, test_switch: bool) -> Api {
     Api::new(ApiConfig::desktop(
         base,
