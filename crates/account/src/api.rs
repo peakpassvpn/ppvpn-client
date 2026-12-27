@@ -287,10 +287,9 @@ fn same_http_origin(a: &str, b: &str) -> bool {
         return false;
     };
     ua.scheme().eq_ignore_ascii_case(ub.scheme())
-        && ua.host_str().is_some_and(|ha| {
-            ub.host_str()
-                .is_some_and(|hb| ha.eq_ignore_ascii_case(hb))
-        })
+        && ua
+            .host_str()
+            .is_some_and(|ha| ub.host_str().is_some_and(|hb| ha.eq_ignore_ascii_case(hb)))
         && ua.port_or_known_default() == ub.port_or_known_default()
 }
 
@@ -2079,8 +2078,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn route_reports_routes_to_dedicated_telemetry_origin_while_control_plane_keeps_api_base(
-    ) {
+    async fn route_reports_routes_to_dedicated_telemetry_origin_while_control_plane_keeps_api_base()
+    {
         let (control_base, control_server) = serve_once(
             "200 OK",
             "",
