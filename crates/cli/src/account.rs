@@ -17,12 +17,19 @@ use crate::error::{CliError, Exit, Result};
 pub const TOKEN_AUDIENCE: &str = ppvpn_account::api::CLI_AUDIENCE;
 
 pub fn auth(config: &BuildConfig, env: &Env, store: Arc<dyn CredentialStore>) -> Auth {
-    let api = Api::new(ApiConfig::cli(
-        &config.api_base,
-        locale(env),
-        // Only a dev build may talk to a local mock backend.
-        config.profile == Profile::Dev,
-    ));
+    let api = Api::new(
+        ApiConfig::cli(
+            &config.api_base,
+            locale(env),
+            // Only a dev build may talk to a local mock backend.
+            config.profile == Profile::Dev,
+        )
+        .with_client_identity(
+            crate::buildinfo::version(),
+            &ppvpn_account::api::default_client_platform(),
+            "cli",
+        ),
+    );
     // The page's production host is the API's own; a dev build's page is
     // trusted because it is on the configured API base.
     Auth::new(Arc::new(api), store, AuthConfig::production())

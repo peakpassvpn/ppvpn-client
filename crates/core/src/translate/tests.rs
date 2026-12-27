@@ -468,17 +468,18 @@ fn tun_rules_lead_then_ingress_bypass_then_profile() {
     assert_eq!(rules[6]["outbound"], "direct");
     // Every ingress, primary and backup, by domain and by IP.
     assert_eq!(
-        rules[7..12].to_vec(),
+        rules[7..13].to_vec(),
         vec![
             json!({"domain": ["tyo-01.edge.example.com"], "action": "route", "outbound": "direct"}),
             json!({"ip_cidr": ["8.8.8.8"], "action": "route", "outbound": "direct"}),
             json!({"domain": ["tyo-01-relay.edge.example.com"], "action": "route", "outbound": "direct"}),
             json!({"domain": ["sjc-01.edge.example.com"], "action": "route", "outbound": "direct"}),
             json!({"ip_cidr": ["1.1.1.1"], "action": "route", "outbound": "direct"}),
+            json!({"domain": ["telemetry.peakpassvpn.com"], "action": "route", "outbound": "direct"}),
         ]
     );
     // The profile's bypass-private rule follows.
-    assert_eq!(rules[12]["ip_cidr"], json!(PRIVATE_PREFIXES));
+    assert_eq!(rules[13]["ip_cidr"], json!(PRIVATE_PREFIXES));
     assert_eq!(config["route"]["auto_detect_interface"], true);
     assert_eq!(
         config["route"]["default_domain_resolver"],
@@ -601,10 +602,11 @@ fn dns_mirrors_domain_rules_in_order() {
     assert_eq!(
         dns["rules"].as_array().unwrap().clone(),
         vec![
-            // The ingress bypass.
+            // The ingress and telemetry bypass.
             local("a1.edge.example.com"),
             local("a2.edge.example.com"),
             local("b1.edge.example.com"),
+            local("telemetry.peakpassvpn.com"),
             json!({"domain": ["blocked.example"], "domain_suffix": [".blocked.example"], "action": "reject"}),
             // The D4 reject before it is not mirrored: the name resolves.
             json!({"domain": ["video.example"], "domain_suffix": [".video.example"], "action": "route", "server": "dns-remote"}),
@@ -1349,5 +1351,48 @@ fn ingress_order_reorders_fallback_group_appends_unlisted_and_keeps_manual_pin_p
     assert_eq!(
         outbound(&pinned_cfg, &tag_node1)["default"],
         json!(tag_9001)
+    );
+}
+
+#[test]
+fn tun_bypass_hosts_route_control_and_telemetry_domains_direct_in_global_mode() {
+    let mut options = tun_options();
+    options.mode = RoutingMode::Global;
+    options.bypass_hosts = vec![
+        "api.example.com:8443".into(),
+        "telemetry.peakpassvpn.com".into(),
+        "127.0.0.1:8080".into(),
+        "localhost:80".into(),
+    ];
+    let translated = translate(&contract(), &options).unwrap();
+    check(&translated.json).unwrap();
+    let cfg = value(&translated);
+    let route_rules = cfg["route"]["rules"].as_array().unwrap();
+    let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
+
+    for domain in ["api.example.com", "telemetry.peakpassvpn.com"] {
+        assert!(
+            route_rules.iter().any(|r| {
+                r.get("inbound").is_none()
+                    && r["domain"] == json!([domain])
+                    && r["action"] == "route"
+                    && r["outbound"] == DIRECT_TAG
+            }),
+            "missing direct TUN route rule for {domain}"
+        );
+        assert!(
+            dns_rules.iter().any(|r| {
+                r["domain"] == json!([domain])
+                    && r["action"] == "route"
+                    && r["server"] == tun::DNS_LOCAL_TAG
+            }),
+            "missing dns-local mirror rule for {domain}"
+        );
+    }
+    assert!(
+        !route_rules
+            .iter()
+            .any(|r| r["ip_cidr"] == json!(["127.0.0.1"])),
+        "loopback authority must not emit extra ip_cidr bypass"
     );
 }

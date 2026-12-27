@@ -8,17 +8,59 @@
 //! compatible mode) takes effect without a restart. A loopback destination
 //! never goes through a proxy.
 
+use std::sync::{Arc, Mutex};
+
 use hyper_util::client::proxy::matcher::Matcher;
 use reqwest::Url;
 
-/// The proxy the OS settings name for `url`, if any.
-pub(crate) fn for_url(url: &Url) -> Option<Url> {
+/// Shared cell holding the client's own loopback system-proxy endpoint
+/// (`(host, port)`), when compatible mode is active. Outbound API requests
+/// never route through our own proxy listener to avoid circular loops.
+#[derive(Clone, Default)]
+pub(crate) struct SelfProxyEndpoint(Arc<Mutex<Option<(String, u16)>>>);
+
+impl SelfProxyEndpoint {
+    pub(crate) fn set(&self, endpoint: Option<(String, u16)>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = endpoint;
+    }
+
+    pub(crate) fn matches(&self, proxy: &Url) -> bool {
+        let Some((ref own_host, own_port)) = *self.0.lock().unwrap_or_else(|e| e.into_inner())
+        else {
+            return false;
+        };
+        if proxy.port_or_known_default() != Some(own_port) {
+            return false;
+        }
+        let Some(proxy_host) = proxy.host_str() else {
+            return false;
+        };
+        let proxy_host = proxy_host.trim_start_matches('[').trim_end_matches(']');
+        let own_host = own_host.trim_start_matches('[').trim_end_matches(']');
+        proxy_host.eq_ignore_ascii_case(own_host)
+            || (is_loopback_host(proxy_host) && is_loopback_host(own_host))
+    }
+}
+
+/// The proxy the OS settings name for `url`, excluding `self_proxy` when set.
+pub(crate) fn for_url_excluding(url: &Url, self_proxy: Option<&SelfProxyEndpoint>) -> Option<Url> {
     if is_loopback(url) {
         return None;
     }
     let uri: http::Uri = url.as_str().parse().ok()?;
     let intercept = matcher().intercept(&uri)?;
-    Url::parse(&intercept.uri().to_string()).ok()
+    let proxy = Url::parse(&intercept.uri().to_string()).ok()?;
+    if self_proxy.is_some_and(|own| own.matches(&proxy)) {
+        return None;
+    }
+    Some(proxy)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 fn is_loopback(url: &Url) -> bool {
@@ -26,10 +68,7 @@ fn is_loopback(url: &Url) -> bool {
         return true;
     };
     let host = host.trim_start_matches('[').trim_end_matches(']');
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
+    is_loopback_host(host)
 }
 
 #[cfg(not(windows))]
@@ -165,7 +204,24 @@ mod tests {
             "https://localhost/x",
             "http://[::1]:9/",
         ] {
-            assert_eq!(for_url(&Url::parse(base).unwrap()), None, "{base}");
+            assert_eq!(
+                for_url_excluding(&Url::parse(base).unwrap(), None),
+                None,
+                "{base}"
+            );
         }
+    }
+
+    #[test]
+    fn self_proxy_endpoint_matches_equivalent_loopback_hosts() {
+        let own = SelfProxyEndpoint::default();
+        own.set(Some(("127.0.0.1".into(), 7891)));
+        assert!(own.matches(&Url::parse("http://127.0.0.1:7891").unwrap()));
+        assert!(own.matches(&Url::parse("http://localhost:7891").unwrap()));
+        assert!(own.matches(&Url::parse("http://[::1]:7891").unwrap()));
+        assert!(!own.matches(&Url::parse("http://127.0.0.1:7890").unwrap()));
+        assert!(!own.matches(&Url::parse("http://10.0.0.2:7891").unwrap()));
+        own.set(None);
+        assert!(!own.matches(&Url::parse("http://127.0.0.1:7891").unwrap()));
     }
 }

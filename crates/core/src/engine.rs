@@ -711,6 +711,7 @@ impl Inner {
             .into(),
             tun: self.tun_options(),
             rule_sets: self.rule_set_files(),
+            bypass_hosts: self.rule_set_hosts(),
             ..translate::Options::default()
         }
     }

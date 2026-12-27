@@ -169,6 +169,9 @@ pub(crate) struct Options {
     pub system_proxy_port: Option<u16>,
     /// Rule set id → its local copy; a rule set without one is unavailable.
     pub rule_sets: HashMap<String, RuleSetFile>,
+    /// Control-plane and write-only telemetry authorities (`host` or `host:port`)
+    /// that must always route direct past the TUN (#1083).
+    pub bypass_hosts: Vec<String>,
     pub health_check: HealthCheck,
     /// Enhanced mode.
     pub tun: Option<Tun>,
@@ -295,7 +298,7 @@ pub(crate) fn translate(profile: &Profile, options: &Options) -> Result<Translat
     b.outbounds.extend(node_outbounds);
 
     if let Some(tun) = &options.tun {
-        b.tun_rules(profile, tun);
+        b.tun_rules(profile, tun, &options.bypass_hosts);
         b.label_rules("tun");
     }
     if let Some(local_proxy) = &options.local_proxy {

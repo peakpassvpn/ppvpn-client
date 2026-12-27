@@ -194,6 +194,14 @@ class TunnelService : VpnService() {
         val settings = JSONObject(TunnelHost.settings() ?: return error("no tun settings"))
         val socket = socketFile()
         val builder = Builder().setSession(SESSION).setMtu(settings.getInt("mtu"))
+        try {
+            // Exclude our own app UID so control-plane and write-only telemetry
+            // requests from the UI process always exit over the physical network
+            // and never loop into our own VPN tunnel (#1083).
+            builder.addDisallowedApplication(packageName)
+        } catch (e: android.content.pm.PackageManager.NameNotFoundException) {
+            Log.w(TAG, "addDisallowedApplication($packageName): $e")
+        }
         cidr(settings.getString("ipv4_address")).let { (address, prefix) -> builder.addAddress(address, prefix) }
         for (route in settings.getJSONArray("ipv4_routes").strings()) {
             cidr(route).let { (address, prefix) -> builder.addRoute(address, prefix) }
