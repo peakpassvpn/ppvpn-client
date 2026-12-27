@@ -334,6 +334,17 @@ private let updateLog = Logger(subsystem: "PPVPN.UpdateQA", category: "updates")
         }
       }
       if launchActivationSettled,otherReentryConfirmed,ready == "full",snapshot.isFullscreen == true,NSWorkspace.shared.frontmostApplication?.processIdentifier == other?.processIdentifier {
+        if let firstApp {
+          // Sub-10ms observer reads can run before AppKit flushes the newly
+          // ordered deferred main window to CGWindowListCopyWindowInfo; capture
+          // its settled server ID once before enforcing strict identity equality.
+          let settledWindows=clientWindowIDs(firstApp.processIdentifier)
+          guard !settledWindows.isEmpty,
+            originalClientWindows.isSubset(of:settledWindows),
+            settledWindows.count <= preRecoveryClientWindows.count + 1
+          else { finish(1,"FAIL original native window identity lost while settling launch activation") }
+          originalClientWindows=settledWindows
+        }
         phase="second-fullscreen";phaseAt=Date()
         log("PASS actual other-app fullscreen reentered after workspace request; activation consumption evidence=\(transitionClientWasActive ? "client was active" : "unproven, not asserted pending")")
       } else if elapsed > 5 {

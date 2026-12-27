@@ -129,6 +129,8 @@ Future<void> main() async {
   final installing = samplePage == null && await Updates.installingNow();
   final updateRelaunch =
       samplePage == null && await Updates.takeUpdateRelaunch();
+  final nativeMacUpdateRelaunch =
+      Platform.isMacOS && updateRelaunch && !installing && !background;
   final deferUpdateWindow =
       _updateWindowWasDeferred ||
       ((installing || updateRelaunch) && await Updates.promptDeferred());
@@ -142,6 +144,7 @@ Future<void> main() async {
   await _readyWindow(
     startHidden,
     updateNotice: installing || updateRelaunch || _updateWindowWasDeferred,
+    nativeMacUpdateRelaunch: nativeMacUpdateRelaunch,
   );
   await windowManager.setPreventClose(true);
   windowManager.addListener(visibility);
@@ -238,7 +241,12 @@ Future<void> main() async {
   windowManager.addListener(_HideOnClose(onHide: visibility.setWindowHidden));
   runApp(PrototypeApp(app: app, tray: shown));
   if ((deferUpdateWindow || _updateWindowWasDeferred) && !background) {
-    unawaited(_showDeferredUpdateWindow(onShown: visibility.setWindowShown));
+    unawaited(
+      _showDeferredUpdateWindow(
+        nativeMacUpdateRelaunch: nativeMacUpdateRelaunch,
+        onShown: visibility.setWindowShown,
+      ),
+    );
   }
   if (samplePage == null) {
     if (Platform.isMacOS) {
@@ -294,10 +302,21 @@ Future<void>? _window;
 
 /// The window, on screen or (a launch into the tray) hidden; set up once,
 /// by the launch's install or after the client starts.
-Future<void> _readyWindow(bool background, {bool updateNotice = false}) =>
-    _window ??= _setUpWindow(background, updateNotice: updateNotice);
+Future<void> _readyWindow(
+  bool background, {
+  bool updateNotice = false,
+  bool nativeMacUpdateRelaunch = false,
+}) => _window ??= _setUpWindow(
+  background,
+  updateNotice: updateNotice,
+  nativeMacUpdateRelaunch: nativeMacUpdateRelaunch,
+);
 
-Future<void> _setUpWindow(bool background, {required bool updateNotice}) async {
+Future<void> _setUpWindow(
+  bool background, {
+  required bool updateNotice,
+  bool nativeMacUpdateRelaunch = false,
+}) async {
   await windowManager.ensureInitialized();
   await windowManager.waitUntilReadyToShow(
     const WindowOptions(
@@ -309,6 +328,12 @@ Future<void> _setUpWindow(bool background, {required bool updateNotice}) async {
       titleBarStyle: TitleBarStyle.hidden,
     ),
     () async {
+      if (nativeMacUpdateRelaunch) {
+        // MainFlutterWindow.swift owns native first-order deferral and its
+        // single workspace activation on macOS update relaunches.
+        if (!await windowManager.isVisible()) _updateWindowWasDeferred = true;
+        return;
+      }
       // The runners leave the window hidden (ci-build.sh); macOS shows its
       // own at launch.
       if (background || (updateNotice && await Updates.promptDeferred())) {
@@ -346,10 +371,23 @@ Future<bool> _installAtLaunch(bool background) async {
 
 /// Only for an update-origin relaunch whose initial window was deferred.
 /// Ordinary user opens continue through the existing activation handlers.
-Future<void> _showDeferredUpdateWindow({void Function()? onShown}) async {
+Future<void> _showDeferredUpdateWindow({
+  bool nativeMacUpdateRelaunch = false,
+  void Function()? onShown,
+}) async {
+  if (nativeMacUpdateRelaunch) {
+    while (!await windowManager.isVisible()) {
+      await Future<void>.delayed(const Duration(seconds: 1));
+    }
+    onShown?.call();
+    return;
+  }
   while (await Updates.promptDeferred()) {
     await Future<void>.delayed(const Duration(seconds: 1));
-    if (await windowManager.isVisible()) return;
+    if (await windowManager.isVisible()) {
+      onShown?.call();
+      return;
+    }
   }
   if (!await windowManager.isVisible() && !await Updates.promptDeferred()) {
     await windowManager.show(inactive: true);
