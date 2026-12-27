@@ -981,10 +981,8 @@ impl Client {
         if config.platform == "macos" {
             device::remove_agent_files(&config.data_dir);
         }
-        let auth = auth::client_auth(
-            Arc::new(api::client_api(&config.api_base)),
-            platform.clone(),
-        );
+        let api_client = Arc::new(api::client_api_for_config(&config));
+        let auth = auth::client_auth(api_client, platform.clone());
         let snapshot = ClientSnapshot {
             selected_node_id: session::load_selection(&config.data_dir),
             // Phones have one mode, the system VPN, folded as enhanced.

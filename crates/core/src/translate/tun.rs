@@ -103,6 +103,9 @@ pub(crate) const IPROUTE2_TABLE_INDEX: u32 = 2091;
 pub(crate) const IPROUTE2_DNS_TABLE_INDEX: u32 = 2092;
 pub(crate) const IPROUTE2_RULE_INDEX: u32 = 9091;
 
+/// Dedicated write-only telemetry domain bypassed directly past the TUN (#1083).
+const PRODUCTION_TELEMETRY_DOMAIN: &str = "telemetry.peakpassvpn.com";
+
 /// The TUN inbound and its DNS.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Tun {
@@ -329,7 +332,7 @@ impl Builder {
     /// reverse-mapped), and direct resolves names to IPv4 only. IPv4,
     /// private, ULA and link-local destinations, and addresses whose name is
     /// unknown, go out unchanged.
-    pub(super) fn tun_rules(&mut self, profile: &Profile, tun: &Tun) {
+    pub(super) fn tun_rules(&mut self, profile: &Profile, tun: &Tun, bypass_hosts: &[String]) {
         self.rules.extend([
             json!({ "inbound": [TUN_INBOUND_TAG], "action": "sniff" }),
             json!({ "inbound": [TUN_INBOUND_TAG], "action": "route-options", "override_destination": true }),
@@ -372,8 +375,10 @@ impl Builder {
             "action": "route",
             "outbound": DIRECT_TAG,
         }));
-        // Every ingress (primary and backups) bypasses the tunnel, or failing
-        // over to a backup would route its handshake back into the TUN.
+        // Every ingress (primary and backups) and every configured control-plane
+        // or write-only telemetry authority bypasses the tunnel (#1083), so
+        // neither failover handshakes nor control/telemetry requests ever loop
+        // back into our own TUN.
         let (mut domains, mut ips) = (HashSet::new(), HashSet::new());
         for ingress in profile.nodes.iter().flat_map(|n| &n.ingresses) {
             if let Some(domain) = normalize_domain(&ingress.endpoint.domain) {
@@ -386,6 +391,27 @@ impl Builder {
             if let Some(ip) = ingress_ip(&ingress.endpoint.ip) {
                 if ips.insert(ip) {
                     self.rules.push(json!({ "ip_cidr": [ip.to_string()], "action": "route", "outbound": DIRECT_TAG }));
+                }
+            }
+        }
+        for raw_authority in bypass_hosts
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(PRODUCTION_TELEMETRY_DOMAIN))
+        {
+            let host = authority_host(raw_authority);
+            if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
+                continue;
+            }
+            if let Some(ip) = ingress_ip(host) {
+                if !ip.is_loopback() && ips.insert(ip) {
+                    self.rules.push(json!({ "ip_cidr": [ip.to_string()], "action": "route", "outbound": DIRECT_TAG }));
+                }
+            } else if let Some(domain) = normalize_domain(host) {
+                if domains.insert(domain.clone()) {
+                    self.rules.push(
+                        json!({ "domain": [domain], "action": "route", "outbound": DIRECT_TAG }),
+                    );
                 }
             }
         }
@@ -568,6 +594,17 @@ impl Builder {
             out.push(Value::Object(dns));
         }
         out
+    }
+}
+
+fn authority_host(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or("");
+    }
+    match trimmed.matches(':').count() {
+        1 => trimmed.split_once(':').map_or(trimmed, |(h, _)| h),
+        _ => trimmed,
     }
 }
 

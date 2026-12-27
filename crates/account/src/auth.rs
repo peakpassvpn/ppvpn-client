@@ -1363,9 +1363,13 @@ mod tests {
     fn api_with(base: &str, trust_local_backend: bool) -> Api {
         Api::new(api::ApiConfig {
             base: base.into(),
+            telemetry_base: None,
             header_audience: Some("app".into()),
             token_audience: "app".into(),
             accept_language: None,
+            client_version: "0.8.7".into(),
+            client_platform: api::default_client_platform(),
+            client_kind: "test".into(),
             trust_local_backend,
         })
     }
@@ -1963,9 +1967,13 @@ mod tests {
     fn auth_with_audiences(base: &str, header: Option<&str>, token: &str) -> Auth {
         let api = Api::new(api::ApiConfig {
             base: base.into(),
+            telemetry_base: None,
             header_audience: header.map(str::to_string),
             token_audience: token.into(),
             accept_language: None,
+            client_version: "0.8.7".into(),
+            client_platform: api::default_client_platform(),
+            client_kind: "test".into(),
             trust_local_backend: true,
         });
         Auth::new(Arc::new(api), Arc::new(MemoryStore::default()), config())
@@ -2038,9 +2046,13 @@ mod tests {
         ));
         let api = Api::new(api::ApiConfig {
             base: "https://api.example.com".into(),
+            telemetry_base: None,
             header_audience: None,
             token_audience: "cli".into(),
             accept_language: None,
+            client_version: "0.8.7".into(),
+            client_platform: api::default_client_platform(),
+            client_kind: "cli".into(),
             trust_local_backend: false,
         });
         assert_eq!(api.token_audience(), "cli");

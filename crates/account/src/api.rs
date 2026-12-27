@@ -244,6 +244,77 @@ struct ApiProblem {
 // Client
 // ---------------------------------------------------------------------------
 
+/// Dedicated write-only telemetry origin used for `POST /api/v1/teams/{team_id}/route-reports`
+/// when running against the compiled-in default production API origin (#1083).
+pub const PRODUCTION_TELEMETRY_BASE: &str = "https://telemetry.peakpassvpn.com";
+
+const COMPILED_DEFAULT_API_BASE: Option<&str> = match option_env!("PPVPN_API_BASE_DEFAULT") {
+    Some(base) if !base.is_empty() => Some(base),
+    _ => None,
+};
+
+fn compile_target_os() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "ios") {
+        "ios"
+    } else if cfg!(target_os = "android") {
+        "android"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else {
+        std::env::consts::OS
+    }
+}
+
+/// Default `<os>/<arch>` platform identifier matching device authorization.
+pub fn default_client_platform() -> String {
+    format!("{}/{}", compile_target_os(), std::env::consts::ARCH)
+}
+
+/// Default client version (`PPVPN_VERSION` when built by CI/release, else crate version).
+pub fn default_client_version() -> &'static str {
+    match option_env!("PPVPN_VERSION") {
+        Some(v) if !v.trim().is_empty() => v.trim(),
+        _ => env!("CARGO_PKG_VERSION"),
+    }
+}
+
+fn same_http_origin(a: &str, b: &str) -> bool {
+    let (Ok(ua), Ok(ub)) = (Url::parse(a.trim()), Url::parse(b.trim())) else {
+        return false;
+    };
+    ua.scheme().eq_ignore_ascii_case(ub.scheme())
+        && ua.host_str().is_some_and(|ha| {
+            ub.host_str()
+                .is_some_and(|hb| ha.eq_ignore_ascii_case(hb))
+        })
+        && ua.port_or_known_default() == ub.port_or_known_default()
+}
+
+/// Resolves the default write-only telemetry base for `api_base`:
+/// `Some(PRODUCTION_TELEMETRY_BASE)` when `api_base` matches `compiled_default`
+/// on a non-loopback HTTPS origin, else `None` (falling back to `api_base`).
+pub fn resolve_default_telemetry_base(
+    api_base: &str,
+    compiled_default: Option<&str>,
+) -> Option<String> {
+    if is_loopback_base(api_base) {
+        return None;
+    }
+    let default_base = compiled_default?.trim();
+    if default_base.is_empty() || is_loopback_base(default_base) {
+        return None;
+    }
+    let parsed = Url::parse(api_base.trim()).ok()?;
+    if parsed.scheme() != "https" || !same_http_origin(api_base, default_base) {
+        return None;
+    }
+    Some(PRODUCTION_TELEMETRY_BASE.to_string())
+}
+
 /// What a host configures an [`Api`] with.
 #[derive(Clone, Debug)]
 pub struct ApiConfig {
@@ -251,6 +322,9 @@ pub struct ApiConfig {
     /// kept). HTTPS only, except loopback hosts in debug builds or with
     /// `trust_local_backend`.
     pub base: String,
+    /// Optional dedicated write-only telemetry origin for `route-reports`.
+    /// When `None`, `route-reports` falls back to `base`.
+    pub telemetry_base: Option<String>,
     /// Product audience sent as `X-Product-Aud` on device-authorization
     /// calls. `None` sends no header: the backend then runs its CLI device
     /// authorization, which is the only way to obtain a `cli` token (it
@@ -262,6 +336,14 @@ pub struct ApiConfig {
     /// `Accept-Language` value (e.g. `zh-CN`): the backend localises display
     /// names by it. `None` sends no header.
     pub accept_language: Option<String>,
+    /// Semantic client version sent in `X-Client-Version` and `User-Agent`
+    /// (e.g. `0.8.7`).
+    pub client_version: String,
+    /// Client platform `<os>/<arch>` sent in `X-Client-Platform` and
+    /// `User-Agent` (e.g. `macos/aarch64`).
+    pub client_platform: String,
+    /// Client runtime kind included in `User-Agent` (e.g. `flutter` or `cli`).
+    pub client_kind: String,
     /// Test relaxations for a local mock backend: plain `http` and
     /// self-signed TLS, the backend's own `http` verification page, short
     /// device codes. Applied only when `base` is a loopback host.
@@ -278,14 +360,18 @@ pub const DESKTOP_AUDIENCE: &str = "ppvpn";
 pub const CLI_AUDIENCE: &str = "cli";
 
 impl ApiConfig {
-    /// The desktop apps: product header and token audience
+    /// The Flutter desktop & mobile apps: product header and token audience
     /// [`DESKTOP_AUDIENCE`].
     pub fn desktop(base: &str, accept_language: Option<String>, trust_local_backend: bool) -> Self {
         Self {
             base: base.to_string(),
+            telemetry_base: resolve_default_telemetry_base(base, COMPILED_DEFAULT_API_BASE),
             header_audience: Some(DESKTOP_AUDIENCE.to_string()),
             token_audience: DESKTOP_AUDIENCE.to_string(),
             accept_language,
+            client_version: default_client_version().to_string(),
+            client_platform: default_client_platform(),
+            client_kind: "flutter".to_string(),
             trust_local_backend,
         }
     }
@@ -294,38 +380,112 @@ impl ApiConfig {
     pub fn cli(base: &str, accept_language: Option<String>, trust_local_backend: bool) -> Self {
         Self {
             base: base.to_string(),
+            telemetry_base: resolve_default_telemetry_base(base, COMPILED_DEFAULT_API_BASE),
             header_audience: None,
             token_audience: CLI_AUDIENCE.to_string(),
             accept_language,
+            client_version: default_client_version().to_string(),
+            client_platform: default_client_platform(),
+            client_kind: "cli".to_string(),
             trust_local_backend,
         }
+    }
+
+    /// Overrides client version and platform metadata reported in default HTTP headers.
+    pub fn with_client_identity(
+        mut self,
+        version: impl Into<String>,
+        platform_os: &str,
+        kind: impl Into<String>,
+    ) -> Self {
+        let raw_ver = version.into();
+        let clean_ver = raw_ver
+            .trim()
+            .strip_suffix("-flutter")
+            .unwrap_or(raw_ver.trim())
+            .to_string();
+        if !clean_ver.is_empty() {
+            self.client_version = clean_ver;
+        }
+        let os = platform_os.trim();
+        if !os.is_empty() {
+            self.client_platform = if os.contains('/') {
+                os.to_string()
+            } else {
+                format!("{os}/{}", std::env::consts::ARCH)
+            };
+        }
+        let clean_kind = kind.into();
+        if !clean_kind.trim().is_empty() {
+            self.client_kind = clean_kind.trim().to_string();
+        }
+        self
+    }
+
+    /// Overrides the write-only telemetry origin explicitly.
+    pub fn with_telemetry_base(mut self, telemetry_base: Option<String>) -> Self {
+        self.telemetry_base = telemetry_base;
+        self
     }
 }
 
 /// HTTP client bound to one configured API base.
 pub struct Api {
-    /// Through the OS proxy ([`crate::sysproxy`]), read at each request.
+    /// Through the OS proxy ([`crate::sysproxy`]), read at each request,
+    /// excluding our own loopback system-proxy listener when compatible mode is on.
     http: reqwest::Client,
-    /// No proxy: when the OS proxy cannot be reached.
+    /// No proxy: when the OS proxy cannot be reached, and always for write-only telemetry.
     direct: reqwest::Client,
     /// Streaming HTTP clients without a global request timeout (for SSE).
     stream_http: reqwest::Client,
     stream_direct: reqwest::Client,
+    self_proxy: crate::sysproxy::SelfProxyEndpoint,
     dns_recovery: Option<Arc<crate::service_dns::RecoveryDns>>,
     base: String,
+    telemetry_base: Option<String>,
     header_audience: Option<String>,
     token_audience: String,
     /// `trust_local_backend` and a loopback base.
     trust_local: bool,
 }
 
-/// `Accept-Language` with the system locale (e.g. `zh-CN`): the backend
-/// localises display names (node entry and line labels) by it, zh for any
-/// zh-*, else en, as the apps pick their UI language.
-fn language_headers(locale: &str) -> reqwest::header::HeaderMap {
+fn sanitize_header_token(raw: &str, fallback: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f || b == b'\r' || b == b'\n')
+    {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Default headers sent on every outbound API, SSE, and telemetry request:
+/// `User-Agent`, `X-Client-Version`, `X-Client-Platform`, and optional `Accept-Language`.
+fn default_client_headers(config: &ApiConfig) -> reqwest::header::HeaderMap {
+    use reqwest::header::{HeaderName, HeaderValue, ACCEPT_LANGUAGE, USER_AGENT};
+
     let mut headers = reqwest::header::HeaderMap::new();
-    if let Ok(value) = reqwest::header::HeaderValue::from_str(locale) {
-        headers.insert(reqwest::header::ACCEPT_LANGUAGE, value);
+    if let Some(locale) = config.accept_language.as_deref() {
+        if let Ok(value) = HeaderValue::from_str(locale) {
+            headers.insert(ACCEPT_LANGUAGE, value);
+        }
+    }
+    let version = sanitize_header_token(&config.client_version, default_client_version());
+    let default_platform = default_client_platform();
+    let platform = sanitize_header_token(&config.client_platform, &default_platform);
+    let kind = sanitize_header_token(&config.client_kind, "client");
+    let ua = format!("ppvpn-client/{version} ({platform}; {kind})");
+    if let Ok(value) = HeaderValue::from_str(&ua) {
+        headers.insert(USER_AGENT, value);
+    }
+    if let Ok(value) = HeaderValue::from_str(&version) {
+        headers.insert(HeaderName::from_static("x-client-version"), value);
+    }
+    if let Ok(value) = HeaderValue::from_str(&platform) {
+        headers.insert(HeaderName::from_static("x-client-platform"), value);
     }
     headers
 }
@@ -349,11 +509,8 @@ impl Api {
     pub fn new(config: ApiConfig) -> Self {
         let trust_local = config.trust_local_backend && is_loopback_base(&config.base);
         let dns_recovery = crate::service_dns::RecoveryDns::new(&config.base).map(Arc::new);
-        let headers = config
-            .accept_language
-            .as_deref()
-            .map(language_headers)
-            .unwrap_or_default();
+        let headers = default_client_headers(&config);
+        let self_proxy = crate::sysproxy::SelfProxyEndpoint::default();
         // Building only fails when the TLS backend cannot initialise; fall
         // back to the default client instead of panicking (hosts may call
         // this across an FFI boundary).
@@ -376,31 +533,50 @@ impl Api {
                 None => builder,
             }
         };
-        // The OS proxy, as the native apps' HTTP stacks used it (#476).
+        // The OS proxy, as the native apps' HTTP stacks used it (#476),
+        // skipping our own loopback proxy endpoint when compatible mode is on.
+        let own_http = self_proxy.clone();
         let http = builder(Some(Duration::from_secs(20)))
-            .proxy(reqwest::Proxy::custom(crate::sysproxy::for_url))
+            .proxy(reqwest::Proxy::custom(move |url| {
+                crate::sysproxy::for_url_excluding(url, Some(&own_http))
+            }))
             .build()
             .unwrap_or_default();
         let direct = builder(Some(Duration::from_secs(20)))
             .no_proxy()
             .build()
             .unwrap_or_default();
+        let own_stream = self_proxy.clone();
         let stream_http = builder(None)
-            .proxy(reqwest::Proxy::custom(crate::sysproxy::for_url))
+            .proxy(reqwest::Proxy::custom(move |url| {
+                crate::sysproxy::for_url_excluding(url, Some(&own_stream))
+            }))
             .build()
             .unwrap_or_default();
         let stream_direct = builder(None).no_proxy().build().unwrap_or_default();
+        let telemetry_base = config
+            .telemetry_base
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         Self {
             http,
             direct,
             stream_http,
             stream_direct,
+            self_proxy,
             dns_recovery,
             base: config.base.trim().to_string(),
+            telemetry_base,
             header_audience: config.header_audience,
             token_audience: config.token_audience,
             trust_local,
         }
+    }
+
+    /// Updates the client's own loopback system-proxy endpoint (`(host, port)`)
+    /// so outbound control-plane requests never loop through our own proxy.
+    pub fn set_self_proxy_endpoint(&self, endpoint: Option<(String, u16)>) {
+        self.self_proxy.set(endpoint);
     }
 
     /// The audience access tokens must carry.
@@ -417,6 +593,19 @@ impl Api {
         &self.base
     }
 
+    /// Whether write-only `route-reports` are configured to use a dedicated
+    /// telemetry origin separate from `self.base`.
+    pub fn has_dedicated_telemetry_origin(&self) -> bool {
+        self.telemetry_base
+            .as_deref()
+            .is_some_and(|tele| !same_http_origin(tele, &self.base))
+    }
+
+    /// Effective base URL used for write-only `route-reports` telemetry.
+    pub fn telemetry_base(&self) -> &str {
+        self.telemetry_base.as_deref().unwrap_or(&self.base)
+    }
+
     /// After an explicitly requested diagnostic, recover only when it proves
     /// an alternate TLS-valid API address. This lasts for this Api instance;
     /// it changes no system settings and stores no IP addresses.
@@ -426,13 +615,12 @@ impl Api {
             .is_some_and(|dns| dns.enable_from(report))
     }
 
-    /// `base` + `path`, keeping any path prefix of the base. HTTPS only,
-    /// except loopback hosts in debug builds or under the test switch.
-    pub fn endpoint(&self, path: &str) -> Result<Url, ApiError> {
+    fn endpoint_on(&self, base_raw: &str, path: &str) -> Result<Url, ApiError> {
         let mut url =
-            Url::parse(&self.base).map_err(|_| ApiError::Config("API base URL is invalid"))?;
+            Url::parse(base_raw).map_err(|_| ApiError::Config("API base URL is invalid"))?;
         let local_http = url.scheme() == "http"
-            && (self.trust_local || (cfg!(debug_assertions) && is_loopback_base(&self.base)));
+            && ((self.trust_local && is_loopback_base(base_raw))
+                || (cfg!(debug_assertions) && is_loopback_base(base_raw)));
         if url.scheme() != "https" && !local_http {
             return Err(ApiError::Config("API base URL must use HTTPS"));
         }
@@ -441,6 +629,17 @@ impl Api {
         url.set_query(None);
         url.set_fragment(None);
         Ok(url)
+    }
+
+    /// `base` + `path`, keeping any path prefix of the base. HTTPS only,
+    /// except loopback hosts in debug builds or under the test switch.
+    pub fn endpoint(&self, path: &str) -> Result<Url, ApiError> {
+        self.endpoint_on(&self.base, path)
+    }
+
+    /// Effective telemetry `base` + `path` for write-only `route-reports`.
+    pub fn telemetry_endpoint(&self, path: &str) -> Result<Url, ApiError> {
+        self.endpoint_on(self.telemetry_base(), path)
     }
 
     /// Sends through the OS proxy; when that proxy cannot be reached (a
@@ -459,7 +658,7 @@ impl Api {
         request: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, reqwest::Error> {
         let request = request.build()?;
-        let fallback = crate::sysproxy::for_url(request.url())
+        let fallback = crate::sysproxy::for_url_excluding(request.url(), Some(&self.self_proxy))
             .and_then(|proxy| Some((proxy, request.try_clone()?)));
         match http.execute(request).await {
             Err(error) if error.is_connect() => match fallback {
@@ -866,11 +1065,13 @@ impl Api {
     }
 
     /// `POST /api/v1/teams/{team_id}/route-reports`: submits up to 16
-    /// anonymized ingress telemetry samples (`202 Accepted`).
+    /// anonymized ingress telemetry samples (`202 Accepted`) directly to the
+    /// write-only telemetry origin without traversing any proxy (#1083).
     pub async fn route_reports(
         &self,
         token: &str,
         team_id: &str,
+        report_token: Option<&str>,
         samples: &[crate::route_dispatch::RouteReportSample],
     ) -> Result<crate::route_dispatch::RouteReportsResponse, ApiError> {
         if !crate::route_dispatch::valid_team_id(team_id) {
@@ -883,13 +1084,14 @@ impl Api {
             });
         }
         let path = format!("{PATH_TEAMS_BASE}/{team_id}/route-reports");
-        let body = crate::route_dispatch::RouteReportsRequest::from_samples_truncated(samples);
+        let body =
+            crate::route_dispatch::RouteReportsRequest::with_report_token(samples, report_token);
         let request = self
-            .http
-            .post(self.endpoint(&path)?)
+            .direct
+            .post(self.telemetry_endpoint(&path)?)
             .bearer_auth(token)
             .json(&body);
-        decode("POST", self.send(request).await).await
+        decode("POST", request.send().await).await
     }
 }
 
@@ -1306,33 +1508,96 @@ mod tests {
     fn api(base: &str, trust_local_backend: bool) -> Api {
         Api::new(ApiConfig {
             base: base.to_string(),
+            telemetry_base: None,
             header_audience: Some("app".to_string()),
             token_audience: "app".to_string(),
             accept_language: None,
+            client_version: "0.8.7".to_string(),
+            client_platform: default_client_platform(),
+            client_kind: "test".to_string(),
             trust_local_backend,
         })
     }
 
     #[test]
-    fn client_presets_differ_only_in_audience() {
+    fn client_presets_differ_only_in_audience_and_kind() {
         let desktop = ApiConfig::desktop("https://api.example.com", Some("zh-CN".into()), true);
         assert_eq!(desktop.header_audience.as_deref(), Some("ppvpn"));
         assert_eq!(desktop.token_audience, "ppvpn");
         assert_eq!(desktop.accept_language.as_deref(), Some("zh-CN"));
+        assert_eq!(desktop.client_kind, "flutter");
         assert!(desktop.trust_local_backend);
         let cli = ApiConfig::cli("https://api.example.com", None, false);
         assert_eq!(cli.header_audience, None);
         assert_eq!(cli.token_audience, "cli");
+        assert_eq!(cli.client_kind, "cli");
         assert_eq!(cli.base, "https://api.example.com");
         assert!(!cli.trust_local_backend);
     }
 
     #[test]
-    fn requests_carry_the_configured_language() {
-        let headers = language_headers("zh-CN");
+    fn requests_carry_the_configured_language_and_client_identity_headers() {
+        let cfg = ApiConfig::desktop("https://api.example.com", Some("zh-CN".into()), false)
+            .with_client_identity("0.8.7-flutter", "macos/aarch64", "flutter");
+        let headers = default_client_headers(&cfg);
         assert_eq!(headers[reqwest::header::ACCEPT_LANGUAGE], "zh-CN");
-        // Not a valid header value: no header rather than a failed client.
-        assert!(language_headers("zh\nCN").is_empty());
+        assert_eq!(
+            headers[reqwest::header::USER_AGENT],
+            "ppvpn-client/0.8.7 (macos/aarch64; flutter)"
+        );
+        assert_eq!(headers["x-client-version"], "0.8.7");
+        assert_eq!(headers["x-client-platform"], "macos/aarch64");
+
+        // Invalid language header value omits Accept-Language without breaking identity headers.
+        let bad_lang = ApiConfig::cli("https://api.example.com", Some("zh\nCN".into()), false)
+            .with_client_identity("0.8.7", "linux/x86_64", "cli");
+        let headers2 = default_client_headers(&bad_lang);
+        assert!(headers2.get(reqwest::header::ACCEPT_LANGUAGE).is_none());
+        assert_eq!(
+            headers2[reqwest::header::USER_AGENT],
+            "ppvpn-client/0.8.7 (linux/x86_64; cli)"
+        );
+        assert_eq!(headers2["x-client-version"], "0.8.7");
+        assert_eq!(headers2["x-client-platform"], "linux/x86_64");
+    }
+
+    #[test]
+    fn telemetry_base_activates_only_on_matching_production_api_origin() {
+        assert_eq!(
+            resolve_default_telemetry_base(
+                "https://www.peakpass.dev",
+                Some("https://www.peakpass.dev")
+            )
+            .as_deref(),
+            Some(PRODUCTION_TELEMETRY_BASE)
+        );
+        assert_eq!(
+            resolve_default_telemetry_base(
+                "https://WWW.PEAKPASS.DEV:443/",
+                Some("https://www.peakpass.dev")
+            )
+            .as_deref(),
+            Some(PRODUCTION_TELEMETRY_BASE)
+        );
+        // Custom override, dev backend, missing compiled default, or loopback mock keep None.
+        assert_eq!(
+            resolve_default_telemetry_base(
+                "https://custom.example.test",
+                Some("https://www.peakpass.dev")
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_default_telemetry_base("https://www.peakpass.dev", None),
+            None
+        );
+        assert_eq!(
+            resolve_default_telemetry_base(
+                "http://127.0.0.1:18080",
+                Some("http://127.0.0.1:18080")
+            ),
+            None
+        );
     }
 
     #[test]
@@ -1713,7 +1978,10 @@ mod tests {
     #[tokio::test]
     async fn route_reports_accepts_202_truncates_to_16_and_handles_empty() {
         let client = api("http://127.0.0.1:1", true);
-        let empty = client.route_reports("tok", "team-1", &[]).await.unwrap();
+        let empty = client
+            .route_reports("tok", "team-1", None, &[])
+            .await
+            .unwrap();
         assert_eq!(empty.accepted, 0);
         assert_eq!(empty.dropped, 0);
 
@@ -1736,7 +2004,7 @@ mod tests {
             })
             .collect();
         let resp = client
-            .route_reports("tok-2", "team-42", &samples)
+            .route_reports("tok-2", "team-42", Some("rtok-abc"), &samples)
             .await
             .unwrap();
         let req = server.await.unwrap();
@@ -1744,6 +2012,7 @@ mod tests {
         let (_, json_body) = req.split_once("\r\n\r\n").unwrap();
         let sent: crate::route_dispatch::RouteReportsRequest =
             serde_json::from_str(json_body).unwrap();
+        assert_eq!(sent.report_token.as_deref(), Some("rtok-abc"));
         assert_eq!(
             sent.samples.len(),
             crate::route_dispatch::MAX_ROUTE_REPORT_SAMPLES
@@ -1804,8 +2073,68 @@ mod tests {
             Err(ApiError::Config(_))
         ));
         assert!(matches!(
-            client.route_reports("tok", "team/1", &[]).await,
+            client.route_reports("tok", "team/1", None, &[]).await,
             Err(ApiError::Config(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn route_reports_routes_to_dedicated_telemetry_origin_while_control_plane_keeps_api_base(
+    ) {
+        let (control_base, control_server) = serve_once(
+            "200 OK",
+            "",
+            r#"{"schema_version":1,"generated_at":"2026-12-27T00:00:00Z","carrier":"AS0","period":"2026-12","ttl_seconds":300,"policy":{"min_dwell_seconds":90,"recovery_hysteresis_seconds":180,"handshake_timeout_ms":2500,"stall_window_seconds":15,"stall_min_bps":65536},"instances":[]}"#,
+        )
+        .await;
+        let (telemetry_base, telemetry_server) =
+            serve_once("202 Accepted", "", r#"{"accepted":1,"dropped":0}"#).await;
+
+        let client = Api::new(
+            ApiConfig::desktop(&control_base, Some("en-US".into()), true)
+                .with_telemetry_base(Some(telemetry_base.clone()))
+                .with_client_identity("0.8.7-flutter", "macos/aarch64", "flutter"),
+        );
+
+        let _ = client
+            .route_dispatch("tok-ctrl", "team-7", None, None)
+            .await
+            .unwrap();
+        let ctrl_req = control_server.await.unwrap();
+        let ctrl_lower = ctrl_req.to_ascii_lowercase();
+        assert!(ctrl_req.starts_with("GET /api/v1/teams/team-7/route-dispatch?"));
+        assert!(ctrl_lower.contains("user-agent: ppvpn-client/0.8.7 (macos/aarch64; flutter)\r\n"));
+        assert!(ctrl_lower.contains("x-client-version: 0.8.7\r\n"));
+        assert!(ctrl_lower.contains("x-client-platform: macos/aarch64\r\n"));
+
+        let sample = crate::route_dispatch::RouteReportSample {
+            endpoint_key: "ep-a".into(),
+            sampled_at: "2026-12-27T00:00:00Z".into(),
+            window_seconds: 300,
+            network_type: crate::route_dispatch::NetworkType::Wifi,
+            attempts: 2,
+            successes: 2,
+            handshake_timeouts: 0,
+            rtt_p50_ms: 40,
+            rtt_p90_ms: 60,
+            loss_ppm: 0,
+            download_bps_p50: 0,
+            stall_events: 0,
+        };
+        let rep = client
+            .route_reports("tok-tele", "team-7", Some("rtok-xyz"), &[sample])
+            .await
+            .unwrap();
+        assert_eq!(rep.accepted, 1);
+        let tele_req = telemetry_server.await.unwrap();
+        let tele_lower = tele_req.to_ascii_lowercase();
+        assert!(tele_req.starts_with("POST /api/v1/teams/team-7/route-reports HTTP/1.1"));
+        assert!(tele_lower.contains("user-agent: ppvpn-client/0.8.7 (macos/aarch64; flutter)\r\n"));
+        assert!(tele_lower.contains("x-client-version: 0.8.7\r\n"));
+        assert!(tele_lower.contains("x-client-platform: macos/aarch64\r\n"));
+        let (_, tele_body) = tele_req.split_once("\r\n\r\n").unwrap();
+        let parsed_body: crate::route_dispatch::RouteReportsRequest =
+            serde_json::from_str(tele_body).unwrap();
+        assert_eq!(parsed_body.report_token.as_deref(), Some("rtok-xyz"));
     }
 }

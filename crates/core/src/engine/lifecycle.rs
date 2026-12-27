@@ -278,6 +278,7 @@ impl Inner {
         let build = || {
             let mut options = self.options(request.routing_mode, &selected, &pins, &ingress_order);
             options.rule_sets = files.clone();
+            options.bypass_hosts = request.allowed_rule_set_hosts.clone();
             translate::translate(&profile, &options)
         };
         let mut translation = build().map_err(|e| self.reload_failed(e, CANDIDATE_FAILED))?;

@@ -85,6 +85,8 @@ pub struct RouteDispatchResponse {
     pub carrier: String,
     pub period: String,
     pub ttl_seconds: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_token: Option<String>,
     pub policy: RouteDispatchPolicy,
     #[serde(default)]
     pub instances: Vec<RouteDispatchInstance>,
@@ -113,13 +115,25 @@ pub struct RouteReportSample {
 /// `POST /api/v1/teams/{team_id}/route-reports` request body.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteReportsRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_token: Option<String>,
     pub samples: Vec<RouteReportSample>,
 }
 
 impl RouteReportsRequest {
     /// Builds a request truncated to [`MAX_ROUTE_REPORT_SAMPLES`].
     pub fn from_samples_truncated(samples: &[RouteReportSample]) -> Self {
+        Self::with_report_token(samples, None)
+    }
+
+    /// Builds a request truncated to [`MAX_ROUTE_REPORT_SAMPLES`] carrying an
+    /// optional dispatch-issued `report_token`.
+    pub fn with_report_token(samples: &[RouteReportSample], report_token: Option<&str>) -> Self {
         Self {
+            report_token: report_token
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+                .map(str::to_string),
             samples: samples
                 .iter()
                 .take(MAX_ROUTE_REPORT_SAMPLES)
@@ -238,9 +252,17 @@ mod tests {
     fn route_reports_truncates_to_16_and_contains_no_pii_fields() {
         let samples: Vec<RouteReportSample> = (0..25).map(|i| sample(&format!("ep-{i}"))).collect();
         let request = RouteReportsRequest::from_samples_truncated(&samples);
+        assert_eq!(request.report_token, None);
         assert_eq!(request.samples.len(), MAX_ROUTE_REPORT_SAMPLES);
         assert_eq!(request.samples[0].endpoint_key, "ep-0");
         assert_eq!(request.samples[15].endpoint_key, "ep-15");
+        let root_no_tok = serde_json::to_value(&request).unwrap();
+        assert!(root_no_tok.get("report_token").is_none());
+
+        let with_tok = RouteReportsRequest::with_report_token(&samples[..1], Some(" rtok-99 "));
+        assert_eq!(with_tok.report_token.as_deref(), Some("rtok-99"));
+        let root_with_tok = serde_json::to_value(&with_tok).unwrap();
+        assert_eq!(root_with_tok["report_token"], "rtok-99");
 
         let value = serde_json::to_value(&request.samples[0]).unwrap();
         let obj = value.as_object().unwrap();

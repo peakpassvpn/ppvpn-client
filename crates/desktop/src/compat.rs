@@ -236,6 +236,15 @@ impl Compat {
         inner.clear_dead_endpoint().await;
     }
 
+    /// The active OS system-proxy `(host, port)` owned by compatible mode, if connected.
+    pub(crate) fn active_endpoint(&self) -> Option<(String, u16)> {
+        self.inner.with_data(|data| {
+            (data.state.phase == ConnectionPhase::On)
+                .then(|| data.endpoint.clone())
+                .flatten()
+        })
+    }
+
     /// While connected: after a standard-core restart the endpoint comes up
     /// disabled (and possibly on another port); re-enable it and rewrite the
     /// OS settings when the port moved, only while the previous endpoint is

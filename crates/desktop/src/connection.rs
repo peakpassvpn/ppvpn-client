@@ -342,6 +342,9 @@ impl Client {
     }
 
     pub(crate) fn on_compat_state(&self, state: CompatState) {
+        self.auth
+            .api()
+            .set_self_proxy_endpoint(self.compat.active_endpoint());
         let previous = std::mem::replace(&mut self.parts().compat, state.clone());
         if previous.phase != state.phase {
             if state.phase == ConnectionPhase::Error {

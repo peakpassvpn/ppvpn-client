@@ -19,6 +19,18 @@ pub(crate) fn client_api(base: &str) -> Api {
     client_api_with_test_mode(base, crate::testmode::env_enabled())
 }
 
+/// [`client_api`] with explicit runtime client version and platform identity.
+pub(crate) fn client_api_for_config(config: &crate::ClientConfig) -> Api {
+    Api::new(
+        ApiConfig::desktop(
+            &config.api_base,
+            Some(crate::device::locale()),
+            crate::testmode::env_enabled(),
+        )
+        .with_client_identity(&config.app_version, &config.platform, "flutter"),
+    )
+}
+
 /// [`client_api`] with the test switch given explicitly.
 pub(crate) fn client_api_with_test_mode(base: &str, test_switch: bool) -> Api {
     Api::new(ApiConfig::desktop(

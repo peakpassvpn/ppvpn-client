@@ -233,6 +233,7 @@ mod tests {
             carrier: "ct".into(),
             period: "day".into(),
             ttl_seconds,
+            report_token: None,
             policy: RouteDispatchPolicy {
                 min_dwell_seconds: 60,
                 recovery_hysteresis_seconds: 120,

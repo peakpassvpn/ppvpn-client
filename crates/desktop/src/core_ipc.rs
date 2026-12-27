@@ -279,17 +279,17 @@ pub(crate) fn apply_rule_set_event(unavailable: &mut Vec<String>, event: &Value)
 /// is left out when it is 443, as the core treats `:443` and no port alike.
 /// Empty when `api_base` has no host.
 pub(crate) fn rule_set_hosts(api_base: &str) -> Vec<String> {
-    let Ok(url) = reqwest::Url::parse(api_base.trim()) else {
-        return Vec::new();
-    };
-    let Some(host) = url.host_str().filter(|host| !host.is_empty()) else {
-        return Vec::new();
-    };
+    url_authority(api_base).into_iter().collect()
+}
+
+fn url_authority(raw: &str) -> Option<String> {
+    let url = reqwest::Url::parse(raw.trim()).ok()?;
+    let host = url.host_str().filter(|host| !host.is_empty())?;
     let host = host.to_ascii_lowercase();
-    match url.port_or_known_default() {
-        Some(443) | None => vec![host],
-        Some(port) => vec![format!("{host}:{port}")],
-    }
+    Some(match url.port_or_known_default() {
+        Some(443) | None => host,
+        Some(port) => format!("{host}:{port}"),
+    })
 }
 
 /// `SystemProxyStatus` of `set-system-proxy` / `get-status`.

@@ -90,12 +90,17 @@ impl RouteDispatchCell {
     }
 }
 
+/// Minimum cooldown between `route-dispatch` refreshes triggered by an expired
+/// `report_token` (`401`/`403` on `route-reports`).
+const REPORT_TOKEN_REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
+
 /// Internal state owned by [`Client`] for route dispatch refresh & telemetry
 /// reporting.
 pub(crate) struct RouteDispatchController {
     cached: Option<CachedRouteDispatch>,
     last_unknown_profile_refresh: Option<Instant>,
     last_failover_refresh: Option<Instant>,
+    last_report_token_refresh: Option<Instant>,
     network_type: NetworkType,
     /// Queued force-refresh request (e.g. host network change, wake, or
     /// failover) to bypass a cached TTL once active and out of backoff.
@@ -118,6 +123,7 @@ impl Default for RouteDispatchController {
             cached: None,
             last_unknown_profile_refresh: None,
             last_failover_refresh: None,
+            last_report_token_refresh: None,
             network_type: NetworkType::Unknown,
             pending_force_refresh: false,
             dispatch_denied_until: None,
@@ -543,6 +549,15 @@ impl Client {
                     ctrl.dispatch_backoff_until = None;
                     ctrl.dispatch_backoff_secs = 0;
                     ctrl.dispatch_last_error_transport = false;
+                    if dispatch
+                        .report_token
+                        .as_deref()
+                        .is_some_and(|tok| !tok.trim().is_empty())
+                    {
+                        ctrl.report_denied_until = None;
+                        ctrl.report_backoff_until = None;
+                        ctrl.report_backoff_secs = 0;
+                    }
                     if let Some(ref cached) = cached {
                         ctrl.cached = Some(cached.clone());
                     }
@@ -658,7 +673,7 @@ impl Client {
         let Some(team_id) = self.current_team_id() else {
             return;
         };
-        let (in_backoff, network_type) = {
+        let (in_backoff, network_type, report_token) = {
             let mut ctrl = self.route_dispatch_ctrl();
             let now = Instant::now();
             if ctrl.report_denied_until.is_some_and(|until| now >= until) {
@@ -666,7 +681,15 @@ impl Client {
             }
             let denied = ctrl.report_denied_until.is_some_and(|until| now < until);
             let backed_off = ctrl.report_backoff_until.is_some_and(|until| now < until);
-            (denied || backed_off, ctrl.network_type)
+            let token = ctrl
+                .cached
+                .as_ref()
+                .filter(|c| c.api_base == self.config.api_base && c.team_id == team_id)
+                .and_then(|c| c.dispatch.report_token.as_deref())
+                .map(str::trim)
+                .filter(|tok| !tok.is_empty())
+                .map(str::to_string);
+            (denied || backed_off, ctrl.network_type, token)
         };
 
         // Always drain active cores so old windows are discarded even while
@@ -686,63 +709,107 @@ impl Client {
         if !self.is_route_dispatch_active() || in_backoff || raw_samples.is_empty() {
             return;
         }
+        // Guard against empty `report_token` calls to the dedicated telemetry
+        // origin before the initial `route-dispatch` snapshot has arrived.
+        if self.auth.api().has_dedicated_telemetry_origin() && report_token.is_none() {
+            tracing::debug!(
+                "route reports: skipping window until route-dispatch supplies a report_token"
+            );
+            return;
+        }
         let batch = merge_telemetry_samples(raw_samples, network_type);
         if batch.is_empty() {
             return;
         }
 
         let team_for_req = team_id.clone();
+        let report_token_for_req = report_token.clone();
         let result = self
             .bearer_api(session, move |token| {
                 let team = team_for_req.clone();
                 let batch = batch.clone();
-                async move { self.auth.api().route_reports(&token, &team, &batch).await }
+                let rtok = report_token_for_req.clone();
+                async move {
+                    self.auth
+                        .api()
+                        .route_reports(&token, &team, rtok.as_deref(), &batch)
+                        .await
+                }
             })
             .await;
 
-        let mut ctrl = self.route_dispatch_ctrl();
-        match result {
-            Ok(_) => {
-                ctrl.report_denied_until = None;
-                ctrl.report_backoff_secs = 0;
-                ctrl.report_backoff_until = None;
-            }
-            Err(error) => {
-                let (http_status, retry_after, rate_limited) = match &error {
-                    crate::session::BearerApiError::Api(api_err) => (
-                        api_err.status().map(|s| s.as_u16()),
-                        api_err.retry_after(),
-                        api_err.is_rate_limited(),
-                    ),
-                    crate::session::BearerApiError::Session(_) => (None, None, false),
-                };
-                if is_deterministic_denial_status(http_status) {
-                    let wait = match retry_after {
-                        Some(server) if server > DENIED_DISPATCH_COOLDOWN => {
-                            server.min(MAX_DISPATCH_TTL)
-                        }
-                        _ => DENIED_DISPATCH_COOLDOWN,
-                    };
-                    ctrl.report_denied_until = Some(Instant::now() + wait);
-                    ctrl.report_backoff_until = None;
+        let mut wake_dispatch = None;
+        {
+            let mut ctrl = self.route_dispatch_ctrl();
+            match result {
+                Ok(_) => {
+                    ctrl.report_denied_until = None;
                     ctrl.report_backoff_secs = 0;
-                    tracing::debug!(
-                        backoff_secs = wait.as_secs(),
-                        http_status = ?http_status,
-                        "route reports: deterministic denial, suspending window ({error:?})"
-                    );
-                } else {
-                    let (next_secs, wait) =
-                        next_report_backoff(ctrl.report_backoff_secs, retry_after);
-                    ctrl.report_backoff_secs = next_secs;
-                    ctrl.report_backoff_until = Some(Instant::now() + wait);
-                    tracing::debug!(
-                        backoff_secs = wait.as_secs(),
-                        rate_limited,
-                        "route reports: submission failed, dropping window and backing off ({error:?})"
-                    );
+                    ctrl.report_backoff_until = None;
+                }
+                Err(error) => {
+                    let (http_status, retry_after, rate_limited) = match &error {
+                        crate::session::BearerApiError::Api(api_err) => (
+                            api_err.status().map(|s| s.as_u16()),
+                            api_err.retry_after(),
+                            api_err.is_rate_limited(),
+                        ),
+                        crate::session::BearerApiError::Session(_) => (None, None, false),
+                    };
+                    if matches!(http_status, Some(401 | 403)) {
+                        // An expired `report_token` after prolonged offline/sleep
+                        // backs off report submission and triggers one throttled
+                        // background `route-dispatch` refresh to mint a new token.
+                        let now = Instant::now();
+                        let (next_secs, wait) =
+                            next_report_backoff(ctrl.report_backoff_secs, retry_after);
+                        ctrl.report_backoff_secs = next_secs;
+                        ctrl.report_backoff_until = Some(now + wait);
+                        let cooled = ctrl.last_report_token_refresh.is_none_or(|last| {
+                            now.saturating_duration_since(last) >= REPORT_TOKEN_REFRESH_COOLDOWN
+                        });
+                        if cooled {
+                            ctrl.last_report_token_refresh = Some(now);
+                            ctrl.pending_force_refresh = true;
+                            wake_dispatch = Some(ctrl.refresh_notify.clone());
+                        }
+                        tracing::debug!(
+                            backoff_secs = wait.as_secs(),
+                            http_status = ?http_status,
+                            refresh_queued = wake_dispatch.is_some(),
+                            "route reports: 401/403 rejected report_token, backing off and queueing dispatch refresh ({error:?})"
+                        );
+                    } else if is_deterministic_denial_status(http_status) {
+                        let wait = match retry_after {
+                            Some(server) if server > DENIED_DISPATCH_COOLDOWN => {
+                                server.min(MAX_DISPATCH_TTL)
+                            }
+                            _ => DENIED_DISPATCH_COOLDOWN,
+                        };
+                        ctrl.report_denied_until = Some(Instant::now() + wait);
+                        ctrl.report_backoff_until = None;
+                        ctrl.report_backoff_secs = 0;
+                        tracing::debug!(
+                            backoff_secs = wait.as_secs(),
+                            http_status = ?http_status,
+                            "route reports: deterministic denial, suspending window ({error:?})"
+                        );
+                    } else {
+                        let (next_secs, wait) =
+                            next_report_backoff(ctrl.report_backoff_secs, retry_after);
+                        ctrl.report_backoff_secs = next_secs;
+                        ctrl.report_backoff_until = Some(Instant::now() + wait);
+                        tracing::debug!(
+                            backoff_secs = wait.as_secs(),
+                            rate_limited,
+                            "route reports: submission failed, dropping window and backing off ({error:?})"
+                        );
+                    }
                 }
             }
+        }
+        if let Some(notify) = wake_dispatch {
+            notify.notify_one();
         }
     }
 
@@ -859,6 +926,7 @@ impl Client {
             ctrl.cached = None;
             ctrl.last_unknown_profile_refresh = None;
             ctrl.last_failover_refresh = None;
+            ctrl.last_report_token_refresh = None;
             ctrl.pending_force_refresh = false;
             ctrl.dispatch_denied_until = None;
             ctrl.dispatch_backoff_until = None;
@@ -1001,6 +1069,7 @@ mod tests {
             carrier: "ct".into(),
             period: "peak".into(),
             ttl_seconds: 300,
+            report_token: Some("rtok-test".into()),
             policy: RouteDispatchPolicy {
                 min_dwell_seconds: 0,
                 recovery_hysteresis_seconds: 240,
