@@ -362,3 +362,100 @@ async fn desktop_hosts_do_not_push_the_network() {
     assert_eq!(err.code, crate::codes::CORE_OPERATION_FAILED);
     assert!(host_networks(&fake).is_empty());
 }
+
+#[tokio::test]
+async fn default_interface_logs_never_leak_ipv4_or_global_ipv6_addresses() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    use crate::config::{LogConfig, LogLevel, LogSink};
+
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::registry().with(crate::engine::tracing_layer()),
+    );
+    let fake = Arc::new(FakeRuntime::default());
+    let config =
+        EngineConfig::new(Role::Standard, Platform::Linux, "/nonexistent").with_log(LogConfig {
+            level: LogLevel::Info,
+            sink: LogSink::Channel,
+        });
+    let engine = Engine::with_runtime(config, fake.clone());
+    let mut logs = engine.logs();
+
+    let dual_stack = NetworkSnapshot {
+        interface: Some("wlan0".into()),
+        index: Some(3),
+        kind: Some(crate::NetworkKind::Wifi),
+        addresses: vec![
+            "192.168.50.22/24".into(),
+            "2001:db8:abcd:1234:5566:7788:99aa:bbcc/64".into(),
+        ],
+        gateway: Some("192.168.50.1".parse().unwrap()),
+        offline: false,
+    };
+    fake.set_network(dual_stack.clone());
+    running(&engine).await;
+    fake.change_network(dual_stack, "moved");
+    settle().await;
+    engine.stop().await.unwrap();
+
+    let mut rendered = String::new();
+    while let Ok(line) = logs.receiver.try_recv() {
+        rendered.push_str(&line);
+        rendered.push('\n');
+    }
+    assert!(
+        rendered.contains("default interface"),
+        "expected default interface log lines, got: {rendered}"
+    );
+    assert!(
+        rendered.contains("has_ipv4=true") && rendered.contains("has_ipv6=true"),
+        "expected address-family boolean indicators, got: {rendered}"
+    );
+    for secret_ip in [
+        "192.168.50.22",
+        "192.168.50.1",
+        "2001:db8:abcd:1234",
+        "99aa:bbcc",
+    ] {
+        assert!(
+            !rendered.contains(secret_ip),
+            "raw interface/gateway IP `{secret_ip}` must never appear in logs: {rendered}"
+        );
+    }
+}
+
+#[test]
+fn ephemeral_network_token_detects_same_medium_moves_and_ignores_slaac_suffix_rotation() {
+    let wifi_a1 = crate::NetworkState::new("wlan0", crate::NetworkKind::Wifi)
+        .with_addresses(vec![
+            "192.168.1.20/24".into(),
+            "2001:db8:1111:2222::101/64".into(),
+            "fe80::1/64".into(),
+        ])
+        .with_gateway("192.168.1.1");
+    let wifi_a2_slaac = crate::NetworkState::new("wlan0", crate::NetworkKind::Wifi)
+        .with_addresses(vec![
+            "fe80::99/64".into(),
+            "2001:db8:1111:2222::dead:beef/64".into(),
+            "192.168.1.20/24".into(),
+        ])
+        .with_gateway("192.168.1.1");
+    let wifi_b = crate::NetworkState::new("wlan0", crate::NetworkKind::Wifi)
+        .with_addresses(vec![
+            "192.168.2.20/24".into(),
+            "2001:db8:1111:3333::101/64".into(),
+        ])
+        .with_gateway("192.168.2.1");
+
+    assert_eq!(crate::NetworkState::offline().ephemeral_token(), None);
+    assert_eq!(
+        wifi_a1.ephemeral_token(),
+        wifi_a2_slaac.ephemeral_token(),
+        "temporary SLAAC suffix rotation and link-local churn on the same /64 must not change token"
+    );
+    assert_ne!(
+        wifi_a1.ephemeral_token(),
+        wifi_b.ephemeral_token(),
+        "same-medium switch to a different subnet/prefix must produce a distinct token"
+    );
+}

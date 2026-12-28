@@ -213,20 +213,6 @@ impl Client {
         if !self.session_is(session) || self.selected_node() != selected {
             return;
         }
-        let prev_switched = self
-            .snapshot
-            .lock()
-            .ok()
-            .and_then(|s| s.connection.detail.previous_endpoint_key.clone());
-        let is_pinned = selected
-            .as_deref()
-            .is_some_and(|node_id| self.ingress_pins.get().contains_key(node_id));
-        if !is_pinned
-            && detail.previous_endpoint_key.is_some()
-            && detail.previous_endpoint_key != prev_switched
-        {
-            self.on_ingress_failover_detected();
-        }
         self.set_connection_detail(detail);
         self.set_rule_sets_unavailable(rule_sets_unavailable);
         self.set_node_ingresses(node_ingresses);

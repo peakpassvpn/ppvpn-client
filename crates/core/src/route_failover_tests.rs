@@ -785,3 +785,268 @@ fn lightweight_and_idle_multiplexed_flows_do_not_pollute_download_bps_or_stall_e
     assert_eq!(ep1.download_sample_count, 0);
     assert_eq!(ep1.stall_events, 0);
 }
+
+#[test]
+fn dial_attempts_are_not_double_counted_and_local_or_non_timeout_errors_classify_accurately() {
+    let t_utc = Utc::now();
+    let mut tracker = RouteFailoverTracker::new(RouteFailoverPolicy::default(), t_utc);
+    tracker.configure(
+        tracker.policy.clone(),
+        vec![NodeFailoverTopology {
+            node_id: "node-1".into(),
+            group_tag: "node-1:auto".into(),
+            members: vec![
+                ("node-1:ep-1".into(), "ep-1".into()),
+                ("node-1:ep-2".into(), "ep-2".into()),
+            ],
+        }],
+        BTreeMap::new(),
+    );
+    let t0 = Instant::now();
+    let sys0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_740_000_000);
+
+    // 1. Local OS unreachability errors must not count as remote ingress attempts.
+    for local_err in [
+        "NetworkUnreachable",
+        "HostUnreachable",
+        "AddrNotAvailable",
+        "network unreachable",
+    ] {
+        assert_eq!(
+            tracker.on_dial_failed(
+                &DialFailed {
+                    chain: "selected>node-1>node-1:ep-1".into(),
+                    destination: "redacted".into(),
+                    stage: "dial".into(),
+                    error: local_err.into(),
+                    count: 2,
+                    more_to_try: false,
+                },
+                t0,
+            ),
+            None
+        );
+    }
+    assert!(tracker
+        .drain_telemetry(t_utc + chrono::Duration::seconds(10))
+        .is_empty());
+
+    // 2. Terminal failed connection emits BOTH `Kinds::DIAL` (`TimedOut`) and
+    //    `Kinds::CONNECTION` (`is_closed && outcome_dial_failed`): must record
+    //    exactly `attempts = 1, handshake_timeouts = 1`.
+    tracker.on_dial_failed(
+        &DialFailed {
+            chain: "selected>node-1>node-1:ep-1".into(),
+            destination: "redacted".into(),
+            stage: "dial".into(),
+            error: "TimedOut".into(),
+            count: 1,
+            more_to_try: false,
+        },
+        t0 + Duration::from_secs(1),
+    );
+    let mut failed_close = conn_record(501, "node-1:ep-1", 0, sys0, true, false);
+    failed_close.outcome_ok = false;
+    failed_close.outcome_dial_failed = true;
+    tracker.on_connection_record(&failed_close, t0 + Duration::from_secs(1));
+
+    // 3. Non-timeout handshake reset (`ConnectionReset` at `stage = "handshake"`)
+    //    counts in `attempts` without inflating `handshake_timeouts`.
+    tracker.on_dial_failed(
+        &DialFailed {
+            chain: "selected>node-1>node-1:ep-2".into(),
+            destination: "redacted".into(),
+            stage: "handshake".into(),
+            error: "ConnectionReset".into(),
+            count: 1,
+            more_to_try: true,
+        },
+        t0 + Duration::from_secs(2),
+    );
+
+    let drained = tracker.drain_telemetry(t_utc + chrono::Duration::seconds(30));
+    let ep1 = drained.iter().find(|s| s.endpoint_key == "ep-1").unwrap();
+    assert_eq!(ep1.attempts, 1);
+    assert_eq!(ep1.successes, 0);
+    assert_eq!(ep1.handshake_timeouts, 1);
+
+    let ep2 = drained.iter().find(|s| s.endpoint_key == "ep-2").unwrap();
+    assert_eq!(ep2.attempts, 1);
+    assert_eq!(ep2.successes, 0);
+    assert_eq!(
+        ep2.handshake_timeouts, 0,
+        "ConnectionReset at handshake stage must not inflate handshake_timeouts"
+    );
+}
+
+#[test]
+fn autonomous_300s_rotation_and_dirty_bucket_isolation_across_sleep_offline_and_network_moves() {
+    let t_utc = chrono::DateTime::parse_from_rfc3339("2026-12-27T12:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let mut tracker = RouteFailoverTracker::new(RouteFailoverPolicy::default(), t_utc);
+    tracker.configure(
+        tracker.policy.clone(),
+        vec![NodeFailoverTopology {
+            node_id: "node-1".into(),
+            group_tag: "node-1:auto".into(),
+            members: vec![
+                ("node-1:ep-1".into(), "ep-1".into()),
+                ("node-1:ep-2".into(), "ep-2".into()),
+            ],
+        }],
+        BTreeMap::new(),
+    );
+    let t0 = Instant::now();
+    let sys0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_750_000_000);
+
+    // Window 1 (12:00..12:05): 2 successful connections, then rotated autonomously at +300s.
+    for id in 1..=2 {
+        tracker.on_connection_record(&conn_record(id, "node-1:ep-1", 1024, sys0, true, false), t0);
+    }
+    tracker.rotate_telemetry_if_due(t_utc + chrono::Duration::seconds(300));
+
+    // Window 2 (12:05..12:06): 1 successful connection, drained at 12:06 -> both windows returned with distinct timestamps.
+    tracker.on_connection_record(
+        &conn_record(
+            3,
+            "node-1:ep-1",
+            1024,
+            sys0 + Duration::from_secs(310),
+            true,
+            false,
+        ),
+        t0 + Duration::from_secs(310),
+    );
+    let drained = tracker.drain_telemetry(t_utc + chrono::Duration::seconds(360));
+    assert_eq!(drained.len(), 2);
+    assert_eq!(drained[0].sampled_at, "2026-12-27T12:05:00Z");
+    assert_eq!(drained[0].window_seconds, 300);
+    assert_eq!(drained[0].attempts, 2);
+    assert_eq!(drained[1].sampled_at, "2026-12-27T12:06:00Z");
+    assert_eq!(drained[1].window_seconds, 60);
+    assert_eq!(drained[1].attempts, 1);
+
+    // Prolonged system sleep / clock jump (> 330s without rotation) discards open bucket rather than misstamping onto wake time.
+    tracker.on_dial_failed(
+        &DialFailed {
+            chain: "selected>node-1>node-1:ep-1".into(),
+            destination: "redacted".into(),
+            stage: "dial".into(),
+            error: "TimedOut".into(),
+            count: 5,
+            more_to_try: false,
+        },
+        t0 + Duration::from_secs(370),
+    );
+    assert!(tracker
+        .drain_telemetry(t_utc + chrono::Duration::seconds(360 + 340))
+        .is_empty());
+
+    // Fail over to ep-2, then simulate distinct network move: unfixes backup and drops partial telemetry.
+    let t_net = t0 + Duration::from_secs(1300);
+    let utc_net = t_utc + chrono::Duration::seconds(1300);
+    let _ = tracker.on_dial_failed(
+        &DialFailed {
+            chain: "selected>node-1>node-1:ep-1".into(),
+            destination: "redacted".into(),
+            stage: "handshake".into(),
+            error: "TimedOut".into(),
+            count: 2,
+            more_to_try: false,
+        },
+        t_net,
+    );
+    assert_eq!(tracker.fixed_selections().len(), 1);
+    let actions = tracker.on_network_transition(true, false, utc_net);
+    assert_eq!(
+        actions,
+        vec![FailoverAction::Unfix {
+            node_id: "node-1".into(),
+            group_tag: "node-1:auto".into(),
+            recovered_primary: false,
+        }]
+    );
+    assert!(tracker.fixed_selections().is_empty());
+    assert!(tracker
+        .drain_telemetry(utc_net + chrono::Duration::seconds(5))
+        .is_empty());
+
+    // Wake grace window suppresses zombie connection failures for 10s after wake.
+    let t_wake = t_net + Duration::from_secs(30);
+    let utc_wake = utc_net + chrono::Duration::seconds(30);
+    tracker.on_wake(t_wake, utc_wake);
+    assert_eq!(
+        tracker.on_dial_failed(
+            &DialFailed {
+                chain: "selected>node-1>node-1:ep-1".into(),
+                destination: "redacted".into(),
+                stage: "dial".into(),
+                error: "TimedOut".into(),
+                count: 4,
+                more_to_try: false,
+            },
+            t_wake + Duration::from_secs(3),
+        ),
+        None
+    );
+    assert!(tracker
+        .drain_telemetry(utc_wake + chrono::Duration::seconds(15))
+        .is_empty());
+}
+
+#[test]
+fn configure_preserves_fixed_backup_when_primary_and_backup_remain_in_topology() {
+    let mut tracker = tracker_with_three_ingresses();
+    let t0 = Instant::now();
+    let timeout = DialFailed {
+        chain: "selected>node-1>node-1:ep-1".into(),
+        destination: "redacted".into(),
+        stage: "handshake".into(),
+        error: "TimedOut".into(),
+        count: 2,
+        more_to_try: false,
+    };
+    assert!(matches!(
+        tracker.on_dial_failed(&timeout, t0),
+        Some(FailoverAction::SelectBackup { ref endpoint_key, .. }) if endpoint_key == "ep-2"
+    ));
+    assert_eq!(
+        tracker.fixed_selections(),
+        vec![("node-1:auto".to_string(), "node-1:ep-2".to_string())]
+    );
+
+    // Reconfiguring with unchanged primary `ep-1` and `ep-2` still present preserves `fixed` on `ep-2`.
+    tracker.configure(
+        tracker.policy.clone(),
+        vec![NodeFailoverTopology {
+            node_id: "node-1".into(),
+            group_tag: "node-1:auto".into(),
+            members: vec![
+                ("node-1:ep-1".into(), "ep-1".into()),
+                ("node-1:ep-3".into(), "ep-3".into()),
+                ("node-1:ep-2".into(), "ep-2".into()),
+            ],
+        }],
+        BTreeMap::new(),
+    );
+    assert_eq!(
+        tracker.fixed_selections(),
+        vec![("node-1:auto".to_string(), "node-1:ep-2".to_string())]
+    );
+
+    // When the server promotes a brand-new primary `ep-3`, `configure` resets to the new primary.
+    tracker.configure(
+        tracker.policy.clone(),
+        vec![NodeFailoverTopology {
+            node_id: "node-1".into(),
+            group_tag: "node-1:auto".into(),
+            members: vec![
+                ("node-1:ep-3".into(), "ep-3".into()),
+                ("node-1:ep-2".into(), "ep-2".into()),
+            ],
+        }],
+        BTreeMap::new(),
+    );
+    assert!(tracker.fixed_selections().is_empty());
+}

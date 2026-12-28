@@ -150,6 +150,10 @@ pub struct RouteReportsResponse {
     pub accepted: u32,
     #[serde(default)]
     pub dropped: u32,
+    /// Optional server-observed egress carrier identifier (e.g. after upstream
+    /// NAT / PPPoE carrier rotation behind an unchanged local LAN).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_carrier: Option<String>,
 }
 
 /// Validates a path segment (`team_id`) before inserting it into a URL path.

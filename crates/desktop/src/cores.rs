@@ -94,20 +94,17 @@ pub(crate) fn build_cores(
     let weak_reset = this.clone();
     if !PHONE {
         let weak_net = this.clone();
-        launcher.set_host_network_listener(Arc::new(
-            move |has_default, network_kind, is_initial_seed| {
-                if let Some(client) = ClientRef::upgrade(&weak_net) {
-                    if is_initial_seed {
-                        let net_type = crate::route_dispatch::map_network_kind(network_kind);
-                        if net_type != ppvpn_account::route_dispatch::NetworkType::Unknown {
-                            client.seed_initial_network_type(net_type);
-                        }
-                    } else {
-                        client.on_desktop_network_event(has_default, network_kind);
+        launcher.set_host_network_listener(Arc::new(move |ephemeral_token, is_initial_seed| {
+            if let Some(client) = ClientRef::upgrade(&weak_net) {
+                if is_initial_seed {
+                    if let Some(tok) = ephemeral_token {
+                        client.seed_initial_network_token(tok);
                     }
+                } else {
+                    client.on_desktop_network_event(ephemeral_token);
                 }
-            },
-        ));
+            }
+        }));
     }
     let standard = StandardCore::with_settings(
         launcher,
@@ -298,26 +295,16 @@ impl Client {
 
     /// Desktop host network event forwarded from `StandardCore`'s Sail network
     /// monitor (`Event::NetworkChanged`): puts `Enhanced` into its network-settle
-    /// grace window and refreshes `route-dispatch` with Sail's authoritative
-    /// [`ppvpn_core::NetworkKind`].
-    pub(crate) fn on_desktop_network_event(
-        &self,
-        has_default_interface: bool,
-        network_kind: Option<ppvpn_core::NetworkKind>,
-    ) {
-        let net_type = if has_default_interface {
-            crate::route_dispatch::map_network_kind(network_kind)
-        } else {
-            ppvpn_account::route_dispatch::NetworkType::Unknown
-        };
+    /// grace window and evaluates ephemeral network-token transitions for
+    /// `route-dispatch` (#1087).
+    pub(crate) fn on_desktop_network_event(&self, ephemeral_token: Option<u64>) {
         self.enhanced.network_changed();
-        self.on_route_dispatch_network_change(net_type);
+        self.on_route_dispatch_network_token(ephemeral_token);
     }
 
     /// Invoked when desktop wall-clock drift detects a system sleep/wake jump
     /// without a default-route change: grants `Enhanced` its post-wake settle
-    /// window and triggers a fresh `route-dispatch` check keeping the current
-    /// `NetworkType`.
+    /// window and triggers a fresh `route-dispatch` check.
     pub(crate) fn on_desktop_system_wake(&self) {
         self.enhanced.network_changed();
         self.request_route_dispatch_force_refresh();
@@ -332,9 +319,9 @@ impl Client {
                 format!("MOBILE_NETWORK_INVALID: {error}"),
             )
         })?;
-        let net_type = crate::route_dispatch::map_network_kind(state.kind);
+        let token = state.ephemeral_token();
         let result = self.standard.network_changed(state).map_err(Into::into);
-        self.on_route_dispatch_network_change(net_type);
+        self.on_route_dispatch_network_token(token);
         result
     }
 
@@ -2510,35 +2497,59 @@ mod tests {
     }
 
     #[test]
-    fn mobile_and_desktop_network_signals_propagate_network_type_to_route_dispatch() {
-        use ppvpn_account::route_dispatch::NetworkType;
-
+    fn mobile_and_desktop_ephemeral_network_tokens_detect_same_medium_switches_and_ignore_brief_blips(
+    ) {
         let (client, _, _, data_dir) = signed_in_client();
         wait_for(&client, |s| {
             matches!(s.standard, StandardState::Ready { .. })
         });
+        // Seed initial wireless network A: initial observation does not force refresh.
         client
             .set_mobile_network(
-                r#"{"interface":"rmnet0","type":"cellular","addresses":["10.0.0.2/24"]}"#
+                r#"{"interface":"wlan0","type":"wifi","addresses":["192.168.1.10/24","2001:db8:1111:2222::aa/64"],"gateway":"192.168.1.1"}"#
                     .to_string(),
             )
             .unwrap();
-        assert_eq!(
-            client.current_route_dispatch_network_type(),
-            NetworkType::Cellular
-        );
+        let tok_a = client.current_ephemeral_network_token();
+        assert!(tok_a.is_some());
+        assert!(!client.has_pending_route_dispatch_force_refresh());
 
-        client.on_desktop_network_event(true, Some(ppvpn_core::NetworkKind::Ethernet));
-        assert_eq!(
-            client.current_route_dispatch_network_type(),
-            NetworkType::Wired
-        );
+        // Temporary SLAAC IPv6 suffix rotation on the exact same /64 prefix keeps the same token.
+        client
+            .set_mobile_network(
+                r#"{"interface":"wlan0","type":"wifi","addresses":["192.168.1.10/24","2001:db8:1111:2222::bb/64"],"gateway":"192.168.1.1"}"#
+                    .to_string(),
+            )
+            .unwrap();
+        assert_eq!(client.current_ephemeral_network_token(), tok_a);
+        assert!(!client.has_pending_route_dispatch_force_refresh());
 
+        // Brief (< 120s) offline blip returning to the exact same network does NOT force refresh.
         client.set_mobile_network("{}".to_string()).unwrap();
-        assert_eq!(
-            client.current_route_dispatch_network_type(),
-            NetworkType::Unknown
-        );
+        assert_eq!(client.current_ephemeral_network_token(), None);
+        client
+            .set_mobile_network(
+                r#"{"interface":"wlan0","type":"wifi","addresses":["192.168.1.10/24","2001:db8:1111:2222::bb/64"],"gateway":"192.168.1.1"}"#
+                    .to_string(),
+            )
+            .unwrap();
+        assert_eq!(client.current_ephemeral_network_token(), tok_a);
+        assert!(!client.has_pending_route_dispatch_force_refresh());
+
+        // Same-medium switch (`wlan0` wifi -> `wlan0` different wifi subnet) produces a distinct token and queues force refresh.
+        client
+            .set_mobile_network(
+                r#"{"interface":"wlan0","type":"wifi","addresses":["10.0.8.25/24"],"gateway":"10.0.8.1"}"#
+                    .to_string(),
+            )
+            .unwrap();
+        let tok_b = client.current_ephemeral_network_token();
+        assert!(tok_b.is_some() && tok_b != tok_a);
+        assert!(client.has_pending_route_dispatch_force_refresh());
+
+        // Desktop token transitions work identically.
+        client.on_desktop_network_event(Some(999_001));
+        assert_eq!(client.current_ephemeral_network_token(), Some(999_001));
 
         client.shutdown();
         let _ = std::fs::remove_dir_all(data_dir);
@@ -2574,7 +2585,7 @@ mod tests {
         // 1. Disconnected (`ConnectionPhase::Off`): zero HTTP calls even on
         //    force=true or network changes.
         assert!(!client.is_route_dispatch_active());
-        client.on_desktop_network_event(true, Some(ppvpn_core::NetworkKind::Wifi));
+        client.on_desktop_network_event(Some(1001));
         assert_eq!(
             block_on(client.refresh_route_dispatch_once(session, true)),
             None
@@ -2592,7 +2603,7 @@ mod tests {
 
         // 3. Even with a network change and `force = true`, the 30-minute
         //    denial window blocks any further HTTP requests.
-        client.on_desktop_network_event(true, Some(ppvpn_core::NetworkKind::Cellular));
+        client.on_desktop_network_event(Some(2002));
         let blocked_wait = block_on(client.refresh_route_dispatch_once(session, true)).unwrap();
         assert!(
             blocked_wait > Duration::from_secs(1790),

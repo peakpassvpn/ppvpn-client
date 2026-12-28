@@ -1,11 +1,11 @@
 //! Desktop system sleep/wake observation via wall-clock drift.
 //!
-//! Default-interface and [`ppvpn_account::route_dispatch::NetworkType`] tracking
-//! come directly from `ppvpn-core` (`Engine::network_kind()` and
+//! Default-interface and ephemeral network-token change detection come directly
+//! from `ppvpn-core` (`Engine::ephemeral_network_token()` and
 //! `Event::NetworkChanged`), avoiding duplicate OS interface polling or name
 //! heuristics in the host. This module only detects laptop sleep/wake jumps
 //! when wall-clock elapsed time exceeds an awaited timer interval by more than
-//! [`SLEEP_WAKE_DRIFT`], so waking onto the same Wi-Fi address still grants
+//! [`SLEEP_WAKE_DRIFT`], so waking onto the same wireless network still grants
 //! Enhanced Mode its post-wake settle window and refreshes route-dispatch.
 
 use std::sync::Weak;

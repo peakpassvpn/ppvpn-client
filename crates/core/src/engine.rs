@@ -405,6 +405,13 @@ impl Engine {
         self.inner.network_kind()
     }
 
+    /// Process-ephemeral, randomly keyed token identifying the current active
+    /// default network (`None` when not running or offline). Never contains or
+    /// exposes raw IP/gateway addresses.
+    pub fn ephemeral_network_token(&self) -> Option<u64> {
+        self.inner.ephemeral_network_token()
+    }
+
     /// The active TUN interface name while running (e.g. `utunN` on macOS,
     /// `PPVPN` on Windows, `ppvpn0` on Linux); `None` when not running or
     /// without a TUN inbound.
