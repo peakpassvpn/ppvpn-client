@@ -138,19 +138,23 @@ impl EngineLauncher {
                         EventItem::Event {
                             event: Event::CoreStarted { .. },
                         } => {
-                            if let Some(kind) = engine_for_net.network_kind() {
-                                listener(true, Some(kind), true);
+                            if let Some(tok) = engine_for_net.ephemeral_network_token() {
+                                listener(Some(tok), true);
                             }
                         }
                         EventItem::Event {
                             event:
                                 Event::NetworkChanged {
                                     has_default_interface,
-                                    network_kind,
                                     ..
                                 },
                         } => {
-                            listener(has_default_interface, network_kind, false);
+                            let tok = if has_default_interface {
+                                engine_for_net.ephemeral_network_token()
+                            } else {
+                                None
+                            };
+                            listener(tok, false);
                         }
                         _ => {}
                     }

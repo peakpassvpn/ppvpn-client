@@ -16,7 +16,7 @@
 //! one jump are lost until sail::embed's bounded `Event::Network` lands.
 
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::task::JoinHandle;
 
@@ -27,6 +27,10 @@ use crate::runtime::{NetworkChange, NetworkSnapshot};
 /// How long the network must stay unchanged before the host's IPv6 path is
 /// probed again (Go: ReprobeDelay): a burst of changes probes once.
 pub(super) const REPROBE_DELAY: Duration = Duration::from_secs(2);
+/// Maximum offline blip duration after which returning to the exact same
+/// ephemeral network token preserves failover state instead of treating the
+/// brief drop as a new network attachment.
+pub(super) const BRIEF_OFFLINE_BLIP: Duration = Duration::from_secs(120);
 
 /// What the Engine follows of sail's network.
 #[derive(Default)]
@@ -44,6 +48,10 @@ struct Track {
     /// The network last seen in this run, from the start's snapshot or a
     /// change.
     last: Option<NetworkSnapshot>,
+    /// Ephemeral per-process random-keyed token of the last online network.
+    last_online_token: Option<u64>,
+    /// Monotonic timestamp when the runtime most recently went offline.
+    offline_since: Option<Instant>,
     /// The re-probe timer while it still sleeps; once it fires it leaves
     /// here, so a later change never cancels a re-probe under way.
     timer: Option<JoinHandle<()>>,
@@ -92,17 +100,50 @@ fn same_place(s: &NetworkSnapshot) -> (bool, Option<&str>, Option<u32>) {
     (s.offline, s.interface.as_deref(), s.index)
 }
 
+fn snapshot_ephemeral_token(snapshot: &NetworkSnapshot, offline: bool) -> Option<u64> {
+    if offline || snapshot.offline {
+        return None;
+    }
+    let iface = snapshot.interface.as_deref()?.trim();
+    if iface.is_empty() {
+        return None;
+    }
+    Some(crate::mobile::compute_ephemeral_network_token(
+        iface,
+        snapshot.index,
+        snapshot.kind,
+        &snapshot.addresses,
+        snapshot.gateway,
+    ))
+}
+
+fn address_families(addresses: &[String]) -> (bool, bool) {
+    let mut has_v4 = false;
+    let mut has_v6 = false;
+    for raw in addresses {
+        let ip_str = raw.trim().split_once('/').map_or(raw.trim(), |(ip, _)| ip);
+        match ip_str.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V4(v4)) if !v4.is_loopback() && !v4.is_unspecified() => {
+                has_v4 = true;
+            }
+            Ok(std::net::IpAddr::V6(v6)) if !v6.is_loopback() && !v6.is_unspecified() => {
+                has_v6 = true;
+            }
+            _ => {}
+        }
+    }
+    (has_v4, has_v6)
+}
+
 /// Go's `default interface` line: `event=start|changed`, then the
-/// interface, or `name=none`.
+/// interface, or `name=none`. Logs only address-family presence booleans—never
+/// raw local or public IPv4/IPv6 addresses (#1087).
 fn log_default_interface(event: &str, snapshot: &NetworkSnapshot) {
     match interface(snapshot) {
-        Some((name, index)) => tracing::info!(
-            event,
-            name,
-            index,
-            addresses = snapshot.addresses.join(","),
-            "default interface"
-        ),
+        Some((name, index)) => {
+            let (has_ipv4, has_ipv6) = address_families(&snapshot.addresses);
+            tracing::info!(event, name, index, has_ipv4, has_ipv6, "default interface");
+        }
         None => tracing::info!(event, name = "none", "default interface"),
     }
 }
@@ -157,6 +198,14 @@ impl Inner {
         }
         let snapshot = self.runtime.network();
         track.last = snapshot.clone();
+        track.last_online_token = snapshot
+            .as_ref()
+            .and_then(|s| snapshot_ephemeral_token(s, s.offline));
+        track.offline_since = snapshot
+            .as_ref()
+            .filter(|s| s.offline)
+            .map(|_| Instant::now());
+        drop(track);
         // sail's start returns with its first detection done: a known
         // interface, or offline (then `Restored`). A snapshot that knows
         // neither says nothing; it should not happen.
@@ -164,6 +213,11 @@ impl Inner {
             Some(snapshot) => {
                 log_default_interface("start", &snapshot);
                 self.local_dns_network(&snapshot);
+                let _ = self
+                    .route_failover
+                    .lock()
+                    .expect("route_failover")
+                    .on_network_transition(false, snapshot.offline, chrono::Utc::now());
                 let mut live = self.live();
                 live.offline = snapshot.offline;
                 self.settle(&mut live);
@@ -184,6 +238,8 @@ impl Inner {
             track.armed += 1;
             track.generation = 0;
             track.last = None;
+            track.last_online_token = None;
+            track.offline_since = None;
             waiting
         };
         let mut live = self.live();
@@ -208,6 +264,19 @@ impl Inner {
             .and_then(|s| s.kind)
     }
 
+    /// Process-ephemeral randomly keyed token for the active online network
+    /// (`None` when stopped or offline).
+    pub(super) fn ephemeral_network_token(&self) -> Option<u64> {
+        if !self.live().running {
+            return None;
+        }
+        self.network
+            .track()
+            .last
+            .as_ref()
+            .and_then(|s| snapshot_ephemeral_token(s, s.offline))
+    }
+
     /// One change from sail's network watch, while it runs.
     pub(super) fn on_network_change(self: &Arc<Self>, change: NetworkChange) {
         {
@@ -218,14 +287,41 @@ impl Inner {
                 return;
             }
         }
-        let missed = {
+        // The change's kind decides offline (sail's one definition).
+        let offline = change.change == "offline";
+        let now_inst = Instant::now();
+        let (missed, distinct_move) = {
             let mut track = self.network.track();
             let jumped = change.generation > track.generation + 1;
             let missed =
                 jumped && track.last.as_ref().map(same_place) != Some(same_place(&change.old));
+            if missed && change.old.offline && track.offline_since.is_none() {
+                track.offline_since = Some(now_inst);
+            }
+            let new_token = snapshot_ephemeral_token(&change.new, offline);
+            let distinct = match new_token {
+                None => {
+                    track.offline_since.get_or_insert(now_inst);
+                    false
+                }
+                Some(tok) => {
+                    let offline_dur = track
+                        .offline_since
+                        .take()
+                        .map(|since| now_inst.saturating_duration_since(since));
+                    let moved = match track.last_online_token {
+                        None => false,
+                        Some(prev) => {
+                            prev != tok || offline_dur.is_some_and(|d| d >= BRIEF_OFFLINE_BLIP)
+                        }
+                    };
+                    track.last_online_token = Some(tok);
+                    moved
+                }
+            };
             track.generation = change.generation;
             track.last = Some(change.new.clone());
-            missed
+            (missed, distinct)
         };
         if missed {
             // The watch kept only this change: the step that led to `old`
@@ -236,8 +332,21 @@ impl Inner {
                 kind_if(&change.old, change.old.offline),
             );
         }
-        // The change's kind decides offline (sail's one definition).
-        let offline = change.change == "offline";
+        let failover_actions = self
+            .route_failover
+            .lock()
+            .expect("route_failover")
+            .on_network_transition(distinct_move, offline, chrono::Utc::now());
+        if !failover_actions.is_empty() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let inner = self.clone();
+                handle.spawn(async move {
+                    for action in failover_actions {
+                        inner.execute_failover_action(action).await;
+                    }
+                });
+            }
+        }
         log_default_interface("changed", &change.new);
         self.local_dns_network(&change.new);
         self.on_network_with_kind(

@@ -34,9 +34,9 @@ use crate::Client;
 /// Minimum spacing between `proxy-profile` refreshes triggered by unknown
 /// `endpoint_key`s in a route-dispatch plan.
 const UNKNOWN_ENDPOINT_REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
-/// Minimum spacing between route-dispatch refreshes triggered by ingress
-/// failover switches.
-const FAILOVER_REFRESH_COOLDOWN: Duration = Duration::from_secs(15);
+/// Maximum offline blip duration within which returning to the exact same
+/// ephemeral network token does not force a cache-bypassing dispatch refresh.
+const BRIEF_OFFLINE_BLIP: Duration = Duration::from_secs(120);
 /// Minimum / maximum sleep interval for the background route-dispatch loop.
 const MIN_DISPATCH_TTL: Duration = Duration::from_secs(30);
 const MAX_DISPATCH_TTL: Duration = Duration::from_secs(3600);
@@ -91,19 +91,21 @@ impl RouteDispatchCell {
 }
 
 /// Minimum cooldown between `route-dispatch` refreshes triggered by an expired
-/// `report_token` (`401`/`403` on `route-reports`).
+/// `report_token` (`401`/`403` on `route-reports`) or an `observed_carrier` shift.
 const REPORT_TOKEN_REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// Internal state owned by [`Client`] for route dispatch refresh & telemetry
-/// reporting.
+/// reporting. Holds only an ephemeral per-process random-keyed `u64` network
+/// token—never raw IP addresses, prefixes, gateways, or persistent identifiers.
 pub(crate) struct RouteDispatchController {
     cached: Option<CachedRouteDispatch>,
     last_unknown_profile_refresh: Option<Instant>,
-    last_failover_refresh: Option<Instant>,
     last_report_token_refresh: Option<Instant>,
-    network_type: NetworkType,
-    /// Queued force-refresh request (e.g. host network change, wake, or
-    /// failover) to bypass a cached TTL once active and out of backoff.
+    last_carrier_refresh: Option<Instant>,
+    last_online_token: Option<u64>,
+    offline_since: Option<Instant>,
+    /// Queued force-refresh request (e.g. distinct network switch, wake, or
+    /// server-observed carrier shift) to bypass a cached TTL once active.
     pending_force_refresh: bool,
     dispatch_denied_until: Option<Instant>,
     dispatch_backoff_until: Option<Instant>,
@@ -122,9 +124,10 @@ impl Default for RouteDispatchController {
         Self {
             cached: None,
             last_unknown_profile_refresh: None,
-            last_failover_refresh: None,
             last_report_token_refresh: None,
-            network_type: NetworkType::Unknown,
+            last_carrier_refresh: None,
+            last_online_token: None,
+            offline_since: None,
             pending_force_refresh: false,
             dispatch_denied_until: None,
             dispatch_backoff_until: None,
@@ -169,17 +172,6 @@ pub(crate) fn to_core_policy(dispatch: &RouteDispatchResponse) -> RouteFailoverP
         entry_latency_thresholds_ms: thresholds,
     }
     .normalized()
-}
-
-/// Maps `ppvpn_core::NetworkKind` (from OS/mobile network notifications) to
-/// `ppvpn_account::route_dispatch::NetworkType`.
-pub(crate) fn map_network_kind(kind: Option<ppvpn_core::NetworkKind>) -> NetworkType {
-    match kind {
-        Some(ppvpn_core::NetworkKind::Wifi) => NetworkType::Wifi,
-        Some(ppvpn_core::NetworkKind::Cellular) => NetworkType::Cellular,
-        Some(ppvpn_core::NetworkKind::Ethernet) => NetworkType::Wired,
-        _ => NetworkType::Unknown,
-    }
 }
 
 /// Whether an HTTP status code represents a deterministic authorization or
@@ -257,14 +249,14 @@ fn sample_throughput_weight(sample: &RouteTelemetrySample) -> u128 {
 }
 
 /// Merges anonymized telemetry drained from standard and enhanced/tunnel cores
-/// by `endpoint_key`, attaches `network_type`, and truncates to the 16-sample
-/// batch cap. Cores without valid download throughput samples (`0`) are ignored
-/// for `download_bps_p50`; when multiple cores carry active downloads,
+/// by `(endpoint_key, 5m_window_bucket)`, sets `network_type` to `Unknown` for
+/// wire data minimization, and truncates to the 16-sample batch cap. Cores
+/// without valid download throughput samples (`0`) are ignored for
+/// `download_bps_p50`; when multiple cores carry active downloads,
 /// `download_bps_p50` is weighted by carried download byte volume rather than
 /// taking `.min()`. Strictly zero IP/PII.
 pub(crate) fn merge_telemetry_samples(
     samples: Vec<RouteTelemetrySample>,
-    network_type: NetworkType,
 ) -> Vec<RouteReportSample> {
     struct MergedEntry {
         report: RouteReportSample,
@@ -272,12 +264,13 @@ pub(crate) fn merge_telemetry_samples(
         weighted_bps_den: u128,
     }
 
-    let mut merged: BTreeMap<String, MergedEntry> = BTreeMap::new();
+    let mut merged: BTreeMap<(String, i64), MergedEntry> = BTreeMap::new();
     for sample in samples {
         let weight = sample_throughput_weight(&sample);
         let weighted_term = u128::from(sample.download_bps_p50).saturating_mul(weight);
+        let key = (sample.endpoint_key.clone(), sample.window_bucket_5m());
         merged
-            .entry(sample.endpoint_key.clone())
+            .entry(key)
             .and_modify(|entry| {
                 let existing = &mut entry.report;
                 existing.attempts = existing.attempts.saturating_add(sample.attempts);
@@ -301,6 +294,9 @@ pub(crate) fn merge_telemetry_samples(
                     existing.download_bps_p50 = u64::try_from(avg).unwrap_or(u64::MAX);
                 }
                 existing.window_seconds = existing.window_seconds.max(sample.window_seconds);
+                if sample.sampled_at > existing.sampled_at {
+                    existing.sampled_at = sample.sampled_at.clone();
+                }
                 existing.loss_ppm = if existing.attempts == 0 {
                     0
                 } else {
@@ -314,7 +310,7 @@ pub(crate) fn merge_telemetry_samples(
                     endpoint_key: sample.endpoint_key,
                     sampled_at: sample.sampled_at,
                     window_seconds: sample.window_seconds,
-                    network_type,
+                    network_type: NetworkType::Unknown,
                     attempts: sample.attempts,
                     successes: sample.successes,
                     handshake_timeouts: sample.handshake_timeouts,
@@ -485,7 +481,7 @@ impl Client {
             return None;
         }
         let team_id = self.current_team_id()?;
-        let network_type = {
+        {
             let mut ctrl = self.route_dispatch_ctrl();
             let now = Instant::now();
             if let Some(until) = ctrl.dispatch_denied_until {
@@ -512,16 +508,16 @@ impl Client {
                     return Some(rem.clamp(MIN_DISPATCH_TTL, MAX_DISPATCH_TTL));
                 }
             }
-            ctrl.network_type
-        };
+        }
         let team_for_req = team_id.clone();
         let result = self
             .bearer_api(session, move |token| {
                 let team = team_for_req.clone();
                 async move {
+                    // Omit `network_type` on the wire for client metadata minimization (#1087).
                     self.auth
                         .api()
-                        .route_dispatch(&token, &team, None, Some(network_type))
+                        .route_dispatch(&token, &team, None, None)
                         .await
                 }
             })
@@ -673,7 +669,7 @@ impl Client {
         let Some(team_id) = self.current_team_id() else {
             return;
         };
-        let (in_backoff, network_type, report_token) = {
+        let (in_backoff, report_token) = {
             let mut ctrl = self.route_dispatch_ctrl();
             let now = Instant::now();
             if ctrl.report_denied_until.is_some_and(|until| now >= until) {
@@ -689,7 +685,7 @@ impl Client {
                 .map(str::trim)
                 .filter(|tok| !tok.is_empty())
                 .map(str::to_string);
-            (denied || backed_off, ctrl.network_type, token)
+            (denied || backed_off, token)
         };
 
         // Always drain active cores so old windows are discarded even while
@@ -717,7 +713,7 @@ impl Client {
             );
             return;
         }
-        let batch = merge_telemetry_samples(raw_samples, network_type);
+        let batch = merge_telemetry_samples(raw_samples);
         if batch.is_empty() {
             return;
         }
@@ -742,10 +738,36 @@ impl Client {
         {
             let mut ctrl = self.route_dispatch_ctrl();
             match result {
-                Ok(_) => {
+                Ok(resp) => {
                     ctrl.report_denied_until = None;
                     ctrl.report_backoff_secs = 0;
                     ctrl.report_backoff_until = None;
+                    let carrier_changed = resp
+                        .observed_carrier
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|obs| !obs.is_empty())
+                        .is_some_and(|obs| {
+                            ctrl.cached
+                                .as_ref()
+                                .filter(|c| {
+                                    c.api_base == self.config.api_base && c.team_id == team_id
+                                })
+                                .map(|c| c.dispatch.carrier.trim())
+                                .filter(|cached| !cached.is_empty())
+                                .is_some_and(|cached| !cached.eq_ignore_ascii_case(obs))
+                        });
+                    if carrier_changed {
+                        let now = Instant::now();
+                        let cooled = ctrl.last_carrier_refresh.is_none_or(|last| {
+                            now.saturating_duration_since(last) >= REPORT_TOKEN_REFRESH_COOLDOWN
+                        });
+                        if cooled {
+                            ctrl.last_carrier_refresh = Some(now);
+                            ctrl.pending_force_refresh = true;
+                            wake_dispatch = Some(ctrl.refresh_notify.clone());
+                        }
+                    }
                 }
                 Err(error) => {
                     let (http_status, retry_after, rate_limited) = match &error {
@@ -813,66 +835,83 @@ impl Client {
         }
     }
 
-    /// Seeds the initial physical `NetworkType` detected at desktop startup
-    /// without replacing an already-observed specific network type.
-    pub(crate) fn seed_initial_network_type(&self, network_type: NetworkType) {
+    /// Seeds the initial process-ephemeral network token observed at core
+    /// startup without forcing a refresh or overwriting an existing token.
+    pub(crate) fn seed_initial_network_token(&self, token: u64) {
         let mut ctrl = self.route_dispatch_ctrl();
-        if ctrl.network_type == NetworkType::Unknown {
-            ctrl.network_type = network_type;
+        if ctrl.last_online_token.is_none() {
+            ctrl.last_online_token = Some(token);
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn current_route_dispatch_network_type(&self) -> NetworkType {
-        self.route_dispatch_ctrl().network_type
+    pub(crate) fn current_ephemeral_network_token(&self) -> Option<u64> {
+        let ctrl = self.route_dispatch_ctrl();
+        if ctrl.offline_since.is_some() {
+            None
+        } else {
+            ctrl.last_online_token
+        }
     }
 
-    /// Called when the host reports an OS network change; updates
-    /// `NetworkType`, marks `pending_force_refresh` when changed, clears any
-    /// local transport-only backoff on recovery to a concrete network, and
-    /// wakes the refresh loop only if a connection is currently active.
-    pub(crate) fn on_route_dispatch_network_change(&self, network_type: NetworkType) {
+    #[cfg(test)]
+    pub(crate) fn has_pending_route_dispatch_force_refresh(&self) -> bool {
+        self.route_dispatch_ctrl().pending_force_refresh
+    }
+
+    /// Evaluates an ephemeral per-process network token reported by desktop or
+    /// mobile link monitors (#1087):
+    /// - Going offline (`None`) records `offline_since` without firing requests.
+    /// - Moving to a distinct online token (including same-medium switches) or
+    ///   returning after `>= 120s` offline marks `pending_force_refresh = true`.
+    /// - Returning from a brief `< 120s` offline blip to the exact same token
+    ///   preserves a fresh cached plan while still clearing transport backoff.
+    pub(crate) fn on_route_dispatch_network_token(&self, ephemeral_token: Option<u64>) {
+        self.on_route_dispatch_network_token_at(ephemeral_token, Instant::now());
+    }
+
+    pub(crate) fn on_route_dispatch_network_token_at(
+        &self,
+        ephemeral_token: Option<u64>,
+        now: Instant,
+    ) {
         let is_active = self.is_route_dispatch_active();
         let notify = {
             let mut ctrl = self.route_dispatch_ctrl();
-            let changed = ctrl.network_type != network_type;
-            ctrl.network_type = network_type;
-            if changed {
-                ctrl.pending_force_refresh = true;
-                if network_type != NetworkType::Unknown && ctrl.dispatch_last_error_transport {
-                    ctrl.dispatch_backoff_until = None;
-                    ctrl.dispatch_backoff_secs = 0;
-                    ctrl.dispatch_last_error_transport = false;
+            let mut should_wake = false;
+            match ephemeral_token {
+                None => {
+                    ctrl.offline_since.get_or_insert(now);
+                }
+                Some(tok) => {
+                    let offline_dur = ctrl
+                        .offline_since
+                        .take()
+                        .map(|since| now.saturating_duration_since(since));
+                    let distinct_move = match ctrl.last_online_token {
+                        None => false,
+                        Some(prev) => {
+                            prev != tok || offline_dur.is_some_and(|d| d >= BRIEF_OFFLINE_BLIP)
+                        }
+                    };
+                    ctrl.last_online_token = Some(tok);
+                    if distinct_move {
+                        ctrl.pending_force_refresh = true;
+                        should_wake = true;
+                    }
+                    if ctrl.dispatch_last_error_transport {
+                        ctrl.dispatch_backoff_until = None;
+                        ctrl.dispatch_backoff_secs = 0;
+                        ctrl.dispatch_last_error_transport = false;
+                        should_wake = true;
+                    }
                 }
             }
-            is_active.then(|| ctrl.refresh_notify.clone())
+            (is_active && should_wake).then(|| ctrl.refresh_notify.clone())
         };
         if let Some(notify) = notify {
             notify.notify_one();
         }
-    }
-
-    /// Called when the monitor observes an automatic ingress failover switch on
-    /// a non-pinned node; triggers a throttled async `route-dispatch` refresh
-    /// while a connection is active.
-    pub(crate) fn on_ingress_failover_detected(&self) {
-        if !self.is_route_dispatch_active() {
-            return;
-        }
-        let notify = {
-            let mut ctrl = self.route_dispatch_ctrl();
-            let now = Instant::now();
-            let cooled = ctrl.last_failover_refresh.is_none_or(|last| {
-                now.saturating_duration_since(last) >= FAILOVER_REFRESH_COOLDOWN
-            });
-            if !cooled {
-                return;
-            }
-            ctrl.last_failover_refresh = Some(now);
-            ctrl.pending_force_refresh = true;
-            ctrl.refresh_notify.clone()
-        };
-        notify.notify_one();
     }
 
     /// Wakes the refresh loop without forcing a cache bypass when a connection
@@ -925,8 +964,10 @@ impl Client {
             }
             ctrl.cached = None;
             ctrl.last_unknown_profile_refresh = None;
-            ctrl.last_failover_refresh = None;
             ctrl.last_report_token_refresh = None;
+            ctrl.last_carrier_refresh = None;
+            ctrl.last_online_token = None;
+            ctrl.offline_since = None;
             ctrl.pending_force_refresh = false;
             ctrl.dispatch_denied_until = None;
             ctrl.dispatch_backoff_until = None;
@@ -977,7 +1018,7 @@ mod tests {
         for i in 1..25 {
             raw.push(telemetry(&format!("ep-{i:02}"), 2, 2, 30));
         }
-        let batch = merge_telemetry_samples(raw, NetworkType::Wifi);
+        let batch = merge_telemetry_samples(raw);
         assert_eq!(batch.len(), MAX_ROUTE_REPORT_SAMPLES);
         assert_eq!(batch[0].endpoint_key, "ep-00");
         assert_eq!(batch[0].attempts, 10);
@@ -985,7 +1026,7 @@ mod tests {
         assert_eq!(batch[0].handshake_timeouts, 2);
         assert_eq!(batch[0].loss_ppm, 200_000);
         assert_eq!(batch[0].stall_events, 2);
-        assert_eq!(batch[0].network_type, NetworkType::Wifi);
+        assert_eq!(batch[0].network_type, NetworkType::Unknown);
 
         let req = RouteReportsRequest::from_samples_truncated(&batch);
         let value = serde_json::to_value(&req.samples[0]).unwrap();
@@ -1014,10 +1055,7 @@ mod tests {
         primary_tun.download_sample_count = 12;
         primary_tun.stall_events = 0;
 
-        let merged_idle = merge_telemetry_samples(
-            vec![aux_idle.clone(), primary_tun.clone()],
-            NetworkType::Wifi,
-        );
+        let merged_idle = merge_telemetry_samples(vec![aux_idle.clone(), primary_tun.clone()]);
         assert_eq!(merged_idle.len(), 1);
         assert_eq!(merged_idle[0].download_bps_p50, 12_000_000);
         assert_eq!(merged_idle[0].stall_events, 0);
@@ -1030,8 +1068,7 @@ mod tests {
         aux_light.download_bytes = 200_000;
         aux_light.download_sample_count = 1;
 
-        let merged_weighted =
-            merge_telemetry_samples(vec![aux_light, primary_tun], NetworkType::Wifi);
+        let merged_weighted = merge_telemetry_samples(vec![aux_light, primary_tun]);
         assert!(
             merged_weighted[0].download_bps_p50 > 11_900_000,
             "expected primary-dominated weighted bps, got {}",
@@ -1042,8 +1079,25 @@ mod tests {
         let mut second_idle = aux_idle.clone();
         second_idle.attempts = 5;
         second_idle.successes = 5;
-        let merged_zero = merge_telemetry_samples(vec![aux_idle, second_idle], NetworkType::Wifi);
+        let merged_zero = merge_telemetry_samples(vec![aux_idle, second_idle]);
         assert_eq!(merged_zero[0].download_bps_p50, 0);
+    }
+
+    #[test]
+    fn merge_telemetry_keeps_distinct_5m_windows_separate_while_minimizing_network_type() {
+        let mut prior_window = telemetry("ep-00", 3, 2, 45);
+        prior_window.sampled_at = "2026-12-18T12:00:00Z".into();
+        let mut current_window = telemetry("ep-00", 4, 4, 38);
+        current_window.sampled_at = "2026-12-18T12:05:00Z".into();
+
+        let batch = merge_telemetry_samples(vec![prior_window, current_window]);
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].sampled_at, "2026-12-18T12:00:00Z");
+        assert_eq!(batch[0].attempts, 3);
+        assert_eq!(batch[0].network_type, NetworkType::Unknown);
+        assert_eq!(batch[1].sampled_at, "2026-12-18T12:05:00Z");
+        assert_eq!(batch[1].attempts, 4);
+        assert_eq!(batch[1].network_type, NetworkType::Unknown);
     }
 
     #[test]
@@ -1150,19 +1204,13 @@ mod tests {
     }
 
     #[test]
-    fn mobile_and_desktop_network_events_update_route_dispatch_network_type() {
-        assert_eq!(
-            map_network_kind(Some(ppvpn_core::NetworkKind::Wifi)),
-            NetworkType::Wifi
-        );
-        assert_eq!(
-            map_network_kind(Some(ppvpn_core::NetworkKind::Cellular)),
-            NetworkType::Cellular
-        );
-        assert_eq!(
-            map_network_kind(Some(ppvpn_core::NetworkKind::Ethernet)),
-            NetworkType::Wired
-        );
-        assert_eq!(map_network_kind(None), NetworkType::Unknown);
+    fn route_reports_response_deserializes_optional_observed_carrier() {
+        let without: ppvpn_account::route_dispatch::RouteReportsResponse =
+            serde_json::from_str(r#"{"accepted":2,"dropped":0}"#).unwrap();
+        assert_eq!(without.observed_carrier, None);
+
+        let with_carrier: ppvpn_account::route_dispatch::RouteReportsResponse =
+            serde_json::from_str(r#"{"accepted":2,"dropped":0,"observed_carrier":"cu"}"#).unwrap();
+        assert_eq!(with_carrier.observed_carrier.as_deref(), Some("cu"));
     }
 }

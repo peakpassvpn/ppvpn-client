@@ -48,6 +48,10 @@ impl Inner {
             tracing::debug!(%error, "sleep not told");
             return;
         }
+        self.route_failover
+            .lock()
+            .expect("route_failover")
+            .on_sleep(chrono::Utc::now());
         tracing::info!("the system goes to sleep");
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
@@ -69,7 +73,13 @@ impl Inner {
     fn tell_wake(&self) {
         // Not running, or no sleep told to this run: nothing to wake.
         match self.runtime.wake() {
-            Ok(()) => tracing::info!("the system woke"),
+            Ok(()) => {
+                self.route_failover
+                    .lock()
+                    .expect("route_failover")
+                    .on_wake(std::time::Instant::now(), chrono::Utc::now());
+                tracing::info!("the system woke");
+            }
             Err(error) => tracing::debug!(%error, "wake not told"),
         }
     }

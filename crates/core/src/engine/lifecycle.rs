@@ -349,12 +349,16 @@ impl Inner {
             }
         }
         let record_active = !failover_topos.is_empty();
-        {
+        let preserved_fixed = {
             let mut failover = self.route_failover.lock().expect("route_failover");
             failover.configure(failover_policy, failover_topos, failover_pins);
             failover.set_selected_node(Some(selected.clone()));
-        }
+            failover.fixed_selections()
+        };
         if running.is_some() {
+            for (group_tag, member_tag) in preserved_fixed {
+                let _ = self.runtime.select(&group_tag, &member_tag).await;
+            }
             self.runtime
                 .set_record_interval(record_active.then_some(std::time::Duration::from_secs(5)));
         }
@@ -592,11 +596,9 @@ impl Inner {
                 return;
             }
             if let Ok(groups) = groups {
-                failover_actions = self
-                    .route_failover
-                    .lock()
-                    .expect("route_failover")
-                    .on_groups_snapshot(&groups, Instant::now());
+                let mut failover = self.route_failover.lock().expect("route_failover");
+                failover.rotate_telemetry_if_due(now());
+                failover_actions = failover.on_groups_snapshot(&groups, Instant::now());
                 live.groups = groups.into_iter().map(|g| (g.tag.clone(), g)).collect();
             }
             if let Ok(traffic) = traffic {

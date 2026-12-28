@@ -19,6 +19,7 @@ mod probe;
 pub(crate) mod profile;
 pub mod request;
 pub mod route_failover;
+mod route_failover_telemetry;
 mod rulesets;
 mod runtime;
 mod state_dir;

@@ -1078,7 +1078,9 @@ impl Api {
             if let Some(instance_id) = instance_id.filter(|id| !id.is_empty()) {
                 pairs.append_pair("instance_id", instance_id);
             }
-            if let Some(network_type) = network_type {
+            if let Some(network_type) =
+                network_type.filter(|nt| *nt != crate::route_dispatch::NetworkType::Unknown)
+            {
                 pairs.append_pair("network_type", network_type.as_str());
             }
         }
@@ -1110,6 +1112,7 @@ impl Api {
             return Ok(crate::route_dispatch::RouteReportsResponse {
                 accepted: 0,
                 dropped: 0,
+                observed_carrier: None,
             });
         }
         let path = format!("{PATH_TEAMS_BASE}/{team_id}/route-reports");
@@ -2008,6 +2011,26 @@ mod tests {
         assert_eq!(
             resp.instances[0].backups[0].health_state,
             crate::route_dispatch::RouteHealthState::Degraded
+        );
+
+        // Minimized calls (`None` or `Unknown`) omit `network_type` from the wire URL (#1087).
+        let (base_min, server_min) = serve_once("200 OK", "", body).await;
+        let client_min = api(&base_min, true);
+        let _ = client_min
+            .route_dispatch(
+                "tok-1",
+                "team-42",
+                None,
+                Some(crate::route_dispatch::NetworkType::Unknown),
+            )
+            .await
+            .unwrap();
+        let req_min = server_min.await.unwrap();
+        assert!(
+            req_min.starts_with(
+                "GET /api/v1/teams/team-42/route-dispatch?protocols=anytls,vless,shadowsocks,sail HTTP/1.1"
+            ),
+            "expected omitted network_type query param, got: {req_min}"
         );
     }
 

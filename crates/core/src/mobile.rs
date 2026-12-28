@@ -184,6 +184,98 @@ impl NetworkState {
                 .is_ok_and(|ip| crate::hostipv6::global_unicast(&ip))
         }))
     }
+
+    /// Computes a process-ephemeral, randomly keyed network identity token
+    /// (`None` when offline) for detecting same-medium network switches in
+    /// memory without persisting, logging, or transmitting any IP/gateway data.
+    ///
+    /// Global/ULA IPv6 addresses are masked to their `/64` prefix and
+    /// link-local addresses are ignored so temporary SLAAC privacy rotations on
+    /// the same router prefix do not trigger false network-switch refreshes.
+    pub fn ephemeral_token(&self) -> Option<u64> {
+        let iface = self.interface.as_deref()?.trim();
+        if iface.is_empty() {
+            return None;
+        }
+        let gw = self
+            .gateway
+            .as_deref()
+            .and_then(|g| g.trim().parse::<std::net::IpAddr>().ok());
+        Some(compute_ephemeral_network_token(
+            iface,
+            None,
+            self.kind,
+            &self.addresses,
+            gw,
+        ))
+    }
+}
+
+pub(crate) fn compute_ephemeral_network_token(
+    interface: &str,
+    index: Option<u32>,
+    kind: Option<NetworkKind>,
+    addresses: &[String],
+    gateway: Option<std::net::IpAddr>,
+) -> u64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hash, Hasher};
+    use std::net::IpAddr;
+    use std::sync::OnceLock;
+
+    static PROCESS_HASH_KEY: OnceLock<RandomState> = OnceLock::new();
+
+    #[derive(Ord, PartialOrd, Eq, PartialEq, Hash)]
+    enum NormalizedNetAddr {
+        V4([u8; 4], u8),
+        V6Prefix64([u16; 4]),
+    }
+
+    let mut norm_addrs: Vec<NormalizedNetAddr> = addresses
+        .iter()
+        .filter_map(|raw| {
+            let (ip_str, prefix_opt) = match raw.trim().split_once('/') {
+                Some((ip, p)) => (ip, p.parse::<u8>().ok()),
+                None => (raw.trim(), None),
+            };
+            match ip_str.parse::<IpAddr>().ok()? {
+                IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() => {
+                    Some(NormalizedNetAddr::V4(v4.octets(), prefix_opt.unwrap_or(32)))
+                }
+                IpAddr::V6(v6)
+                    if !v6.is_loopback()
+                        && !v6.is_unspecified()
+                        && (v6.segments()[0] & 0xffc0) != 0xfe80 =>
+                {
+                    let s = v6.segments();
+                    Some(NormalizedNetAddr::V6Prefix64([s[0], s[1], s[2], s[3]]))
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    norm_addrs.sort_unstable();
+    norm_addrs.dedup();
+
+    let norm_gw = gateway.filter(|ip| match ip {
+        IpAddr::V4(v4) => !v4.is_loopback() && !v4.is_unspecified(),
+        IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unspecified(),
+    });
+
+    let mut hasher = PROCESS_HASH_KEY
+        .get_or_init(RandomState::new)
+        .build_hasher();
+    interface.hash(&mut hasher);
+    index.filter(|&i| i > 0).hash(&mut hasher);
+    kind.hash(&mut hasher);
+    norm_addrs.hash(&mut hasher);
+    norm_gw.hash(&mut hasher);
+    let token = hasher.finish();
+    if token == 0 {
+        1
+    } else {
+        token
+    }
 }
 
 /// sail's platform over what the host gave: the TUN it opened and, on Android,
