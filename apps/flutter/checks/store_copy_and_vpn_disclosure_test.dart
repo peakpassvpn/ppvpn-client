@@ -1,7 +1,7 @@
 // Store-channel empty-state copy (Apple 3.1.3(b) / Play Payments) and
 // Android first-connect VPN prominent disclosure (Play VpnService policy, #473).
 
-import 'package:flutter/material.dart' show MaterialApp;
+import 'package:material_ui/material_ui.dart' show MaterialApp;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';

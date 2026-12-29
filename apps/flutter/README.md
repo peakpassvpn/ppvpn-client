@@ -199,11 +199,11 @@ Pinned versions:
 
 | Component | Version | Pinned in |
 | --- | --- | --- |
-| Flutter | 3.47.7 | `scripts/install-flutter.sh` |
+| Flutter | 3.50.4 | `scripts/install-flutter.sh` |
 | flutter_rust_bridge | 2.13.0 | crate, Dart package and codegen |
-| forui | 0.27.6 | `pubspec.yaml` |
-| tray_manager | 0.8.0 | `pubspec.yaml` |
-| nativeapi | 0.5.2 | `pubspec.yaml` |
+| forui | 0.28.1 | `pubspec.yaml` |
+| tray_manager | 0.9.2 | `pubspec.yaml` |
+| nativeapi | 0.6.4 | `pubspec.yaml` |
 | window_manager | 0.5.2 | `pubspec.yaml` |
 
 ## Android distributions

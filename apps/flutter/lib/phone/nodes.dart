@@ -11,7 +11,7 @@ import '../icons.dart';
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/cupertino.dart' show CupertinoSliverRefreshControl;
+import 'package:cupertino_ui/cupertino_ui.dart' show CupertinoSliverRefreshControl;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:forui/forui.dart' show FTheme;

@@ -170,8 +170,9 @@ case $os in
     for key in CFBundleDisplayName LSApplicationCategoryType LSUIElement CFBundleLocalizations FLTEnableImpeller; do
       /usr/libexec/PlistBuddy -c "Delete :$key" "$plist" 2>/dev/null || true
     done
-    # Disable Impeller on macOS (Flutter 3.47.7) and fall back to Skia to avoid
-    # Metal glyph-atlas missing glyphs and page-switch stutter.
+    # Disable Impeller on macOS (re-evaluated on Flutter 3.50.4) and keep the
+    # Skia fallback because upstream macOS Metal lazy glyph-atlas issue
+    # flutter/flutter#197306 can still corrupt or drop glyphs after atlas failure.
     /usr/libexec/PlistBuddy \
       -c 'Add :CFBundleDisplayName string PPVPN' \
       -c 'Add :LSApplicationCategoryType string public.app-category.utilities' \

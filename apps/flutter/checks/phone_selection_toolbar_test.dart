@@ -1,9 +1,9 @@
-import 'package:flutter/cupertino.dart'
+import 'package:cupertino_ui/cupertino_ui.dart'
     show CupertinoTextSelectionToolbar, CupertinoTextSelectionToolbarButton;
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart'
-    show SelectableText, TextSelectionToolbar, TextSelectionToolbarTextButton;
 import 'package:flutter/widgets.dart';
+import 'package:material_ui/material_ui.dart'
+    show SelectableText, TextSelectionToolbar, TextSelectionToolbarTextButton;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ppvpn_flutter/main.dart';
 import 'package:ppvpn_flutter/phone/phone.dart';

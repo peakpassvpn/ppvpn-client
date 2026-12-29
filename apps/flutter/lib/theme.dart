@@ -4,13 +4,17 @@
 // DesktopDark, DesktopNodes, DesktopLogin). Pages take everything from
 // here and hard-code none of it.
 
-import 'package:flutter/cupertino.dart' show CupertinoTheme, CupertinoThemeData;
-import 'package:flutter/material.dart'
-    show ColorScheme, TextSelectionThemeData, Theme, ThemeData;
+import 'package:cupertino_ui/cupertino_ui.dart'
+    show CupertinoTheme, CupertinoThemeData, GlobalCupertinoLocalizations;
 import 'package:flutter/widgets.dart';
-import 'package:flutter_localizations/flutter_localizations.dart'
-    show GlobalCupertinoLocalizations, GlobalMaterialLocalizations;
 import 'package:forui/forui.dart';
+import 'package:material_ui/material_ui.dart'
+    show
+        ColorScheme,
+        GlobalMaterialLocalizations,
+        TextSelectionThemeData,
+        Theme,
+        ThemeData;
 
 import 'sample.dart' show forcedBrightness;
 import 'settings.dart';

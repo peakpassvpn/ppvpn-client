@@ -4,20 +4,20 @@
 # pinned here, from Flutter's release index for this version.
 set -euo pipefail
 
-version=3.47.7
+version=3.50.4
 dir=$1
 base=https://storage.googleapis.com/flutter_infra_release/releases
 
 case "$(uname -s)/$(uname -m)" in
   Linux/x86_64)
     archive=stable/linux/flutter_linux_$version-stable.tar.xz
-    sha=af7455f540df951184c7953fbe3cf884766e7541dacf8571f9f582db03dd6230 ;;
+    sha=42e2c5ae1fb14b1653570b17d5f7b30d11cc3fb412d03e695ef8150bb8abf468 ;;
   Darwin/arm64)
     archive=stable/macos/flutter_macos_arm64_$version-stable.zip
-    sha=dd9da574c3168460550117eb0e8dd0313ae934fabf64a82a6d557fff5fd1422e ;;
+    sha=1a2b7f8d79929ac65234d9e779f88be6f7ef94b1244abd694637c371ed72f8ed ;;
   MINGW*/x86_64 | MSYS*/x86_64)
     archive=stable/windows/flutter_windows_$version-stable.zip
-    sha=c2c875da25a1a1448d18ee4e8f398b2f6fce888b4775d8f9130538e16d826cb4 ;;
+    sha=e0a7cffff696d6ecb906d4d67b1366a2b35889927f833c47aa994266693bece2 ;;
   *) echo "no pinned Flutter for $(uname -s)/$(uname -m)" >&2; exit 1 ;;
 esac
 
