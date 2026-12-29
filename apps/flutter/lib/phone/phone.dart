@@ -13,7 +13,7 @@ import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/foundation.dart'
     show defaultTargetPlatform, TargetPlatform, ValueListenable;
-import 'package:flutter/cupertino.dart' show CupertinoPageRoute;
+import 'package:cupertino_ui/cupertino_ui.dart' show CupertinoPageRoute;
 import 'package:flutter/widgets.dart';
 
 import '../app_state.dart';

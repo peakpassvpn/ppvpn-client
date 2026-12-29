@@ -1,9 +1,9 @@
 // Phone inbox: touch-sized rows, pull to refresh, native pushed details.
 import 'dart:async';
 
-import 'package:flutter/cupertino.dart' show CupertinoSliverRefreshControl;
+import 'package:cupertino_ui/cupertino_ui.dart' show CupertinoSliverRefreshControl;
 import 'package:flutter/widgets.dart';
-import 'package:flutter/material.dart' show SelectableText;
+import 'package:material_ui/material_ui.dart' show SelectableText;
 
 import '../app_state.dart';
 import '../icons.dart';
