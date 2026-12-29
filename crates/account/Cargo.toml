@@ -13,17 +13,23 @@ description = "PPVPN backend account client: device-code login, credential rotat
 controlled-auto = []
 
 [dependencies]
-tokio = { version = "1", features = ["sync", "time", "net", "rt", "macros"] }
-# Reachability diagnostics (src/reachability.rs, #521): DoH messages, and TLS
-# handshakes to each address with ring and the web PKI roots, as reqwest's.
+tokio = { version = "1", features = ["io-util", "sync", "time", "net", "rt", "macros"] }
+# Reachability diagnostics and automatic DoH/ECH recovery (#521, #1084):
+# DoH messages, ring-backed HPKE for rustls ECH (zero aws-lc-sys conflict
+# with btls-sys), and hyper HTTP/1.1 recovery transport.
+bytes = "1"
 hickory-proto = { version = "0.26.1", default-features = false, features = ["std"] }
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false, features = ["client", "http1", "http2"] }
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1"
+zeroize = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 # The OS proxy for API calls (src/sysproxy.rs, #476): environment, macOS
-# SystemConfiguration, Windows WinINet.
-hyper-util = { version = "0.1.20", features = ["client-proxy", "client-proxy-system"] }
+# SystemConfiguration, Windows WinINet; tokio feature drives RecoveryTransport.
+hyper-util = { version = "0.1.20", features = ["client-proxy", "client-proxy-system", "tokio"] }
 http = "1"
 serde.workspace = true
 serde_json.workspace = true
@@ -31,8 +37,17 @@ tracing = "0.1"
 base64.workspace = true
 uuid = { version = "1", features = ["v4"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 windows-registry = "0.6"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+] }
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }

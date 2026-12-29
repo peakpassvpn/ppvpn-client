@@ -19,7 +19,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use ppvpn_account::api::ApiError;
 use ppvpn_account::route_dispatch::{
     NetworkType, RouteDispatchResponse, RouteReportSample, MAX_ROUTE_REPORT_SAMPLES,
 };
@@ -550,6 +549,7 @@ impl Client {
                     &dispatch,
                     now,
                 );
+                self.bootstrap_relay.invalidate();
                 let cached = route_dispatch_cache::load(
                     &self.config.data_dir,
                     &self.config.api_base,
@@ -585,7 +585,7 @@ impl Client {
                     crate::session::BearerApiError::Api(api_err) => (
                         api_err.status().map(|s| s.as_u16()),
                         api_err.retry_after(),
-                        matches!(api_err, ApiError::Transport(_)),
+                        api_err.is_transport(),
                     ),
                     crate::session::BearerApiError::Session(_) => (None, None, false),
                 };
@@ -989,6 +989,7 @@ impl Client {
             .set(AppliedRouteDispatch::default());
         if remove_file {
             route_dispatch_cache::remove(&self.config.data_dir);
+            self.bootstrap_relay.invalidate();
         }
     }
 }

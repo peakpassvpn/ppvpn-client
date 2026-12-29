@@ -298,6 +298,7 @@ impl Client {
     /// grace window and evaluates ephemeral network-token transitions for
     /// `route-dispatch` (#1087).
     pub(crate) fn on_desktop_network_event(&self, ephemeral_token: Option<u64>) {
+        self.auth.api().notify_network_changed();
         self.enhanced.network_changed();
         self.on_route_dispatch_network_token(ephemeral_token);
     }
@@ -306,6 +307,7 @@ impl Client {
     /// without a default-route change: grants `Enhanced` its post-wake settle
     /// window and triggers a fresh `route-dispatch` check.
     pub(crate) fn on_desktop_system_wake(&self) {
+        self.auth.api().notify_network_changed();
         self.enhanced.network_changed();
         self.request_route_dispatch_force_refresh();
     }
@@ -319,6 +321,7 @@ impl Client {
                 format!("MOBILE_NETWORK_INVALID: {error}"),
             )
         })?;
+        self.auth.api().notify_network_changed();
         let token = state.ephemeral_token();
         let result = self.standard.network_changed(state).map_err(Into::into);
         self.on_route_dispatch_network_token(token);

@@ -82,6 +82,9 @@ impl ApiErrorExt for ApiError {
     fn into_client_error(self) -> ClientError {
         match self {
             Self::Transport(error) => transport_error(&error),
+            Self::RecoveryTransport(detail) => {
+                ClientError::failed(ErrorCode::NetworkUnreachable, detail)
+            }
             Self::Status {
                 request,
                 status,

@@ -6,6 +6,7 @@
 //! FFI; enums and structs are `non_exhaustive` and only grow.
 
 pub mod block_notices;
+pub mod bootstrap_dialer;
 pub mod config;
 mod engine;
 pub mod error;
@@ -16,6 +17,7 @@ pub(crate) mod localdns;
 mod localproxy;
 mod logfmt;
 pub mod mobile;
+pub mod physical_net;
 mod probe;
 pub(crate) mod profile;
 pub mod request;

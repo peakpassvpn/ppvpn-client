@@ -24,6 +24,7 @@ mod auto_route_gate;
 #[cfg(feature = "controlled-auto")]
 #[allow(dead_code)]
 mod auto_route_profile;
+mod bootstrap_relay;
 mod compat;
 mod connection;
 mod core_ipc;
@@ -640,6 +641,7 @@ pub struct Client {
     route_dispatch_cell: route_dispatch::RouteDispatchCell,
     /// Route dispatch cache/refresh/reporting controller.
     route_dispatch_ctrl: Mutex<route_dispatch::RouteDispatchController>,
+    bootstrap_relay: Arc<bootstrap_relay::BootstrapRelay>,
     /// Both modes' states, folded into `snapshot.connection`.
     connection: Mutex<connection::ConnectionParts>,
     /// Serialises mode switches, including disconnect and reconnect.
@@ -943,6 +945,7 @@ impl Client {
     /// mode is not resumed on the next launch.
     pub fn shutdown(&self) {
         self.clear_route_dispatch(false);
+        self.runtime.block_on(self.bootstrap_relay.stop());
         self.shutdown_cores();
     }
 }
@@ -989,6 +992,11 @@ impl Client {
             device::remove_agent_files(&config.data_dir);
         }
         let api_client = Arc::new(api::client_api_for_config(&config));
+        let bootstrap_relay = Arc::new(bootstrap_relay::BootstrapRelay::new(
+            config.data_dir.clone(),
+            config.api_base.clone(),
+        ));
+        api_client.set_control_plane_relay(Some(bootstrap_relay.clone()));
         let auth = auth::client_auth(api_client, platform.clone());
         let snapshot = ClientSnapshot {
             selected_node_id: session::load_selection(&config.data_dir),
@@ -1051,6 +1059,7 @@ impl Client {
                 ingress_pins,
                 route_dispatch_cell,
                 route_dispatch_ctrl: Mutex::default(),
+                bootstrap_relay,
                 connection: Mutex::new(connection::ConnectionParts::default()),
                 mode_switch: tokio::sync::Mutex::new(()),
                 settings_change: tokio::sync::Mutex::new(()),
