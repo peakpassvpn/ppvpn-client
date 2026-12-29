@@ -220,8 +220,7 @@ fn build_callback_payload(event: &BlockNoticeEvent, explicit_locale: Option<&str
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use chrono::TimeZone;
+    use std::time::SystemTime;
 
     use super::*;
 
@@ -245,7 +244,7 @@ mod tests {
     #[test]
     fn callback_payload_carries_all_locale_variants_and_honors_explicit_language() {
         let event = BlockNoticeEvent {
-            at: chrono::Utc.with_ymd_and_hms(2026, 12, 29, 6, 0, 0).unwrap(),
+            at: SystemTime::UNIX_EPOCH.into(),
             domain: "example.com".into(),
             title: BTreeMap::from([
                 ("zh-CN".into(), "简体标题".into()),

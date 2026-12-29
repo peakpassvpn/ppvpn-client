@@ -122,7 +122,7 @@ struct Inner {
     /// Lazily enables runtime `routes()` and `dns_exchanges()` subscriptions
     /// when a profile declares non-empty `routing.block_notices`.
     want_route_events: std::sync::atomic::AtomicBool,
-    watch_routes_notify: tokio::sync::Notify,
+    watch_routes_notify: Arc<tokio::sync::Notify>,
 }
 
 impl Drop for Inner {
@@ -245,7 +245,7 @@ impl Engine {
             route_failover: Mutex::default(),
             block_notices: Mutex::default(),
             want_route_events: std::sync::atomic::AtomicBool::new(false),
-            watch_routes_notify: tokio::sync::Notify::new(),
+            watch_routes_notify: Arc::new(tokio::sync::Notify::new()),
             closing: rule_sets::Closing::default(),
             tun: tun::TunState::new(&config),
             network: network::NetworkState::default(),

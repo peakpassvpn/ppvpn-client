@@ -925,6 +925,7 @@ pub(super) fn spawn_watcher(inner: &Arc<Inner>) -> Option<JoinHandle<()>> {
     let mut routes = want_now.then(|| inner.runtime.routes());
     let mut exchanges = want_now.then(|| inner.runtime.dns_exchanges());
     let mut route_streams_taken = want_now;
+    let route_notify = inner.watch_routes_notify.clone();
     let weak: Weak<Inner> = Arc::downgrade(inner);
     Some(handle.spawn(async move {
         let mut switches_open = true;
@@ -936,11 +937,7 @@ pub(super) fn spawn_watcher(inner: &Arc<Inner>) -> Option<JoinHandle<()>> {
                 if route_streams_taken {
                     std::future::pending::<()>().await;
                 } else {
-                    let Some(inner) = weak.upgrade() else {
-                        std::future::pending::<()>().await;
-                        return;
-                    };
-                    inner.watch_routes_notify.notified().await;
+                    route_notify.notified().await;
                 }
             };
             tokio::select! {

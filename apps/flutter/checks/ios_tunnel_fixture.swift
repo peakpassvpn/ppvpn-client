@@ -28,6 +28,28 @@ struct FileManager {
   }
 }
 struct NEProviderStopReason { let rawValue = 1 }
+struct UNNotificationSound {
+  static let `default` = UNNotificationSound()
+}
+final class UNMutableNotificationContent {
+  var title = ""
+  var body = ""
+  var sound: UNNotificationSound?
+}
+struct UNNotificationRequest {
+  let identifier: String
+  let content: UNMutableNotificationContent
+  let trigger: Any?
+}
+final class UNUserNotificationCenter {
+  private static let shared = UNUserNotificationCenter()
+  static var posted: [UNNotificationRequest] = []
+  static func current() -> UNUserNotificationCenter { shared }
+  func add(_ request: UNNotificationRequest, withCompletionHandler: ((Error?) -> Void)?) {
+    Self.posted.append(request)
+    withCompletionHandler?(nil)
+  }
+}
 class NEPacketTunnelNetworkSettings {}
 class NEPacketTunnelProvider {
   var settings: [(Error?) -> Void] = []
@@ -80,16 +102,19 @@ class TunnelHost {
   static var networks = 0
   static var lastSocketPath: String?
   static var lastStateDir: String?
+  static var notices: [((String) -> Void)?] = []
   static var exits: [(String) -> Void] = []
   static var failStart = false
   static func tunSettings() throws -> TunSettings { TunSettings() }
   static func networkChanged(_ json: String) -> String? { networks += 1; return nil }
   static func start(fd: Int32, socketPath: String, stateDir: String,
+                    notice: ((String) -> Void)? = nil,
                     exit: @escaping (String) -> Void) throws -> TunnelHost {
     if failStart { throw TunnelError("start failed") }
     starts += 1
     lastSocketPath = socketPath
     lastStateDir = stateDir
+    notices.append(notice)
     exits.append(exit)
     return TunnelHost()
   }
@@ -130,6 +155,8 @@ func reset() {
   TunnelHost.networks = 0
   TunnelHost.lastSocketPath = nil
   TunnelHost.lastStateDir = nil
+  TunnelHost.notices = []
   TunnelHost.exits = []
   TunnelHost.failStart = false
+  UNUserNotificationCenter.posted = []
 }

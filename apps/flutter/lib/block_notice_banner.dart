@@ -187,7 +187,7 @@ class BlockNoticeBanner extends StatelessWidget {
                               key: const ValueKey('block-notice-learn-more'),
                               kind: ButtonKind.secondary,
                               label: copy.learnMoreLabel,
-                              trailingIcon: AppIcons.arrowUpRight,
+                              icon: AppIcons.arrowUpRight,
                               onPress: () {
                                 final opener =
                                     onOpenHelpUrl ?? openBlockNoticeHelpUrl;

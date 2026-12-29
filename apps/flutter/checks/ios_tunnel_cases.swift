@@ -95,4 +95,22 @@ do {
   stop(provider)
   expect(completions == [false] && TunnelHost.starts == 0, "failed native startup was retried or completed twice")
 }
-print("5 provider lifecycle cases passed")
+
+// Block notice callbacks post localized UNNotificationRequests keyed by domain.
+do {
+  reset()
+  let provider = PacketTunnelProvider()
+  provider.startTunnel(options: nil) { _ in }
+  settings(provider)(nil)
+  monitor().delayed()()
+  expect(TunnelHost.notices.count == 1 && TunnelHost.notices[0] != nil, "notice callback was not registered")
+  TunnelHost.notices[0]?(
+    #"{"domain":"example.com","title":"Policy notice","message":"Blocked by active profile."}"#
+  )
+  expect(UNUserNotificationCenter.posted.count == 1, "expected one local notification request")
+  expect(UNUserNotificationCenter.posted[0].identifier == "ppvpn-block-example.com", "unexpected notification identifier")
+  expect(UNUserNotificationCenter.posted[0].content.title == "Policy notice", "unexpected notification title")
+  expect(UNUserNotificationCenter.posted[0].content.body == "Blocked by active profile.", "unexpected notification body")
+  stop(provider)
+}
+print("6 provider lifecycle cases passed")

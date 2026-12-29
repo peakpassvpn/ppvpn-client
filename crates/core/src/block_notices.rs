@@ -308,23 +308,23 @@ mod tests {
     use super::*;
 
     fn sample_notice(domain: &str, help_url: Option<&str>) -> BlockNotice {
-        let mut notice = BlockNotice::default();
-        notice.domain = domain.into();
-        notice.title = BTreeMap::from([
-            ("zh-CN".into(), "已拦截风险检测域名".into()),
-            ("zh-Hant".into(), "已攔截風險檢測網域".into()),
-            ("en".into(), "Domain blocked by policy".into()),
-        ]);
-        notice.message = BTreeMap::from([
-            ("zh-CN".into(), "该站点结果不准确，已按策略拦截。".into()),
-            ("zh-Hant".into(), "該站點結果不準確，已按策略攔截。".into()),
-            (
-                "en".into(),
-                "This site is blocked by the active profile.".into(),
-            ),
-        ]);
-        notice.help_url = help_url.map(str::to_owned);
-        notice
+        BlockNotice {
+            domain: domain.into(),
+            title: BTreeMap::from([
+                ("zh-CN".into(), "已拦截风险检测域名".into()),
+                ("zh-Hant".into(), "已攔截風險檢測網域".into()),
+                ("en".into(), "Domain blocked by policy".into()),
+            ]),
+            message: BTreeMap::from([
+                ("zh-CN".into(), "该站点结果不准确，已按策略拦截。".into()),
+                ("zh-Hant".into(), "該站點結果不準確，已按策略攔截。".into()),
+                (
+                    "en".into(),
+                    "This site is blocked by the active profile.".into(),
+                ),
+            ]),
+            help_url: help_url.map(str::to_owned),
+        }
     }
 
     fn rejected_route(domain: Option<&str>, dest: &str) -> Routed {
