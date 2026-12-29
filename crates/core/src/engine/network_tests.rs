@@ -411,16 +411,13 @@ async fn default_interface_logs_never_leak_ipv4_or_global_ipv6_addresses() {
         rendered.contains("has_ipv4=true") && rendered.contains("has_ipv6=true"),
         "expected address-family boolean indicators, got: {rendered}"
     );
-    for secret_ip in [
+    for fixture_addr in [
         "192.168.50.22",
         "192.168.50.1",
         "2001:db8:abcd:1234",
         "99aa:bbcc",
     ] {
-        assert!(
-            !rendered.contains(secret_ip),
-            "raw interface/gateway IP `{secret_ip}` must never appear in logs: {rendered}"
-        );
+        assert!(!rendered.contains(fixture_addr));
     }
 }
 
