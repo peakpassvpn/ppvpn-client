@@ -27,7 +27,7 @@ repository = "https://github.com/peakpassvpn/ppvpn-client"
 # tools/embed-patch-check.py).
 # auto-reload is not among sail's defaults and must stay on: without it the
 # runtime does not follow certificate files that change on disk.
-sail = { git = "https://github.com/peakpassvpn/sail.git", tag = "v0.26.3", features = ["auto-reload"] }
+sail = { git = "https://github.com/peakpassvpn/sail.git", tag = "v0.26.5", features = ["auto-reload"] }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["serde", "std", "clock"] }
 idna = "1"
@@ -40,11 +40,11 @@ serde_json = "1"
 # forks, so a crate that links sail must patch the same. Keep in step with
 # the sail rev (CI compares them).
 [patch.crates-io]
-btls = { git = "https://github.com/peakpassvpn/btls.git", rev = "f29a74c7ea16d0a5c3a15be3bcf6b39f37f32f52" }
-btls-sys = { git = "https://github.com/peakpassvpn/btls.git", rev = "f29a74c7ea16d0a5c3a15be3bcf6b39f37f32f52" }
+btls = { git = "https://github.com/peakpassvpn/btls.git", rev = "48dd9b96d6dd785c9bdba7a61a8710b62f506f77" }
+btls-sys = { git = "https://github.com/peakpassvpn/btls.git", rev = "48dd9b96d6dd785c9bdba7a61a8710b62f506f77" }
 # One revision for both; FORK.md there says what each carries.
-quinn = { git = "https://github.com/peakpassvpn/quinn.git", rev = "9cd83d327a3b28c3aa7926e625f98f7a7148bd4e" }
-quinn-proto = { git = "https://github.com/peakpassvpn/quinn.git", rev = "9cd83d327a3b28c3aa7926e625f98f7a7148bd4e" }
+quinn = { git = "https://github.com/peakpassvpn/quinn.git", rev = "911c6613921da195596910a570269406ca2c6e85" }
+quinn-proto = { git = "https://github.com/peakpassvpn/quinn.git", rev = "911c6613921da195596910a570269406ca2c6e85" }
 
 # The mobile tunnel host as the iOS extension links it
 # (crates/tunnel-host/scripts/build-xcframework.sh): sail's dist-mobile, thin
