@@ -253,6 +253,30 @@ class AndroidRelease(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no release metadata"):
             apk.site_files(self.out, SITE, "stable", "0.4.0", 1234)
 
+    def test_site_builder_writes_plain_text_release_notes_into_android_feed(self):
+        self.package()
+        release(self.out)
+        notes_dir = self.root / "notes"
+        notes_dir.mkdir()
+        (notes_dir / "0.4.0.md").write_text(
+            "# 0.4.0 发行说明\n\n"
+            "引擎 `ppvpn-core` 与移动端都是 0.4.0。\n\n"
+            "## 主要变化\n\n"
+            "- **内核升级。** 升级 `sail` 并支持应用内查看更新说明。\n",
+            encoding="utf-8",
+        )
+        web = self.root / "site-with-notes"
+        site.build(str(self.out), "v0.4.0", "stable", DOWNLOAD, SITE, str(web),
+                   installers_on_site=True, notes_dir=str(notes_dir))
+        pointer = json.loads((web / "android/stable/latest.json").read_text(encoding="utf-8"))
+        self.assertIn("release_notes", pointer)
+        self.assertNotIn("0.4.0 发行说明", pointer["release_notes"])
+        self.assertIn("主要变化\n\n• 内核升级。 升级 sail 并支持应用内查看更新说明。", pointer["release_notes"])
+        with self.assertRaisesRegex(ValueError, "release notes must be a string"):
+            apk.site_files(self.out, SITE, "stable", "0.4.0", 1234, notes=123)
+        with self.assertRaisesRegex(ValueError, "exceeds safe size limit"):
+            apk.site_files(self.out, SITE, "stable", "0.4.0", 1234, notes="x" * (apk.MAX_FEED_BYTES + 1))
+
     def test_site_origin_refusals_before_writes(self):
         self.package()
         release(self.out)

@@ -1152,7 +1152,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          sparse-checkout: tools/desktop/ci
+          sparse-checkout: |
+            tools/desktop/ci
+            docs/releases
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: desktop-*
@@ -1223,7 +1225,7 @@ jobs:
           # shellcheck disable=SC2086
           python3 tools/desktop/ci/update_site.py build --assets release --tag "$TAG" --channel "$CHANNEL" \
             --download-base "https://github.com/$GITHUB_REPOSITORY/releases/download" \
-            --site-base "$SITE_BASE" --out site --installers-on-site $CURRENT $downgrade
+            --site-base "$SITE_BASE" --out site --installers-on-site --notes-dir docs/releases $CURRENT $downgrade
       - name: SHA256SUMS
         run: cd release && sha256sum -- * >../SHA256SUMS && mv ../SHA256SUMS . && cat SHA256SUMS
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -1345,7 +1347,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          sparse-checkout: tools/desktop/ci
+          sparse-checkout: |
+            tools/desktop/ci
+            docs/releases
       # Stable releases are the tags vX.Y.Z that are not prereleases, from
       # v0.6.0 on: v0.5.21 and before are the Go core's releases, which
       # carry no installer. "Newest" is the highest version, not the latest
@@ -1449,7 +1453,8 @@ jobs:
         run: |
           set -eu
           python3 tools/desktop/ci/update_site.py build --assets newest --tag "$NEWEST" --channel stable \
-            --download-base "$DOWNLOAD_BASE" --site-base "$SITE_BASE" --out site --installers-on-site
+            --download-base "$DOWNLOAD_BASE" --site-base "$SITE_BASE" --out site --installers-on-site \
+            --notes-dir docs/releases
           python3 tools/desktop/ci/update_site.py check site/desktop/channels/stable.json --channel stable
       # The dev channel is retired (dev builds are never published), but
       # earlier macOS and Windows dev installs still poll

@@ -35,10 +35,13 @@ const _channel = MethodChannel('ppvpn/update');
 
 /// A newer build in the Android APK feed.
 class UpdateNotice {
-  const UpdateNotice({required this.version});
+  const UpdateNotice({required this.version, this.notes});
 
   /// As shown: x.y.z with the build code ("0.6.4 (3)").
   final String version;
+
+  /// Optional plain-text release notes from the website APK feed.
+  final String? notes;
 }
 
 /// How an APK update check the user asked for ended (WinSparkle and Sparkle show their own).
@@ -329,9 +332,13 @@ class Updates {
       checked.value = null;
       try {
         final next = await _channel.invokeMapMethod<String, Object?>('check');
+        final rawNotes = (next?['releaseNotes'] as String?)?.trim();
         notice.value = next == null
             ? null
-            : UpdateNotice(version: '${next['version']} (${next['versionCode']})');
+            : UpdateNotice(
+                version: '${next['version']} (${next['versionCode']})',
+                notes: (rawNotes == null || rawNotes.isEmpty) ? null : rawNotes,
+              );
         checked.value = next == null ? CheckResult.upToDate : CheckResult.available;
       } on PlatformException catch (error) {
         debugPrint('APK update check: $error');

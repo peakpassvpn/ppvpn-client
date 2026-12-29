@@ -445,6 +445,8 @@ class _AvailableUpdate extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = Tokens.of(context);
     final s = S.current;
+    final notes = notice.notes?.trim();
+    final hasNotes = notes != null && notes.isNotEmpty;
     final description = Row(
       children: [
         Icon(AppIcons.arrowDown, size: 14, color: t.accent),
@@ -454,13 +456,45 @@ class _AvailableUpdate extends StatelessWidget {
         ),
       ],
     );
+    final notesBox = hasNotes
+        ? Container(
+            key: const ValueKey('update-release-notes'),
+            margin: const EdgeInsets.only(top: 8),
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: t.sunk,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: t.line, width: 0.5),
+            ),
+            child: Text(notes, style: t.note.copyWith(height: 1.45)),
+          )
+        : null;
     return LayoutBuilder(
       builder: (context, constraints) => constraints.maxWidth < 420
           ? Column(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [description, const SizedBox(height: 10), ...actions, const SizedBox(height: 12)],
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                description,
+                ?notesBox,
+                const SizedBox(height: 10),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: Wrap(spacing: 8, runSpacing: 8, children: actions),
+                ),
+                const SizedBox(height: 12),
+              ],
             )
-          : _SubRow(children: [Expanded(child: description), const SizedBox(width: 8), ...actions]),
+          : Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _SubRow(children: [Expanded(child: description), const SizedBox(width: 8), ...actions]),
+                if (notesBox != null)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(20 + Tokens.rowIconSize + 14, 0, 20, 12),
+                    child: notesBox,
+                  ),
+              ],
+            ),
     );
   }
 }

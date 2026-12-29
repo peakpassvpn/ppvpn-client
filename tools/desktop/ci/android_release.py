@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 PACKAGE = "com.peakpassvpn.ppvpn"
 MAX_APK_BYTES = 512 * 1024 * 1024
+MAX_FEED_BYTES = 60 * 1024
 
 
 def digest(path):
@@ -64,7 +65,7 @@ def package(apk, out, version, code, signer, apksigner, apkanalyzer):
     (out / "release-meta-android-apk.json").write_text(json.dumps(meta, indent=2) + "\n")
 
 
-def site_files(assets, site_base, channel, expected_version, expected_build):
+def site_files(assets, site_base, channel, expected_version, expected_build, notes=None):
     """Optional for historical desktop releases. Metadata, when present,
     must match the current release and its APK before any site is written."""
     path = Path(assets) / "release-meta-android-apk.json"
@@ -88,7 +89,16 @@ def site_files(assets, site_base, channel, expected_version, expected_build):
         raise ValueError("APK site must be an HTTPS base URL")
     relative = f"android/{channel}/{meta['version']}/{meta['version_code']}/{meta['file']}"
     pointer = {**meta, "url": site_base.rstrip("/") + "/" + relative}
-    return {f"android/{channel}/latest.json": json.dumps(pointer, indent=2) + "\n"}, {relative: str(source)}
+    if notes is not None:
+        if not isinstance(notes, str):
+            raise ValueError("APK release notes must be a string")
+        cleaned_notes = notes.strip()
+        if cleaned_notes:
+            pointer["release_notes"] = cleaned_notes
+    serialized = json.dumps(pointer, indent=2, ensure_ascii=False) + "\n"
+    if len(serialized.encode("utf-8")) > MAX_FEED_BYTES:
+        raise ValueError("APK update feed exceeds safe size limit")
+    return {f"android/{channel}/latest.json": serialized}, {relative: str(source)}
 
 
 if __name__ == "__main__":

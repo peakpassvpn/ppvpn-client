@@ -30,7 +30,7 @@ class UpdatePlugin(private val activity: Activity, messenger: BinaryMessenger) :
     private val feed = BuildConfig.PPVPN_UPDATE_FEED
 
     private data class Candidate(val version: String, val code: Long, val url: URL,
-        val length: Long, val sha256: String)
+        val length: Long, val sha256: String, val notes: String? = null)
 
     init {
         channel.setMethodCallHandler { call, result ->
@@ -39,7 +39,13 @@ class UpdatePlugin(private val activity: Activity, messenger: BinaryMessenger) :
                 "check" -> run(result) {
                     val latest = check()
                     candidate = latest
-                    latest?.let { mapOf("version" to it.version, "versionCode" to it.code) }
+                    latest?.let {
+                        buildMap<String, Any> {
+                            put("version", it.version)
+                            put("versionCode", it.code)
+                            if (it.notes != null) put("releaseNotes", it.notes)
+                        }
+                    }
                 }
                 "install" -> {
                     if (feed.isEmpty()) result.error("unavailable", "No APK update feed", null)
@@ -128,8 +134,16 @@ class UpdatePlugin(private val activity: Activity, messenger: BinaryMessenger) :
         } finally { connection.disconnect() }
         require(json.getInt("schema") == 1 && json.getString("distribution") == "apk"
             && json.getString("package") == activity.packageName) { "Wrong APK update feed" }
+        val rawNotes = if (!json.has("release_notes") || json.isNull("release_notes")) "" else {
+            val field = json.get("release_notes")
+            require(field is String) { "Invalid APK release_notes" }
+            field.trim()
+        }
+        val notes = rawNotes.ifEmpty { null }?.let {
+            if (it.length > MAX_RELEASE_NOTES_CHARS) it.take(MAX_RELEASE_NOTES_CHARS - 1).trimEnd() + "…" else it
+        }
         val next = Candidate(json.getString("version"), json.getLong("version_code"),
-            URL(json.getString("url")), json.getLong("length"), json.getString("sha256"))
+            URL(json.getString("url")), json.getLong("length"), json.getString("sha256"), notes)
         require(next.version.matches(Regex("[0-9]+\\.[0-9]+\\.[0-9]+"))
             && next.code in 1..2_100_000_000L && next.length in 1..MAX_APK_BYTES
             && next.sha256.matches(Regex("[0-9a-f]{64}"))) { "Invalid APK metadata" }
@@ -205,6 +219,7 @@ class UpdatePlugin(private val activity: Activity, messenger: BinaryMessenger) :
 
     private companion object {
         const val MAX_APK_BYTES = 512L * 1024 * 1024
+        const val MAX_RELEASE_NOTES_CHARS = 8_000
         fun hex(bytes: ByteArray) = bytes.joinToString("") { "%02x".format(it.toInt() and 255) }
     }
 }

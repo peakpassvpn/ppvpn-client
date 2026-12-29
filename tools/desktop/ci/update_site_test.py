@@ -116,6 +116,7 @@ class Build(unittest.TestCase):
             self.assertEqual(item.find(f"{SPARKLE_NS}shortVersionString").text, "0.4.0")
             self.assertEqual(item.find(f"{SPARKLE_NS}minimumSystemVersion").text, MIN_OS[platform])
             self.assertEqual(item.find("pubDate").text, "Sun, 01 Nov 2026 08:00:00 +0000")
+            self.assertIsNone(item.find("description"))
             self.assertIsNone(item.find(f"{SPARKLE_NS}releaseNotesLink"))
             enclosure = item.find("enclosure")
             self.assertEqual(enclosure.get("url"), f"{DOWNLOAD}/v0.4.0/{FILES[platform]}")
@@ -126,6 +127,36 @@ class Build(unittest.TestCase):
                 self.assertEqual(enclosure.get(f"{SPARKLE_NS}installerArguments"), "/S")
             else:
                 self.assertIsNone(enclosure.get(f"{SPARKLE_NS}os"))
+
+    def test_feeds_embed_sanitized_release_notes_from_markdown(self):
+        release(self.assets.name)
+        with tempfile.TemporaryDirectory() as notes_dir:
+            with open(os.path.join(notes_dir, "0.4.0.md"), "w", encoding="utf-8") as f:
+                f.write(
+                    "# 0.4.0 发行说明\n\n"
+                    "引擎 `ppvpn-core` 与桌面客户端都是 0.4.0（详见 [宿主接入](../host-integration.md)）。\n\n"
+                    "## 主要变化\n\n"
+                    "- **升级 `sail` 并加固转义。** 拒绝 `<script>alert(1)</script>`、`a**b**c` 与 `a]]>b` 注入。\n"
+                    "  续行说明保留在同一条目内。\n"
+                )
+            site.build(self.assets.name, "v0.4.0", "stable", DOWNLOAD, SITE, self.out.name, notes_dir=notes_dir)
+        for platform in site.SPARKLE:
+            path = os.path.join(self.out.name, "desktop", "stable", f"appcast-{platform}.xml")
+            root = ET.parse(path).getroot()
+            item = root.find("channel/item")
+            self.assertIsNone(item.find(f"{SPARKLE_NS}releaseNotesLink"))
+            desc = item.findtext("description")
+            self.assertIsNotNone(desc)
+            self.assertNotIn("0.4.0 发行说明", desc)
+            self.assertIn("<p>引擎 <code>ppvpn-core</code> 与桌面客户端都是 0.4.0（详见 宿主接入）。</p>", desc)
+            self.assertIn("<h3>主要变化</h3>", desc)
+            self.assertIn(
+                "<li><strong>升级 <code>sail</code> 并加固转义。</strong> 拒绝 "
+                "<code>&lt;script&gt;alert(1)&lt;/script&gt;</code>、<code>a**b**c</code> 与 "
+                "<code>a]]&gt;b</code> 注入。 续行说明保留在同一条目内。</li>",
+                desc,
+            )
+            self.assertNotIn("<script>", desc)
 
     def test_installers_on_site(self):
         release(self.assets.name)

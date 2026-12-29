@@ -59,6 +59,7 @@ prompt.
 import argparse
 import datetime
 import hashlib
+import html
 import json
 import os
 import re
@@ -80,6 +81,173 @@ INSTALL_KEYS = ("install_file", "install_url", "install_length", "install_sha256
 REPOSITORY = "peakpassvpn/ppvpn-client"
 HOMEPAGE = "https://www.peakpassvpn.com"
 FEED_TITLES = {"macos-arm64": "PPVPN for macOS", "macos-x64": "PPVPN for macOS", "windows-x64": "PPVPN for Windows"}
+MAX_PLAIN_NOTES_CHARS = 8000
+_INLINE_CODE_RE = re.compile(r"`([^`]+)`")
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_MD_BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
+
+
+def load_release_notes_markdown(notes_dir, version):
+    """Reads <notes_dir>/<version>.md when present and non-empty."""
+    if not notes_dir:
+        return None
+    if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        raise Refused(f"invalid version for release notes: {version!r}")
+    path = os.path.join(notes_dir, f"{version}.md")
+    if not os.path.isfile(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        text = f.read().replace("\r\n", "\n").replace("\r", "\n").strip()
+    return text or None
+
+
+def _inline_markdown_to_html(text):
+    clean = text.replace("\x00", "")
+    codes = []
+
+    def stash_code(match):
+        idx = len(codes)
+        codes.append(f"<code>{html.escape(match.group(1), quote=False)}</code>")
+        return f"\x00{idx}\x00"
+
+    stashed = _INLINE_CODE_RE.sub(stash_code, clean)
+    unlinked = _MD_LINK_RE.sub(r"\1", stashed)
+    escaped = html.escape(unlinked, quote=False)
+    bolded = _MD_BOLD_RE.sub(r"<strong>\1</strong>", escaped)
+    for idx, rendered_code in enumerate(codes):
+        bolded = bolded.replace(f"\x00{idx}\x00", rendered_code)
+    return bolded
+
+
+def _inline_markdown_to_text(text):
+    clean = text.replace("\x00", "")
+    codes = []
+
+    def stash_code(match):
+        idx = len(codes)
+        codes.append(match.group(1))
+        return f"\x00{idx}\x00"
+
+    stashed = _INLINE_CODE_RE.sub(stash_code, clean)
+    unlinked = _MD_LINK_RE.sub(r"\1", stashed)
+    unbolded = _MD_BOLD_RE.sub(r"\1", unlinked)
+    for idx, raw_code in enumerate(codes):
+        unbolded = unbolded.replace(f"\x00{idx}\x00", raw_code)
+    return unbolded
+
+
+def markdown_to_html(markdown_text):
+    """Renders docs/releases/<version>.md into minimal, HTML-escaped markup
+    suitable for Sparkle 2 and WinSparkle <description> panes."""
+    if not markdown_text:
+        return None
+    blocks = []
+    paragraph = []
+    bullets = []
+
+    def flush_paragraph():
+        if paragraph:
+            blocks.append(f"<p>{' '.join(paragraph)}</p>")
+            paragraph.clear()
+
+    def flush_bullets():
+        if bullets:
+            items = "".join(f"<li>{item}</li>" for item in bullets)
+            blocks.append(f"<ul>{items}</ul>")
+            bullets.clear()
+
+    for raw_line in markdown_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            flush_paragraph()
+            flush_bullets()
+            continue
+        if stripped.startswith("# "):
+            flush_paragraph()
+            flush_bullets()
+            continue
+        heading = re.match(r"^#{2,6}\s+(.+)$", stripped)
+        if heading:
+            flush_paragraph()
+            flush_bullets()
+            blocks.append(f"<h3>{_inline_markdown_to_html(heading.group(1).strip())}</h3>")
+            continue
+        if stripped.startswith("- "):
+            flush_paragraph()
+            bullets.append(_inline_markdown_to_html(stripped[2:].strip()))
+            continue
+        if bullets and raw_line.startswith(("  ", "\t")):
+            bullets[-1] = f"{bullets[-1]} {_inline_markdown_to_html(stripped)}"
+            continue
+        if stripped.startswith("|") and stripped.endswith("|"):
+            cells = [c.strip() for c in stripped.strip("|").split("|")]
+            if cells and all(re.fullmatch(r":?-{2,}:?", c) for c in cells if c):
+                continue
+            flush_bullets()
+            paragraph.append(" — ".join(_inline_markdown_to_html(c) for c in cells if c))
+            flush_paragraph()
+            continue
+        flush_bullets()
+        paragraph.append(_inline_markdown_to_html(stripped))
+
+    flush_paragraph()
+    flush_bullets()
+    rendered = "\n".join(blocks).strip()
+    return rendered or None
+
+
+def markdown_to_plain_text(markdown_text, max_chars=MAX_PLAIN_NOTES_CHARS):
+    """Renders docs/releases/<version>.md into concise plain text for Android
+    APK in-app update prompts."""
+    if not markdown_text:
+        return None
+    lines = []
+    in_bullet = False
+    for raw_line in markdown_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            in_bullet = False
+            if lines and lines[-1] != "":
+                lines.append("")
+            continue
+        if stripped.startswith("# "):
+            in_bullet = False
+            continue
+        heading = re.match(r"^#{2,6}\s+(.+)$", stripped)
+        if heading:
+            in_bullet = False
+            if lines and lines[-1] != "":
+                lines.append("")
+            lines.append(_inline_markdown_to_text(heading.group(1).strip()))
+            continue
+        if stripped.startswith("- "):
+            in_bullet = True
+            lines.append(f"• {_inline_markdown_to_text(stripped[2:].strip())}")
+            continue
+        if in_bullet and raw_line.startswith(("  ", "\t")) and lines:
+            lines[-1] = f"{lines[-1]} {_inline_markdown_to_text(stripped)}"
+            continue
+        in_bullet = False
+        if stripped.startswith("|") and stripped.endswith("|"):
+            cells = [c.strip() for c in stripped.strip("|").split("|")]
+            if cells and all(re.fullmatch(r":?-{2,}:?", c) for c in cells if c):
+                continue
+            lines.append(" — ".join(_inline_markdown_to_text(c) for c in cells if c))
+            continue
+        lines.append(_inline_markdown_to_text(stripped))
+
+    while lines and lines[-1] == "":
+        lines.pop()
+    text = "\n".join(lines).strip()
+    if not text:
+        return None
+    if len(text) > max_chars:
+        text = text[: max_chars - 1].rstrip() + "…"
+    return text
+
+
+def _cdata(text):
+    return text.replace("]]>", "]]]]><![CDATA[>")
 
 
 class Refused(Exception):
@@ -250,12 +418,12 @@ def check_pointer(pointer, channel):
         need(isinstance(entry["install_ed_signature"], str) and entry["install_ed_signature"], f"{platform}: install_ed_signature is empty")
 
 
-def appcast(pointer, platform):
+def appcast(pointer, platform, notes_html=None):
     """The platform's feed with this release as its one item. The version
     Sparkle compares is "<version>.<build>", the apps' bundle and file version.
-    The item has no sparkle:releaseNotesLink: the releases have no notes for
-    users, and both Sparkle and WinSparkle would show the whole GitHub release
-    page in their notes pane; without the link they show a plain update prompt."""
+    When release notes exist in docs/releases/<version>.md, sanitized inline
+    HTML is emitted in <description>; sparkle:releaseNotesLink is omitted so
+    neither Sparkle nor WinSparkle embeds the external GitHub release page."""
     entry = pointer["platforms"][platform]
     published = datetime.datetime.strptime(pointer["published_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
     attributes = [("url", entry["url"])]
@@ -271,6 +439,7 @@ def appcast(pointer, platform):
         ("sparkle:edSignature", entry["ed_signature"]),
     ]
     enclosure = "\n".join(f"        {name}={quoteattr(value)}" for name, value in attributes)
+    description = f"\n      <description><![CDATA[{_cdata(notes_html)}]]></description>" if notes_html else ""
     minimum = f"\n      <sparkle:minimumSystemVersion>{escape(entry['min_os'])}</sparkle:minimumSystemVersion>" if entry["min_os"] else ""
     return f"""<?xml version="1.0" encoding="utf-8"?>
 <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
@@ -279,7 +448,7 @@ def appcast(pointer, platform):
     <link>{escape(HOMEPAGE)}</link>
     <item>
       <title>PPVPN {escape(pointer['version'])}</title>
-      <pubDate>{format_datetime(published)}</pubDate>
+      <pubDate>{format_datetime(published)}</pubDate>{description}
       <sparkle:version>{escape(pointer['version'])}.{pointer['build']}</sparkle:version>
       <sparkle:shortVersionString>{escape(pointer['version'])}</sparkle:shortVersionString>{minimum}
       <enclosure
@@ -320,7 +489,7 @@ def refuse_downgrade(pointer, current, channel):
 
 
 def build(assets, tag, channel, download_base, site_base, out, current=None, allow_downgrade=False,
-          installers_on_site=False):
+          installers_on_site=False, notes_dir=None):
     """Writes the pointer and the feeds (and with installers_on_site the Sparkle
     installers); nothing is written unless all of it can be."""
     # Paths are appended to the base. Even an empty query or fragment
@@ -352,11 +521,14 @@ def build(assets, tag, channel, download_base, site_base, out, current=None, all
                 copies[installer_path(channel, pointer["version"], pointer["build"], package)] = source
     if current is not None and not allow_downgrade:
         refuse_downgrade(pointer, current, channel)
+    raw_notes = load_release_notes_markdown(notes_dir, pointer["version"])
+    notes_html = markdown_to_html(raw_notes) if raw_notes else None
+    notes_text = markdown_to_plain_text(raw_notes) if raw_notes else None
     files = {f"desktop/channels/{channel}.json": json.dumps(pointer, indent=2, ensure_ascii=False) + "\n"}
     for platform in SPARKLE:
-        files[f"desktop/{channel}/appcast-{platform}.xml"] = appcast(pointer, platform)
+        files[f"desktop/{channel}/appcast-{platform}.xml"] = appcast(pointer, platform, notes_html=notes_html)
     android_files, android_copies = android_release.site_files(
-        assets, site_base, channel, pointer["version"], pointer["build"])
+        assets, site_base, channel, pointer["version"], pointer["build"], notes=notes_text)
     # The uploader walks the entire directory, not just the files returned
     # here. A desktop-only build must not republish an earlier APK pointer.
     android_pointer = f"android/{channel}/latest.json"
@@ -390,6 +562,7 @@ def main(argv=None):
                    help="put the macOS and Windows installers (and the signed macOS pkgs) in the site and point the feeds there")
     b.add_argument("--current", help="the channel's published pointer; the release must be newer")
     b.add_argument("--allow-downgrade", action="store_true", help="publish even if not newer than --current")
+    b.add_argument("--notes-dir", help="optional directory containing <version>.md release notes")
     c = commands.add_parser("check")
     c.add_argument("pointer")
     c.add_argument("--channel", required=True, choices=CHANNELS)
@@ -402,7 +575,8 @@ def main(argv=None):
                     current = json.load(f)
             for path in build(args.assets, args.tag, args.channel, args.download_base, args.site_base, args.out,
                               current=current, allow_downgrade=args.allow_downgrade,
-                              installers_on_site=args.installers_on_site):
+                              installers_on_site=args.installers_on_site,
+                              notes_dir=args.notes_dir):
                 print(path)
         else:
             with open(args.pointer, encoding="utf-8") as f:
