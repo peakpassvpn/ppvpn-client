@@ -1471,6 +1471,24 @@ impl Enhanced {
             .unwrap_or_default()
     }
 
+    /// Drains user-facing domain block notices from the enhanced core while on.
+    pub(crate) async fn drain_block_notices(&self) -> Vec<ppvpn_core::BlockNoticeEvent> {
+        let machine = self.inner.with_data(|data| data.machine.clone());
+        if machine.phase != ConnectionPhase::On {
+            return Vec::new();
+        }
+        let Some(session) = machine.session() else {
+            return Vec::new();
+        };
+        let core = ServiceCoreTransport {
+            service: self.inner.service.clone(),
+            session,
+        };
+        core_ipc::drain_block_notices(&core)
+            .await
+            .unwrap_or_default()
+    }
+
     /// Releases the service session and stops background loops; call before
     /// the app quits. Enhanced mode is not resumed on the next launch.
     pub(crate) async fn shutdown(&self) {

@@ -23,6 +23,7 @@ use ppvpn_core::{Platform, SocketProtect};
 use ppvpn_engine_host::ApiError;
 
 use crate::host::{self, ExitCallback, Options};
+use crate::notices::NoticeCallback;
 use crate::request_invalid;
 
 type Listener = Arc<Global<JObject<'static>>>;
@@ -129,8 +130,11 @@ fn start(
     };
     // Each attempt owns its listener. A rejected concurrent start cannot
     // redirect an older host's exit to the new listener.
+    let notice_listener = listener.clone();
+    let notice = NoticeCallback::from_fn(move |payload| on_block_notice(&notice_listener, payload));
+    host::set_notice_callback(Some(notice));
     let exit = ExitCallback::from_fn(move |reason| on_exit(&listener, reason));
-    host::start_with(
+    let started = host::start_with(
         tun_fd,
         &PathBuf::from(socket),
         &PathBuf::from(state),
@@ -138,7 +142,11 @@ fn start(
         options,
         Some(exit),
         |config| config.with_socket_protect(protect),
-    )
+    );
+    if started.is_err() {
+        host::set_notice_callback(None);
+    }
+    started
 }
 
 /// `VpnService.protect`, through the listener, on the engine's thread.
@@ -178,6 +186,26 @@ fn on_exit(listener: &Global<JObject<'static>>, reason: &CStr) {
                 jni_str!("onExit"),
                 jni_sig!("(Ljava/lang/String;)V"),
                 &[JValue::Object(&reason)],
+            )?;
+            Ok(())
+        });
+    }));
+}
+
+/// Domain block notice emitted by the engine: `Listener.onBlockNotice(json)`.
+fn on_block_notice(listener: &Global<JObject<'static>>, payload: &CStr) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let payload = payload.to_string_lossy().into_owned();
+        let Ok(vm) = JavaVM::singleton() else {
+            return;
+        };
+        let _ = vm.attach_current_thread_for_scope(|env| -> jni::errors::Result<()> {
+            let payload = JString::from_str(env, payload)?;
+            env.call_method(
+                listener,
+                jni_str!("onBlockNotice"),
+                jni_sig!("(Ljava/lang/String;)V"),
+                &[JValue::Object(&payload)],
             )?;
             Ok(())
         });

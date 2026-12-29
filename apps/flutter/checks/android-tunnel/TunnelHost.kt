@@ -6,6 +6,7 @@ object TunnelHost {
     interface Listener {
         fun protect(fd: Int): Boolean
         fun onExit(reason: String)
+        fun onBlockNotice(noticeJson: String) {}
     }
 
     @Volatile var starts = 0

@@ -23,6 +23,12 @@ object TunnelHost {
          * most once per start: stop the host and the service.
          */
         fun onExit(reason: String)
+
+        /**
+         * Optional repeatable notification when a rejected domain matches
+         * `routing.block_notices` (subject to 10-minute per-domain cooldown).
+         */
+        fun onBlockNotice(noticeJson: String) {}
     }
 
     /** The TUN to build (ppvpn_core::TunSettings as JSON). */

@@ -14,6 +14,7 @@
 import Darwin
 import Network
 import NetworkExtension
+import UserNotifications
 import os
 
 final class PacketTunnelProvider: NEPacketTunnelProvider {
@@ -89,7 +90,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             self.host = try TunnelHost.start(
               fd: fd,
               socketPath: dataDir.appendingPathComponent("tunnel.sock").path,
-              stateDir: container.appendingPathComponent("tunnel-state").path
+              stateDir: container.appendingPathComponent("tunnel-state").path,
+              notice: { payload in
+                Self.postBlockNoticeNotification(payload)
+              }
             ) { [weak self] reason in
               // Return to Rust promptly: stop drains this callback. The
               // queued work may run after stop/start, so check its token.
@@ -162,6 +166,62 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     monitor?.pathUpdateHandler = nil
     monitor?.cancel()
     monitor = nil
+  }
+
+  /// Posts a cooldown-deduplicated local notification when a blocked domain
+  /// matches `routing.block_notices` while the extension is active.
+  private static func postBlockNoticeNotification(_ json: String) {
+    guard let data = json.data(using: .utf8),
+      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    else {
+      return
+    }
+    let domain = (obj["domain"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let (title, body) = localizedNoticeCopy(obj)
+    guard !domain.isEmpty, !title.isEmpty || !body.isEmpty else { return }
+
+    let content = UNMutableNotificationContent()
+    content.title = title.isEmpty ? "PPVPN" : title
+    content.body = body
+    content.sound = .default
+    let request = UNNotificationRequest(
+      identifier: "ppvpn-block-\(domain)",
+      content: content,
+      trigger: nil
+    )
+    UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
+  }
+
+  private static func localizedNoticeCopy(_ obj: [String: Any]) -> (String, String) {
+    if let explicitTitle = obj["title"] as? String,
+      let explicitBody = obj["message"] as? String,
+      !explicitTitle.isEmpty || !explicitBody.isEmpty
+    {
+      return (explicitTitle, explicitBody)
+    }
+    let preferred = (Locale.preferredLanguages.first ?? "en").lowercased()
+    let isZh = preferred.hasPrefix("zh")
+    let isHant = preferred.contains("hant") || preferred.contains("-tw") || preferred.contains("-hk") || preferred.contains("-mo")
+    let pick: (String, String, String) -> String = { hant, cn, en in
+      if isZh {
+        if isHant {
+          return !hant.isEmpty ? hant : (!cn.isEmpty ? cn : en)
+        }
+        return !cn.isEmpty ? cn : (!hant.isEmpty ? hant : en)
+      }
+      return !en.isEmpty ? en : (!cn.isEmpty ? cn : hant)
+    }
+    let title = pick(
+      obj["title_zh_hant"] as? String ?? "",
+      obj["title_zh_cn"] as? String ?? "",
+      obj["title_en"] as? String ?? ""
+    )
+    let body = pick(
+      obj["message_zh_hant"] as? String ?? "",
+      obj["message_zh_cn"] as? String ?? "",
+      obj["message_en"] as? String ?? ""
+    )
+    return (title, body)
   }
 
   /// The utun the system made for this tunnel: the one descriptor whose

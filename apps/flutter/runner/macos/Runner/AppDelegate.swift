@@ -62,6 +62,25 @@ final class MacPush: NSObject, UNUserNotificationCenterDelegate {
       case "requestPermission":
         self.requestPermission()
         result(nil)
+      case "showLocalNotice":
+        if let args = call.arguments as? [String: Any] {
+          let domain = (args["domain"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+          let title = (args["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+          let body = (args["body"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+          if !domain.isEmpty && (!title.isEmpty || !body.isEmpty) {
+            let content = UNMutableNotificationContent()
+            content.title = title.isEmpty ? "PPVPN" : title
+            content.body = body
+            content.sound = .default
+            let request = UNNotificationRequest(
+              identifier: "ppvpn-block-\(domain)",
+              content: content,
+              trigger: nil
+            )
+            UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
+          }
+        }
+        result(nil)
       default:
         result(FlutterMethodNotImplemented)
       }

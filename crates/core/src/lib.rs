@@ -5,6 +5,7 @@
 //! Entry point: [`Engine`]. Values are serialisable (serde) for the future
 //! FFI; enums and structs are `non_exhaustive` and only grow.
 
+pub mod block_notices;
 pub mod config;
 mod engine;
 pub mod error;
@@ -29,6 +30,9 @@ mod translate;
 mod tunrules;
 pub mod types;
 
+pub use block_notices::{
+    resolve_localized_text, sanitize_help_url, BlockNoticeEvent, BLOCK_NOTICE_COOLDOWN,
+};
 pub use config::{
     EngineConfig, LocalProxyConfig, LogConfig, LogLevel, LogSink, Platform, Role, SocketProtect,
     TunConfig,

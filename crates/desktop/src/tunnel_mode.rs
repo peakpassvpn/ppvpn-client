@@ -80,6 +80,7 @@ struct Data {
 }
 
 struct Inner {
+    data_dir: std::path::PathBuf,
     transport: TunnelTransport,
     config: TunnelConfig,
     sink: StateSink,
@@ -98,6 +99,7 @@ impl TunnelMode {
     pub(crate) fn new(dir: &Path, config: TunnelConfig, sink: StateSink) -> Self {
         Self {
             inner: Arc::new(Inner {
+                data_dir: dir.to_path_buf(),
                 transport: TunnelTransport::in_dir(dir),
                 config,
                 sink,
@@ -191,6 +193,7 @@ impl TunnelMode {
             Ok(()) => tracing::info!("tunnel mode: engine stopped"),
             Err(error) => tracing::info!("tunnel mode: stop not confirmed ({})", error.detail()),
         }
+        let _ = std::fs::remove_file(self.inner.data_dir.join("latest-block-notice.json"));
         self.inner
             .transition(generation, ConnectionPhase::Off, None);
         Ok(())
@@ -276,6 +279,38 @@ impl TunnelMode {
         core_ipc::drain_route_telemetry(&self.inner.transport)
             .await
             .unwrap_or_default()
+    }
+
+    /// Drains user-facing domain block notices from the running mobile tunnel
+    /// and consumes any background `latest-block-notice.json` persisted while
+    /// the UI process was suspended.
+    pub(crate) async fn drain_block_notices(&self) -> Vec<ppvpn_core::BlockNoticeEvent> {
+        if !self.inner.is_on() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let persisted_path = self.inner.data_dir.join("latest-block-notice.json");
+        if let Ok(bytes) = std::fs::read(&persisted_path) {
+            let _ = std::fs::remove_file(&persisted_path);
+            if let Ok(event) = serde_json::from_slice::<ppvpn_core::BlockNoticeEvent>(&bytes) {
+                let now_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                let age_secs = event.at.timestamp().abs_diff(now_secs);
+                if age_secs <= ppvpn_core::BLOCK_NOTICE_COOLDOWN.as_secs() {
+                    out.push(event);
+                }
+            }
+        }
+        if let Ok(live) = core_ipc::drain_block_notices(&self.inner.transport).await {
+            for notice in live {
+                if !out.iter().any(|existing| existing.domain == notice.domain) {
+                    out.push(notice);
+                }
+            }
+        }
+        out
     }
 
     /// App exit: the tunnel outlives the app, so only the watch ends.

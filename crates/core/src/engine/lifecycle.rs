@@ -315,6 +315,7 @@ impl Inner {
 
         let revision = profile.revision.clone();
         self.log.span().in_scope(|| log_ingress_tls(&profile));
+        self.configure_block_notices(&profile.routing.block_notices);
         let failover_topos = if route_failover_policy.is_some() {
             failover_topologies(&translation)
         } else {
@@ -467,6 +468,7 @@ impl Inner {
             let mut record_active = false;
             if let Some(applied) = live.applied.as_mut() {
                 applied.translation = translation;
+                self.configure_block_notices(&applied.profile.routing.block_notices);
                 let topos = if applied.route_failover_policy.is_some() {
                     failover_topologies(&applied.translation)
                 } else {
@@ -831,6 +833,20 @@ impl Inner {
         }
         self.settle(&mut live);
     }
+    pub(super) fn configure_block_notices(&self, notices: &[crate::profile::BlockNotice]) {
+        let has_rules = self
+            .block_notices
+            .lock()
+            .expect("block_notices")
+            .configure(notices);
+        if has_rules
+            && !self
+                .want_route_events
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.watch_routes_notify.notify_one();
+        }
+    }
 }
 
 /// How long each phase of an apply or a start took, for its one info line
@@ -898,11 +914,17 @@ pub(super) fn spawn_watcher(inner: &Arc<Inner>) -> Option<JoinHandle<()>> {
     let mut failures = inner.runtime.dial_failures();
     let mut conn_records = inner.runtime.connection_records();
     let mut systems = inner.runtime.system_changes();
-    // Routed connections and DNS exchanges only at debug: sail builds them
-    // only for a subscriber, and only the debug lines use them.
+    // Routed connections and DNS exchanges are subscribed at debug or lazily
+    // once a profile configures non-empty `routing.block_notices`, keeping
+    // zero allocation overhead when neither is active.
     let debug = inner.config.log.level == crate::config::LogLevel::Debug;
-    let mut routes = debug.then(|| inner.runtime.routes());
-    let mut exchanges = debug.then(|| inner.runtime.dns_exchanges());
+    let want_now = debug
+        || inner
+            .want_route_events
+            .load(std::sync::atomic::Ordering::SeqCst);
+    let mut routes = want_now.then(|| inner.runtime.routes());
+    let mut exchanges = want_now.then(|| inner.runtime.dns_exchanges());
+    let mut route_streams_taken = want_now;
     let weak: Weak<Inner> = Arc::downgrade(inner);
     Some(handle.spawn(async move {
         let mut switches_open = true;
@@ -910,7 +932,30 @@ pub(super) fn spawn_watcher(inner: &Arc<Inner>) -> Option<JoinHandle<()>> {
         let mut conn_records_open = true;
         let mut systems_open = true;
         loop {
+            let notified = async {
+                if route_streams_taken {
+                    std::future::pending::<()>().await;
+                } else {
+                    let Some(inner) = weak.upgrade() else {
+                        std::future::pending::<()>().await;
+                        return;
+                    };
+                    inner.watch_routes_notify.notified().await;
+                }
+            };
             tokio::select! {
+                () = notified => {
+                    let Some(inner) = weak.upgrade() else { return };
+                    if !route_streams_taken
+                        && inner
+                            .want_route_events
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        routes = Some(inner.runtime.routes());
+                        exchanges = Some(inner.runtime.dns_exchanges());
+                        route_streams_taken = true;
+                    }
+                },
                 switch = switches.recv(), if switches_open => match switch {
                     Some(switch) => {
                         let Some(inner) = weak.upgrade() else { return };

@@ -147,11 +147,18 @@ pub trait ClientListener: Send + Sync {
     fn on_probe_result(&self, result: ProbeResult);
     /// Once per second while signed in (zero rates while nothing runs).
     fn on_traffic(&self, sample: TrafficSample);
+    /// Delivered when a rejected connection or TUN DNS query matches an entry
+    /// in `routing.block_notices` (subject to 10-minute per-`domain` cooldown).
+    fn on_block_notice(&self, _notice: BlockNoticeEvent) {}
 }
 
 // ---------------------------------------------------------------------------
 // Snapshot
 // ---------------------------------------------------------------------------
+
+pub use ppvpn_core::{
+    resolve_localized_text, sanitize_help_url, BlockNoticeEvent, BLOCK_NOTICE_COOLDOWN,
+};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClientSnapshot {

@@ -68,4 +68,64 @@ void main() {
       isTrue,
     );
   });
+
+  test('block notice help_url requires clean https and blocks commercial routes on store builds', () {
+    for (final valid in [
+      '$site/guides/domain-policy',
+      '$site/zh-hant/guides/domain-policy',
+      'https://docs.example.org/rfc/policy',
+    ]) {
+      expect(
+        permittedBlockNoticeHelpLink(valid, allowExternalPurchases: false),
+        isTrue,
+        reason: valid,
+      );
+      expect(
+        permittedBlockNoticeHelpLink(valid, allowExternalPurchases: true),
+        isTrue,
+        reason: valid,
+      );
+    }
+
+    for (final invalidEverywhere in [
+      '',
+      'http://www.example.test/guides/domain-policy',
+      'javascript:alert(1)',
+      'https://user@www.example.test/guides/domain-policy',
+      'https://www.example.test/guides/domain-policy#section',
+      'https://www.example.test/guides/../pricing',
+      'https://www.example.test/guides/%2f..%2fpricing',
+    ]) {
+      expect(
+        permittedBlockNoticeHelpLink(invalidEverywhere, allowExternalPurchases: true),
+        isFalse,
+        reason: invalidEverywhere,
+      );
+      expect(
+        permittedBlockNoticeHelpLink(invalidEverywhere, allowExternalPurchases: false),
+        isFalse,
+        reason: invalidEverywhere,
+      );
+    }
+
+    for (final commercial in [
+      '$site/pricing',
+      '$site/en/plans',
+      '$site/dashboard/subscription',
+      '$site/checkout',
+      'https://pay.example.test/invoice',
+      'https://billing.example.test/help',
+    ]) {
+      expect(
+        permittedBlockNoticeHelpLink(commercial, allowExternalPurchases: false),
+        isFalse,
+        reason: commercial,
+      );
+      expect(
+        permittedBlockNoticeHelpLink(commercial, allowExternalPurchases: true),
+        isTrue,
+        reason: commercial,
+      );
+    }
+  });
 }

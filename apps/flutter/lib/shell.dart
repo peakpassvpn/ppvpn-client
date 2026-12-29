@@ -18,6 +18,7 @@ import 'package:forui/forui.dart';
 import 'package:window_manager/window_manager.dart';
 
 import 'app_state.dart';
+import 'block_notice_banner.dart';
 import 'mobile.dart';
 import 'pages/logs.dart';
 import 'pages/messages.dart';
@@ -150,6 +151,10 @@ class _ShellState extends State<Shell> {
                     selected: _page == _Page.messages,
                     onPress: () => setState(() => _page = _Page.messages),
                   ),
+                ),
+                BlockNoticeBanner(
+                  app: widget.app,
+                  padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
                 ),
                 Expanded(
                   child: _PageSwitch(

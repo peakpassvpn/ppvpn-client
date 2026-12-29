@@ -1,5 +1,6 @@
 _ppvpn_tunnel_free_string
 _ppvpn_tunnel_network_changed
+_ppvpn_tunnel_set_notice_callback
 _ppvpn_tunnel_settings
 _ppvpn_tunnel_sleep
 _ppvpn_tunnel_start

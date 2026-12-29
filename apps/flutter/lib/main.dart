@@ -89,8 +89,10 @@ Future<void> main() async {
       exit(0);
     app = AppState(rust.start());
     // Sync hidden tray startup before session restore opens an unread SSE stream.
-    if (!mobile && background)
+    if (!mobile && background) {
+      app.setDesktopForeground(false);
       rust.setNotificationForeground(foreground: false);
+    }
   }
 
   // A phone or tablet: no window manager or tray. Website Android builds
@@ -138,8 +140,11 @@ Future<void> main() async {
   final visibility = DesktopVisibility(
     initialVisible: !startHidden,
     onForeground: samplePage == null
-        ? (foreground) => rust.setNotificationForeground(foreground: foreground)
-        : (_) {},
+        ? (foreground) {
+            app.setDesktopForeground(foreground);
+            rust.setNotificationForeground(foreground: foreground);
+          }
+        : app.setDesktopForeground,
   );
   await _readyWindow(
     startHidden,

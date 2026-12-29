@@ -248,6 +248,87 @@ class TunnelService : VpnService() {
             Log.e(TAG, "host exit: $reason")
             stop(lastStartId, hostGeneration)
         }
+
+        override fun onBlockNotice(noticeJson: String) {
+            postBlockNoticeNotification(noticeJson)
+        }
+    }
+
+    private fun postBlockNoticeNotification(noticeJson: String) {
+        val obj = try {
+            JSONObject(noticeJson)
+        } catch (_: Exception) {
+            return
+        }
+        val domain = obj.optString("domain").trim()
+        if (domain.isEmpty()) return
+        val (title, body) = localizedNoticeCopy(obj)
+        if (title.isEmpty() && body.isEmpty()) return
+
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        manager.createNotificationChannel(
+            NotificationChannel(NOTICE_CHANNEL, "Policy notices", NotificationManager.IMPORTANCE_DEFAULT),
+        )
+        if (!manager.areNotificationsEnabled() ||
+            manager.getNotificationChannel(NOTICE_CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE
+        ) {
+            return
+        }
+        val icon = resources.getIdentifier("ic_notification", "drawable", packageName)
+            .takeIf { it != 0 } ?: android.R.drawable.ic_dialog_info
+        val builder = Notification.Builder(this, NOTICE_CHANNEL)
+            .setSmallIcon(icon)
+            .setContentTitle(title.ifEmpty { SESSION })
+            .setContentText(body)
+            .setStyle(Notification.BigTextStyle().bigText(body))
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(true)
+        packageManager.getLaunchIntentForPackage(packageName)?.let { launch ->
+            launch.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            builder.setContentIntent(
+                PendingIntent.getActivity(
+                    this,
+                    domain.hashCode(),
+                    launch,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                ),
+            )
+        }
+        try {
+            manager.notify("ppvpn-block-$domain", BLOCK_NOTICE_NOTIFICATION_ID, builder.build())
+        } catch (_: SecurityException) {
+        }
+    }
+
+    private fun localizedNoticeCopy(obj: JSONObject): Pair<String, String> {
+        val explicitTitle = obj.optString("title")
+        val explicitBody = obj.optString("message")
+        if (!obj.isNull("title") && !obj.isNull("message") &&
+            (explicitTitle.isNotEmpty() || explicitBody.isNotEmpty())
+        ) {
+            return explicitTitle to explicitBody
+        }
+        val tag = java.util.Locale.getDefault().toLanguageTag().lowercase()
+        val isZh = tag.startsWith("zh")
+        val isHant = tag.contains("hant") || tag.endsWith("-tw") || tag.endsWith("-hk") || tag.endsWith("-mo")
+        fun pick(hant: String, cn: String, en: String): String {
+            if (isZh) {
+                if (isHant) return hant.ifEmpty { cn.ifEmpty { en } }
+                return cn.ifEmpty { hant.ifEmpty { en } }
+            }
+            return en.ifEmpty { cn.ifEmpty { hant } }
+        }
+        val title = pick(
+            obj.optString("title_zh_hant"),
+            obj.optString("title_zh_cn"),
+            obj.optString("title_en"),
+        )
+        val body = pick(
+            obj.optString("message_zh_hant"),
+            obj.optString("message_zh_cn"),
+            obj.optString("message_en"),
+        )
+        return title to body
     }
 
     /** Ends the service unless a start newer than [startId] came. */
@@ -301,7 +382,9 @@ class TunnelService : VpnService() {
         /** The VPN's name in the system's settings and notification. */
         private const val SESSION = "PPVPN"
         private const val VPN_CHANNEL = "ppvpn-vpn"
+        private const val NOTICE_CHANNEL = "ppvpn-notices"
         private const val VPN_NOTIFICATION_ID = 1
+        private const val BLOCK_NOTICE_NOTIFICATION_ID = 3
         /** Matches apps/flutter/rust/src/dirs.rs (`ClientConfig.data_dir`). */
         private const val DATA_DIR = "data"
         /** In `filesDir/data`, where the app's client connects (crates/desktop tunnel.rs SOCKET_FILE). */
