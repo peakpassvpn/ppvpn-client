@@ -43,7 +43,22 @@ bool permittedBlockNoticeHelpLink(String url, {required bool allowExternalPurcha
     if (code <= 0x20 || code == 0x5c) return false;
   }
   final lowerRaw = trimmed.toLowerCase();
+  if (!lowerRaw.startsWith('https://')) return false;
   if (lowerRaw.contains('%2f') || lowerRaw.contains('%5c')) return false;
+
+  final afterScheme = lowerRaw.substring('https://'.length);
+  final slashIndex = afterScheme.indexOf('/');
+  if (slashIndex >= 0) {
+    final queryIndex = afterScheme.indexOf('?', slashIndex);
+    final rawPath = queryIndex >= 0
+        ? afterScheme.substring(slashIndex, queryIndex)
+        : afterScheme.substring(slashIndex);
+    for (final rawSegment in rawPath.split('/')) {
+      if (const {'.', '..', '%2e', '%2e%2e', '.%2e', '%2e.'}.contains(rawSegment)) {
+        return false;
+      }
+    }
+  }
 
   final uri = Uri.tryParse(trimmed);
   if (uri == null ||
