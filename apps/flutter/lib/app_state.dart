@@ -10,6 +10,7 @@ import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/widgets.dart';
 import 'package:flutter/services.dart';
 
+import 'block_notice_banner.dart';
 import 'links.dart';
 import 'haptics.dart';
 import 'messages_state.dart';
@@ -121,6 +122,19 @@ class AppState with WidgetsBindingObserver {
   /// The latest failed action, for the one-time error dialog.
   final ValueNotifier<String?> actionError = ValueNotifier(null);
 
+  /// The latest active profile-driven domain block notice (`routing.block_notices`).
+  final ValueNotifier<rust.UiBlockNotice?> blockNotice = ValueNotifier(null);
+
+  bool _desktopForeground = true;
+
+  void setDesktopForeground(bool foreground) {
+    _desktopForeground = foreground;
+  }
+
+  void dismissBlockNotice() {
+    blockNotice.value = null;
+  }
+
   /// Teams the account can switch between: read when the account menu
   /// opens ([refreshTeams]).
   final ValueNotifier<List<rust.UiTeam>> teams = ValueNotifier(const []);
@@ -161,6 +175,12 @@ class AppState with WidgetsBindingObserver {
       final before = previous;
       final next = snapshot.value;
       previous = next;
+      if (_accountChanged(before, next) || before.teamId != next.teamId) {
+        blockNotice.value = null;
+      }
+      if (next.phase == rust.UiPhase.off) {
+        blockNotice.value = null;
+      }
       if (_accountChanged(before, next)) {
         _clearTraffic();
         _clearTeams();
@@ -396,6 +416,16 @@ class AppState with WidgetsBindingObserver {
               : const LatencyFailed();
         }
         if (map != null) latency.value = map;
+      }
+      final latestNotice = events.blockNotice;
+      if (latestNotice != null &&
+          !changed &&
+          _pendingSignOuts == 0 &&
+          snapshot.value.auth == rust.UiAuth.signedIn) {
+        blockNotice.value = latestNotice;
+        if (!mobile && !_desktopForeground) {
+          unawaited(postDesktopBackgroundBlockNotice(latestNotice));
+        }
       }
     }
   }

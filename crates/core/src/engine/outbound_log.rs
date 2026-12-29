@@ -290,16 +290,48 @@ pub(super) fn dns_line(t: Option<&Translation>, e: &DnsExchange) {
 }
 
 impl Inner {
-    /// One of sail's DNS exchanges (from the watcher, at debug only).
+    /// One of sail's DNS exchanges (from the watcher).
     pub(super) fn on_dns_exchange(&self, exchange: &DnsExchange) {
-        let live = self.live();
-        dns_line(live.applied.as_ref().map(|a| &a.translation), exchange);
+        if self.config.log.level == crate::config::LogLevel::Debug {
+            let live = self.live();
+            dns_line(live.applied.as_ref().map(|a| &a.translation), exchange);
+        }
+        let matched = self
+            .block_notices
+            .lock()
+            .expect("block_notices")
+            .on_dns_exchange(exchange, Instant::now(), chrono::Utc::now());
+        if let Some(notice) = matched {
+            self.publish(crate::event::Event::DomainBlocked {
+                at: notice.at,
+                domain: notice.domain,
+                title: notice.title,
+                message: notice.message,
+                help_url: notice.help_url,
+            });
+        }
     }
 
-    /// One routed connection (from the watcher, at debug only).
+    /// One routed connection (from the watcher).
     pub(super) fn on_routed(&self, routed: &Routed) {
-        let live = self.live();
-        connection_line(live.applied.as_ref().map(|a| &a.translation), routed);
+        if self.config.log.level == crate::config::LogLevel::Debug {
+            let live = self.live();
+            connection_line(live.applied.as_ref().map(|a| &a.translation), routed);
+        }
+        let matched = self.block_notices.lock().expect("block_notices").on_routed(
+            routed,
+            Instant::now(),
+            chrono::Utc::now(),
+        );
+        if let Some(notice) = matched {
+            self.publish(crate::event::Event::DomainBlocked {
+                at: notice.at,
+                domain: notice.domain,
+                title: notice.title,
+                message: notice.message,
+                help_url: notice.help_url,
+            });
+        }
     }
 }
 

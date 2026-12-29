@@ -143,6 +143,24 @@ bool canOpenUrl(String url) => permittedStoreLink(
       allowExternalPurchases: externalPurchases,
     );
 
+bool canOpenBlockNoticeHelpUrl(String url) => permittedBlockNoticeHelpLink(
+      url,
+      allowExternalPurchases: externalPurchases,
+    );
+
+/// Opens a validated `https://` `routing.block_notices[].help_url`.
+Future<bool> openBlockNoticeHelpUrl(String url) async {
+  final trimmed = url.trim();
+  if (!canOpenBlockNoticeHelpUrl(trimmed)) return false;
+  if (!mobile) return rust.openUrl(url: trimmed);
+  try {
+    return await _app.invokeMethod<bool>('openUrl', trimmed) ?? false;
+  } on PlatformException catch (error) {
+    debugPrint('openBlockNoticeHelpUrl: $error');
+    return false;
+  }
+}
+
 /// Device authorization must not inherit another account's browser cookies.
 /// iOS uses a private system authentication session; ordinary links retain
 /// their normal browsing session. Android keeps its Custom Tab flow.

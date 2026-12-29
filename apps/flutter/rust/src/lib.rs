@@ -14,6 +14,7 @@ mod credentials;
 mod dirs;
 mod hooks;
 mod instance;
+mod local_notify;
 mod messages;
 mod settings;
 mod silent;

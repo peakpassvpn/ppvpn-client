@@ -28,3 +28,62 @@ bool permittedPlayLink(String url, String site) {
   }
   return const ['/dashboard/tickets', '/account/delete'].contains(uri.path) && !uri.hasQuery;
 }
+
+/// Validates an optional `routing.block_notices[].help_url` link.
+///
+/// Requires a clean `https://` URL without userinfo, fragments, control
+/// characters, or path traversal. On store-distributed mobile builds without
+/// external purchases (iOS App Store and Google Play), commercial payment,
+/// storefront, pricing, billing, wallet, and subscription paths/hosts are
+/// rejected to preserve store guideline compliance.
+bool permittedBlockNoticeHelpLink(String url, {required bool allowExternalPurchases}) {
+  final trimmed = url.trim();
+  if (trimmed.isEmpty || trimmed.contains('#')) return false;
+  for (final code in trimmed.codeUnits) {
+    if (code <= 0x20 || code == 0x5c) return false;
+  }
+  final lowerRaw = trimmed.toLowerCase();
+  if (lowerRaw.contains('%2f') || lowerRaw.contains('%5c')) return false;
+
+  final uri = Uri.tryParse(trimmed);
+  if (uri == null ||
+      uri.scheme != 'https' ||
+      uri.host.isEmpty ||
+      uri.userInfo.isNotEmpty ||
+      uri.hasFragment ||
+      uri.host.startsWith('.') ||
+      uri.host.endsWith('.') ||
+      uri.host.contains('..')) {
+    return false;
+  }
+  final segments = uri.pathSegments;
+  if (segments.any((s) => s == '.' || s == '..')) return false;
+  if (allowExternalPurchases) return true;
+
+  final host = uri.host.toLowerCase();
+  for (final prefix in const ['pay.', 'billing.', 'checkout.', 'store.', 'shop.']) {
+    if (host.startsWith(prefix)) return false;
+  }
+  const commercialSegments = {
+    'pricing',
+    'plan',
+    'plans',
+    'checkout',
+    'pay',
+    'payment',
+    'payments',
+    'billing',
+    'wallet',
+    'subscribe',
+    'subscription',
+    'subscriptions',
+    'purchase',
+    'buy',
+    'order',
+    'orders',
+  };
+  for (final segment in segments) {
+    if (commercialSegments.contains(segment.toLowerCase())) return false;
+  }
+  return true;
+}

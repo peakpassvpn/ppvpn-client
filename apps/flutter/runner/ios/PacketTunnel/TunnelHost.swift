@@ -17,11 +17,15 @@ import Foundation
 final class TunnelHost {
   /// The host stopped by itself; the reason's message.
   typealias Exit = (String) -> Void
+  /// A domain block notice JSON payload emitted by the engine.
+  typealias Notice = (String) -> Void
 
   private let exit: Exit
+  private let notice: Notice?
 
-  private init(exit: @escaping Exit) {
+  private init(exit: @escaping Exit, notice: Notice? = nil) {
     self.exit = exit
+    self.notice = notice
   }
 
   #if canImport(PPVPNTunnel)
@@ -34,10 +38,22 @@ final class TunnelHost {
 
     /// Returns once the host serves `socketPath`; the app then applies the
     /// profile and starts the engine over it.
-    static func start(fd: Int32, socketPath: String, stateDir: String, exit: @escaping Exit) throws -> TunnelHost {
-      let host = TunnelHost(exit: exit)
+    static func start(
+      fd: Int32,
+      socketPath: String,
+      stateDir: String,
+      notice: Notice? = nil,
+      exit: @escaping Exit
+    ) throws -> TunnelHost {
+      let host = TunnelHost(exit: exit, notice: notice)
       // Held until stop returns: the host calls back with it until then.
       let context = Unmanaged.passRetained(host).toOpaque()
+      let onNotice: ppvpn_tunnel_exit_fn = { context, payload in
+        guard let context, let payload else { return }
+        let host = Unmanaged<TunnelHost>.fromOpaque(context).takeUnretainedValue()
+        host.notice?(String(cString: payload))
+      }
+      ppvpn_tunnel_set_notice_callback(notice != nil ? onNotice : nil, notice != nil ? context : nil)
       let onExit: ppvpn_tunnel_exit_fn = { context, reason in
         guard let context else { return }
         let host = Unmanaged<TunnelHost>.fromOpaque(context).takeUnretainedValue()
@@ -46,6 +62,7 @@ final class TunnelHost {
       if let error = take(
         ppvpn_tunnel_start(fd, socketPath, stateDir, PPVPN_TUNNEL_PLATFORM_IOS, nil, onExit, context))
       {
+        ppvpn_tunnel_set_notice_callback(nil, nil)
         Unmanaged<TunnelHost>.fromOpaque(context).release()
         throw TunnelError(message(error))
       }
@@ -82,7 +99,13 @@ final class TunnelHost {
       throw TunnelError("the tunnel host is not linked into this build")
     }
 
-    static func start(fd: Int32, socketPath: String, stateDir: String, exit: @escaping Exit) throws -> TunnelHost {
+    static func start(
+      fd: Int32,
+      socketPath: String,
+      stateDir: String,
+      notice: Notice? = nil,
+      exit: @escaping Exit
+    ) throws -> TunnelHost {
       throw TunnelError("the tunnel host is not linked into this build")
     }
 

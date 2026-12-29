@@ -115,8 +115,14 @@ struct Inner {
     /// Set when `shutdown` begins: rule set downloads under way give up.
     closing: rule_sets::Closing,
     rule_set_inputs: Mutex<rule_sets::RuleSetInputs>,
-    /// Soft-degradation ingress failover state machine and 60s telemetry window.
+    /// Soft-degradation ingress failover state machine and 300s telemetry window.
     route_failover: Mutex<crate::route_failover::RouteFailoverTracker>,
+    /// Profile-driven domain block notice matcher and 10m per-domain cooldown.
+    block_notices: Mutex<crate::block_notices::BlockNoticeTracker>,
+    /// Lazily enables runtime `routes()` and `dns_exchanges()` subscriptions
+    /// when a profile declares non-empty `routing.block_notices`.
+    want_route_events: std::sync::atomic::AtomicBool,
+    watch_routes_notify: tokio::sync::Notify,
 }
 
 impl Drop for Inner {
@@ -237,6 +243,9 @@ impl Engine {
             rule_sets: rule_sets::manager(&config, weak.clone(), rule_set_options),
             rule_set_inputs: Mutex::default(),
             route_failover: Mutex::default(),
+            block_notices: Mutex::default(),
+            want_route_events: std::sync::atomic::AtomicBool::new(false),
+            watch_routes_notify: tokio::sync::Notify::new(),
             closing: rule_sets::Closing::default(),
             tun: tun::TunState::new(&config),
             network: network::NetworkState::default(),
@@ -516,6 +525,16 @@ impl Engine {
             .lock()
             .expect("route_failover")
             .drain_telemetry(now())
+    }
+
+    /// Drains user-facing domain block notices triggered since the previous
+    /// drain (already deduplicated by the 10-minute per-`domain` cooldown).
+    pub fn drain_block_notices(&self) -> Vec<crate::block_notices::BlockNoticeEvent> {
+        self.inner
+            .block_notices
+            .lock()
+            .expect("block_notices")
+            .drain()
     }
 
     /// Versions; hosts show them in diagnostics.

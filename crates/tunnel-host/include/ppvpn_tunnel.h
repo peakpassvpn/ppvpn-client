@@ -94,6 +94,14 @@ void ppvpn_tunnel_stop(void);
  */
 char *ppvpn_tunnel_network_changed(const char *network_state);
 
+/*
+ * Optional repeatable callback invoked when a rejected domain matches
+ * `routing.block_notices` (subject to the engine's 10-minute per-domain
+ * cooldown). Register before `ppvpn_tunnel_start`; automatically cancelled and
+ * drained on `ppvpn_tunnel_stop`.
+ */
+void ppvpn_tunnel_set_notice_callback(ppvpn_tunnel_exit_fn on_notice, void *context);
+
 /* NEPacketTunnelProvider sleep / wake. Without a running host: nothing. */
 void ppvpn_tunnel_sleep(void);
 void ppvpn_tunnel_wake(void);

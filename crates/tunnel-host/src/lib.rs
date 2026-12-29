@@ -18,6 +18,7 @@ mod exit;
 mod health;
 mod host;
 mod log;
+pub mod notices;
 mod server;
 
 #[cfg(test)]
@@ -32,6 +33,7 @@ use ppvpn_engine_host::ApiError;
 use serde_json::Value;
 
 pub use host::{ExitCallback, Options};
+pub use notices::NoticeCallback;
 
 pub const PLATFORM_IOS: i32 = 1;
 pub const PLATFORM_ANDROID: i32 = 2;
@@ -170,6 +172,24 @@ pub(crate) fn network_changed(json: &str) -> Result<(), ApiError> {
     let state = serde_json::from_value(value)
         .map_err(|error| request_invalid(format!("network_state: {error}")))?;
     host::network_changed(state)
+}
+
+/// Registers or clears a repeatable callback invoked with JSON metadata
+/// whenever a rejected domain matches `routing.block_notices`. Cleared and
+/// drained automatically on [`ppvpn_tunnel_stop`].
+///
+/// # Safety
+/// `context` must remain valid until [`ppvpn_tunnel_stop`] returns (or until
+/// cleared with `on_notice = None`).
+#[no_mangle]
+pub unsafe extern "C" fn ppvpn_tunnel_set_notice_callback(
+    on_notice: Option<extern "C" fn(*mut c_void, *const c_char)>,
+    context: *mut c_void,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let cb = on_notice.map(|f| NoticeCallback::new(f, context));
+        host::set_notice_callback(cb);
+    }));
 }
 
 #[no_mangle]

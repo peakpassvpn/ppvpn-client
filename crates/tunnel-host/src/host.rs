@@ -16,6 +16,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::{broadcast, watch};
 
 use crate::log::HostLog;
+use crate::notices::NoticeCallback;
 use crate::{api_error, request_invalid};
 
 /// The iOS packet tunnel's connection cap (docs/host-integration.md 11,
@@ -74,6 +75,7 @@ struct Host {
     socket: PathBuf,
     log: Arc<HostLog>,
     exit: Option<ExitCallback>,
+    notice: Option<NoticeCallback>,
 }
 
 // Keep the stop's completion and callback even after the runtime is gone:
@@ -89,6 +91,7 @@ struct Stopping {
     done: Mutex<bool>,
     finished: Condvar,
     exit: Option<ExitCallback>,
+    notice: Option<NoticeCallback>,
 }
 
 struct StopCompletion {
@@ -103,6 +106,9 @@ impl Drop for StopCompletion {
         // stop must never be left waiting for an abandoned shutdown.
         if let Some(exit) = &self.stopping.exit {
             exit.cancel_and_wait();
+        }
+        if let Some(notice) = &self.stopping.notice {
+            notice.cancel_and_wait();
         }
         let _ = std::fs::remove_file(&self.socket);
         self.log.line("stopped");
@@ -126,12 +132,25 @@ impl Stopping {
         if let Some(exit) = &self.exit {
             exit.cancel_and_wait();
         }
+        if let Some(notice) = &self.notice {
+            notice.cancel_and_wait();
+        }
     }
 }
 
 static HOST: Mutex<HostSlot> = Mutex::new(HostSlot::Empty);
 /// The last network the native side reported, before start too.
 static NETWORK: Mutex<Option<NetworkState>> = Mutex::new(None);
+/// Optional domain-block notice callback registered before `start`.
+static PENDING_NOTICE: Mutex<Option<NoticeCallback>> = Mutex::new(None);
+
+pub(crate) fn set_notice_callback(callback: Option<NoticeCallback>) {
+    let previous = lock(&PENDING_NOTICE).take();
+    if let Some(prev) = previous {
+        prev.cancel_and_wait();
+    }
+    *lock(&PENDING_NOTICE) = callback;
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -199,7 +218,9 @@ pub(crate) fn start_with(
         HostSlot::Empty => false,
         HostSlot::Running(_) => true,
         HostSlot::Stopping(stop) => {
-            !*lock(&stop.done) || stop.exit.as_ref().is_some_and(ExitCallback::is_running)
+            !*lock(&stop.done)
+                || stop.exit.as_ref().is_some_and(ExitCallback::is_running)
+                || stop.notice.as_ref().is_some_and(NoticeCallback::is_running)
         }
     };
     if busy {
@@ -209,6 +230,7 @@ pub(crate) fn start_with(
             false,
         ));
     }
+    let notice = lock(&PENDING_NOTICE).take();
     let logs = state_dir.join("logs");
     std::fs::create_dir_all(&logs)
         .map_err(|error| request_invalid(format!("state_dir {}: {error}", state_dir.display())))?;
@@ -254,7 +276,13 @@ pub(crate) fn start_with(
         health,
         log: log.clone(),
     };
+    let data_dir = socket.parent().map(Path::to_path_buf);
     runtime.spawn(crate::server::serve(listener, shared.clone()));
+    runtime.spawn(crate::notices::run(
+        shared.clone(),
+        data_dir,
+        notice.clone(),
+    ));
     runtime.spawn(crate::health::run(shared, exit.clone()));
     log.line(&format!(
         "started: ppvpn-core {}, {platform:?}, socket {}",
@@ -268,6 +296,7 @@ pub(crate) fn start_with(
         socket: socket.to_path_buf(),
         log,
         exit,
+        notice,
     });
     Ok(())
 }
@@ -322,6 +351,7 @@ fn stop_with_executor(
                     done: Mutex::new(false),
                     finished: Condvar::new(),
                     exit: host.exit.clone(),
+                    notice: host.notice.clone(),
                 });
                 let HostSlot::Running(host) =
                     std::mem::replace(&mut *slot, HostSlot::Stopping(stopping.clone()))

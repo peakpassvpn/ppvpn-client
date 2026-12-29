@@ -350,4 +350,51 @@ mod tests {
         assert_eq!(err.code, codes::PROTOCOL_UNSUPPORTED);
         assert_eq!(err.field.as_deref(), Some("nodes"));
     }
+
+    #[test]
+    fn routing_block_notices_parse_omitted_null_and_populated_entries() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/profiles/multi-ingress.json");
+        let base_doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+
+        let p_omitted = parse(&serde_json::to_vec(&base_doc).unwrap()).unwrap();
+        assert!(p_omitted.routing.block_notices.is_empty());
+
+        let mut null_doc = base_doc.clone();
+        null_doc["routing"]["block_notices"] = Value::Null;
+        let p_null = parse(&serde_json::to_vec(&null_doc).unwrap()).unwrap();
+        assert!(p_null.routing.block_notices.is_empty());
+
+        let mut populated = base_doc;
+        populated["routing"]["block_notices"] = serde_json::json!([
+            {
+                "domain": "example.com",
+                "title": { "zh-CN": "标题", "en": "Title", "zh-Hant": "標題" },
+                "message": { "zh-CN": "说明", "en": "Detail" },
+                "help_url": "https://www.example.test/guides/policy"
+            },
+            {
+                "domain": "no-link.example.com",
+                "title": { "en": "Blocked" },
+                "message": { "en": "Blocked by policy" },
+                "help_url": null
+            }
+        ]);
+        let p = parse(&serde_json::to_vec(&populated).unwrap()).unwrap();
+        assert_eq!(p.routing.block_notices.len(), 2);
+        assert_eq!(p.routing.block_notices[0].domain, "example.com");
+        assert_eq!(
+            p.routing.block_notices[0]
+                .title
+                .get("zh-Hant")
+                .map(String::as_str),
+            Some("標題")
+        );
+        assert_eq!(
+            p.routing.block_notices[0].help_url.as_deref(),
+            Some("https://www.example.test/guides/policy")
+        );
+        assert_eq!(p.routing.block_notices[1].help_url, None);
+        crate::profile::validate(&p, chrono::Utc::now()).unwrap();
+    }
 }

@@ -53,6 +53,7 @@ sources << shared.new_reference("NetworkState.swift")
 tunnel.add_file_references(sources)
 %w[Info.plist PacketTunnel.entitlements].each { |name| group.new_reference(name) }
 tunnel.add_system_framework("NetworkExtension")
+tunnel.add_system_framework("UserNotifications")
 
 # The privacy manifests (#535), from runner/ios: each target's in its own
 # bundle.

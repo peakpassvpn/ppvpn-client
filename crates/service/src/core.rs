@@ -893,6 +893,7 @@ const ALLOWED_PATHS: &[&str] = &[
     "/v1/get-traffic",
     "/v1/get-connections",
     "/v1/drain-route-telemetry",
+    "/v1/drain-block-notices",
     // The system's sleep and wake, as the app hears them (4.7).
     "/v1/sleep",
     "/v1/wake",
@@ -908,6 +909,7 @@ fn call_timeout(path: &str, body: &Value) -> Duration {
         | "/v1/get-status"
         | "/v1/get-traffic"
         | "/v1/drain-route-telemetry"
+        | "/v1/drain-block-notices"
         | "/v1/get-selected-node"
         | "/v1/sleep"
         | "/v1/wake" => Duration::from_secs(2),

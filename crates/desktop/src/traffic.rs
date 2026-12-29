@@ -2,6 +2,8 @@
 //! (system proxy and local proxies) plus the enhanced-mode core when it is on,
 //! summed into one [`TrafficSample`] for [`crate::ClientListener::on_traffic`].
 
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -9,7 +11,7 @@ use tokio::time::Instant;
 use crate::core_ipc;
 use crate::enhanced::TrafficMeter;
 use crate::session::ClientRef;
-use crate::{Client, TrafficSample};
+use crate::{Client, TrafficSample, BLOCK_NOTICE_COOLDOWN};
 
 const TRAFFIC_INTERVAL: Duration = if cfg!(test) {
     Duration::from_millis(50)
@@ -45,6 +47,7 @@ impl Client {
         let task = self.runtime.spawn(async move {
             let mut standard_meter = TrafficMeter::default();
             let mut enhanced_meter = TrafficMeter::default();
+            let mut notice_cooldowns: HashMap<String, Instant> = HashMap::new();
             loop {
                 tokio::time::sleep(TRAFFIC_INTERVAL).await;
                 let Some(client) = ClientRef::upgrade(&weak) else {
@@ -53,14 +56,30 @@ impl Client {
                 if !client.session_is(session) || client.is_shut_down() {
                     return;
                 }
-                let standard = match client.standard.transport() {
-                    Ok(transport) => core_ipc::get_traffic(transport.as_ref()).await.ok(),
-                    Err(_) => None,
+                let standard_transport = client.standard.transport().ok();
+                let standard = match &standard_transport {
+                    Some(transport) => core_ipc::get_traffic(transport.as_ref()).await.ok(),
+                    None => None,
                 };
                 let enhanced = match &client.tunnel {
                     Some(tunnel) => tunnel.traffic_sample().await,
                     None => client.enhanced.traffic_sample().await,
                 };
+                let poll_mobile_notices =
+                    client.tunnel.is_none() || client.ui_foreground.load(Ordering::Relaxed);
+                let mut drained_notices = Vec::new();
+                if let Some(transport) = &standard_transport {
+                    if let Ok(notices) = core_ipc::drain_block_notices(transport.as_ref()).await {
+                        drained_notices.extend(notices);
+                    }
+                }
+                if poll_mobile_notices {
+                    let tun_notices = match &client.tunnel {
+                        Some(tunnel) => tunnel.drain_block_notices().await,
+                        None => client.enhanced.drain_block_notices().await,
+                    };
+                    drained_notices.extend(tun_notices);
+                }
                 let now = Instant::now();
                 let mut sample = TrafficSample {
                     up_bps: 0,
@@ -74,6 +93,15 @@ impl Client {
                     return;
                 }
                 client.listener.on_traffic(sample);
+                for notice in drained_notices {
+                    if notice_cooldowns.get(&notice.domain).is_some_and(|&last| {
+                        now.saturating_duration_since(last) < BLOCK_NOTICE_COOLDOWN
+                    }) {
+                        continue;
+                    }
+                    notice_cooldowns.insert(notice.domain.clone(), now);
+                    client.listener.on_block_notice(notice);
+                }
             }
         });
         let mut state = self.session_state();

@@ -12,15 +12,17 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use ppvpn_client::{
-    AuthState, Client, ClientConfig, ClientError, ClientErrorInfo, ClientListener, ClientSnapshot,
-    ConnectionMode, ConnectionPhase, ConnectionState, ErrorCode, Node, ProbeMethod, ProbeResult,
-    ProfileStatus, RoutingMode, StandardState, TrafficSample,
+    resolve_localized_text, sanitize_help_url, AuthState, BlockNoticeEvent, Client, ClientConfig,
+    ClientError, ClientErrorInfo, ClientListener, ClientSnapshot, ConnectionMode, ConnectionPhase,
+    ConnectionState, ErrorCode, Node, ProbeMethod, ProbeResult, ProfileStatus, RoutingMode,
+    StandardState, TrafficSample,
 };
 use tokio::sync::Notify;
 
 use crate::api::{
-    UiAuth, UiConnectionMode, UiContended, UiDeviceCode, UiError, UiEvents, UiLine, UiLocalProxy,
-    UiNode, UiPhase, UiProbe, UiProbeMethod, UiProfile, UiRoutingMode, UiSnapshot, UiTraffic,
+    UiAuth, UiBlockNotice, UiConnectionMode, UiContended, UiDeviceCode, UiError, UiEvents, UiLine,
+    UiLocalProxy, UiNode, UiPhase, UiProbe, UiProbeMethod, UiProfile, UiRoutingMode, UiSnapshot,
+    UiTraffic,
 };
 use crate::hooks::Hooks;
 
@@ -198,6 +200,22 @@ impl ClientListener for Listener {
             up: i64::try_from(sample.up_bps).unwrap_or(i64::MAX),
             down: i64::try_from(sample.down_bps).unwrap_or(i64::MAX),
         });
+        self.0.ready.notify_one();
+    }
+
+    fn on_block_notice(&self, notice: BlockNoticeEvent) {
+        let ui = UiBlockNotice {
+            domain: notice.domain,
+            at_rfc3339: notice.at.to_rfc3339(),
+            title_zh_cn: resolve_localized_text(&notice.title, "zh-CN").unwrap_or_default(),
+            title_zh_hant: resolve_localized_text(&notice.title, "zh-Hant").unwrap_or_default(),
+            title_en: resolve_localized_text(&notice.title, "en").unwrap_or_default(),
+            message_zh_cn: resolve_localized_text(&notice.message, "zh-CN").unwrap_or_default(),
+            message_zh_hant: resolve_localized_text(&notice.message, "zh-Hant").unwrap_or_default(),
+            message_en: resolve_localized_text(&notice.message, "en").unwrap_or_default(),
+            help_url: sanitize_help_url(notice.help_url.as_deref()),
+        };
+        self.0.pending.lock().unwrap().block_notice = Some(ui);
         self.0.ready.notify_one();
     }
 }

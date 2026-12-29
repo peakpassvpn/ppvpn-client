@@ -14,6 +14,7 @@ import 'dart:async';
 import 'package:flutter/widgets.dart';
 
 import '../app_state.dart';
+import '../block_notice_banner.dart';
 import '../node_identity.dart';
 import '../pages/overview.dart';
 import '../src/rust/api.dart' as rust;
@@ -90,6 +91,10 @@ class PhoneOverview extends StatelessWidget {
             )
           : null,
     );
+    final blockNotice = BlockNoticeBanner(
+      app: app,
+      padding: const EdgeInsets.only(bottom: 12),
+    );
     final problemBlock = Reveal(
       id: problem?.title,
       child: problem == null
@@ -110,6 +115,7 @@ class PhoneOverview extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     warning,
+                    blockNotice,
                     Row(
                       key: const ValueKey('tablet-overview-two-column'),
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -149,6 +155,7 @@ class PhoneOverview extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   warning,
+                  blockNotice,
                   _ConnectionCard(app: app, snapshot: snapshot),
                   problemBlock,
                   const SizedBox(height: 12),

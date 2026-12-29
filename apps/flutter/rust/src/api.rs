@@ -187,6 +187,19 @@ pub struct UiTraffic {
     pub down: i64,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UiBlockNotice {
+    pub domain: String,
+    pub at_rfc3339: String,
+    pub title_zh_cn: String,
+    pub title_zh_hant: String,
+    pub title_en: String,
+    pub message_zh_cn: String,
+    pub message_zh_hant: String,
+    pub message_en: String,
+    pub help_url: Option<String>,
+}
+
 #[frb]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UiEvents {
@@ -197,6 +210,8 @@ pub struct UiEvents {
     pub reset_traffic: bool,
     /// Speed-test results since the previous call, the latest per node.
     pub probes: Vec<UiProbe>,
+    /// Latest profile-driven domain block notice triggered since the previous call.
+    pub block_notice: Option<UiBlockNotice>,
 }
 
 /// Android and iOS: the app's own directory, before [`start`]; the data
@@ -220,7 +235,10 @@ pub async fn next_events() -> Result<UiEvents, String> {
     loop {
         {
             let mut pending = events.pending.lock().unwrap();
-            if pending.snapshot.is_some() || pending.traffic.is_some() || !pending.probes.is_empty()
+            if pending.snapshot.is_some()
+                || pending.traffic.is_some()
+                || !pending.probes.is_empty()
+                || pending.block_notice.is_some()
             {
                 return Ok(std::mem::take(&mut *pending));
             }
@@ -379,6 +397,13 @@ pub async fn diagnose_reachability() -> Result<String, String> {
 #[frb(sync)]
 pub fn open_url(url: String) -> bool {
     crate::hooks::open_url(&url)
+}
+
+/// Posts a Windows local toast notification when a domain block notice fires
+/// while the desktop window is hidden or minimized (`false` on other OSes).
+#[frb(sync)]
+pub fn show_windows_toast(domain: String, title: String, body: String) -> bool {
+    crate::local_notify::show_windows_toast(&domain, &title, &body)
 }
 
 /// Hands over the APNs device token (iOS/macOS) or FCM registration

@@ -3,6 +3,8 @@
 //! `profile` package is the reference: absent and `null` both read as the
 //! zero value.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, FixedOffset};
 use serde::Deserialize;
 
@@ -116,8 +118,22 @@ pub struct Selection {
 pub struct Routing {
     pub rule_sets: Vec<RuleSet>,
     pub rules: Vec<RoutingRule>,
+    #[serde(default)]
+    pub block_notices: Vec<BlockNotice>,
     #[serde(rename = "final")]
     pub final_action: RoutingAction,
+}
+
+/// Optional user-facing explanation metadata for domains rejected by
+/// `routing.rules`.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct BlockNotice {
+    pub domain: String,
+    pub title: BTreeMap<String, String>,
+    pub message: BTreeMap<String, String>,
+    pub help_url: Option<String>,
 }
 
 /// A downloadable sing-box binary rule set (`.srs`).

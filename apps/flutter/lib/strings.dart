@@ -373,6 +373,7 @@ const _zh = <String, String>{
   'phoneStep2': '登录账户后点“授权”',
   'phoneStep3': '页面自动关闭，完成登录',
   'reopenAuth': '重新打开授权页面',
+  'learnMore': '了解详情',
 };
 
 const _en = <String, String>{
@@ -696,4 +697,5 @@ const _en = <String, String>{
   'phoneStep2': 'Sign in, then tap Authorize',
   'phoneStep3': 'The page closes and you are signed in',
   'reopenAuth': 'Open the Authorization Page Again',
+  'learnMore': 'Learn more',
 };

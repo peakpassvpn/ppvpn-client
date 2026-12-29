@@ -568,6 +568,17 @@ pub(crate) async fn drain_route_telemetry(
         .map_err(|error| CoreCallError::Transport(format!("decode route telemetry: {error}")))
 }
 
+/// Drains user-facing domain block notices triggered since the previous drain.
+pub(crate) async fn drain_block_notices(
+    core: &dyn CoreTransport,
+) -> Result<Vec<ppvpn_core::BlockNoticeEvent>, CoreCallError> {
+    let data = core
+        .call("/v1/drain-block-notices", json!({}), CALL_TIMEOUT)
+        .await?;
+    serde_json::from_value(data)
+        .map_err(|error| CoreCallError::Transport(format!("decode block notices: {error}")))
+}
+
 /// The running instance's cumulative counters, as the engine last read them
 /// from its runtime (`Traffic`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

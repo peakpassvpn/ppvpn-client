@@ -120,6 +120,7 @@ pub async fn dispatch(engine: &Engine, path: &str, body: Value) -> Result<Value,
         "/v1/get-traffic" => data(engine.traffic()),
         "/v1/get-connections" => data(engine.connections()),
         "/v1/drain-route-telemetry" => data(engine.drain_route_telemetry()),
+        "/v1/drain-block-notices" => data(engine.drain_block_notices()),
         _ => Err(ApiError::new(
             "CORE_API_UNSUPPORTED",
             format!("{path} is not served by the in-process engine"),

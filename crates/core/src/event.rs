@@ -2,6 +2,8 @@
 //! JSON of an [`Event`] is Core API v1's `watch-events`: a CamelCase `type`,
 //! `at`, and the fields that type carries. Kinds and fields only grow.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -138,6 +140,18 @@ pub enum Event {
         at: DateTime<Utc>,
         missing: Vec<String>,
     },
+    /// A rejected connection or TUN DNS rule matched an entry in
+    /// `routing.block_notices` (subject to per-`domain` cooldown).
+    DomainBlocked {
+        at: DateTime<Utc>,
+        domain: String,
+        #[serde(default)]
+        title: BTreeMap<String, String>,
+        #[serde(default)]
+        message: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        help_url: Option<String>,
+    },
 }
 
 fn is_zero(value: &u32) -> bool {
@@ -169,6 +183,7 @@ pub enum EventKind {
     NetworkChanged,
     TunRoutingBroken,
     TunRoutingRestored,
+    DomainBlocked,
 }
 
 impl EventKind {
@@ -194,6 +209,7 @@ impl EventKind {
         Self::NetworkChanged,
         Self::TunRoutingBroken,
         Self::TunRoutingRestored,
+        Self::DomainBlocked,
     ];
 }
 
@@ -220,6 +236,7 @@ impl Event {
             Self::NetworkChanged { .. } => EventKind::NetworkChanged,
             Self::TunRoutingBroken { .. } => EventKind::TunRoutingBroken,
             Self::TunRoutingRestored { .. } => EventKind::TunRoutingRestored,
+            Self::DomainBlocked { .. } => EventKind::DomainBlocked,
         }
     }
 }
