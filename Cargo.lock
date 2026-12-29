@@ -480,7 +480,7 @@ dependencies = [
 [[package]]
 name = "btls"
 version = "0.5.6"
-source = "git+https://github.com/peakpassvpn/btls.git?rev=f29a74c7ea16d0a5c3a15be3bcf6b39f37f32f52#f29a74c7ea16d0a5c3a15be3bcf6b39f37f32f52"
+source = "git+https://github.com/peakpassvpn/btls.git?rev=48dd9b96d6dd785c9bdba7a61a8710b62f506f77#48dd9b96d6dd785c9bdba7a61a8710b62f506f77"
 dependencies = [
  "bitflags 2.13.2",
  "btls-sys",
@@ -492,7 +492,7 @@ dependencies = [
 [[package]]
 name = "btls-sys"
 version = "0.5.6"
-source = "git+https://github.com/peakpassvpn/btls.git?rev=f29a74c7ea16d0a5c3a15be3bcf6b39f37f32f52#f29a74c7ea16d0a5c3a15be3bcf6b39f37f32f52"
+source = "git+https://github.com/peakpassvpn/btls.git?rev=48dd9b96d6dd785c9bdba7a61a8710b62f506f77#48dd9b96d6dd785c9bdba7a61a8710b62f506f77"
 dependencies = [
  "bindgen",
  "cmake",
@@ -2966,7 +2966,7 @@ checksum = "95067976aca6421a523e491fce939a3e65249bac4b977adee0ee9771568e8aa3"
 [[package]]
 name = "quinn"
 version = "0.11.12"
-source = "git+https://github.com/peakpassvpn/quinn.git?rev=9cd83d327a3b28c3aa7926e625f98f7a7148bd4e#9cd83d327a3b28c3aa7926e625f98f7a7148bd4e"
+source = "git+https://github.com/peakpassvpn/quinn.git?rev=911c6613921da195596910a570269406ca2c6e85#911c6613921da195596910a570269406ca2c6e85"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -2986,7 +2986,7 @@ dependencies = [
 [[package]]
 name = "quinn-btls"
 version = "0.1.0"
-source = "git+https://github.com/peakpassvpn/quinn-btls.git?rev=c59381ff58da503f36d4b8c58c62eaa024cf0602#c59381ff58da503f36d4b8c58c62eaa024cf0602"
+source = "git+https://github.com/peakpassvpn/sail.git?tag=v0.26.5#0b3a16c7fa028f791083076860f00fcf7c87150b"
 dependencies = [
  "btls",
  "btls-sys",
@@ -3003,7 +3003,7 @@ dependencies = [
 [[package]]
 name = "quinn-proto"
 version = "0.11.19"
-source = "git+https://github.com/peakpassvpn/quinn.git?rev=9cd83d327a3b28c3aa7926e625f98f7a7148bd4e#9cd83d327a3b28c3aa7926e625f98f7a7148bd4e"
+source = "git+https://github.com/peakpassvpn/quinn.git?rev=911c6613921da195596910a570269406ca2c6e85#911c6613921da195596910a570269406ca2c6e85"
 dependencies = [
  "bytes",
  "getrandom 0.4.3",
@@ -3024,7 +3024,7 @@ dependencies = [
 [[package]]
 name = "quinn-udp"
 version = "0.5.16"
-source = "git+https://github.com/peakpassvpn/quinn.git?rev=9cd83d327a3b28c3aa7926e625f98f7a7148bd4e#9cd83d327a3b28c3aa7926e625f98f7a7148bd4e"
+source = "git+https://github.com/peakpassvpn/quinn.git?rev=911c6613921da195596910a570269406ca2c6e85#911c6613921da195596910a570269406ca2c6e85"
 dependencies = [
  "cfg_aliases",
  "libc",
@@ -3363,8 +3363,8 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "sail"
-version = "0.26.3"
-source = "git+https://github.com/peakpassvpn/sail.git?tag=v0.26.3#02eda009042d856b77042640056faa1de1057783"
+version = "0.26.5"
+source = "git+https://github.com/peakpassvpn/sail.git?tag=v0.26.5#0b3a16c7fa028f791083076860f00fcf7c87150b"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",
@@ -3453,7 +3453,7 @@ dependencies = [
 [[package]]
 name = "sail-netstack"
 version = "0.1.0"
-source = "git+https://github.com/peakpassvpn/sail.git?tag=v0.26.3#02eda009042d856b77042640056faa1de1057783"
+source = "git+https://github.com/peakpassvpn/sail.git?tag=v0.26.5#0b3a16c7fa028f791083076860f00fcf7c87150b"
 dependencies = [
  "foldhash",
 ]

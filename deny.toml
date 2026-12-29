@@ -29,5 +29,4 @@ allow-git = [
   # sail's [patch.crates-io] (Cargo.toml) and their own forks.
   "https://github.com/peakpassvpn/btls.git",
   "https://github.com/peakpassvpn/quinn.git",
-  "https://github.com/peakpassvpn/quinn-btls.git",
 ]
