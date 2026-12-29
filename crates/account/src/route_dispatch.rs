@@ -150,9 +150,15 @@ pub struct RouteReportsResponse {
     pub accepted: u32,
     #[serde(default)]
     pub dropped: u32,
-    /// Optional server-observed egress carrier identifier (e.g. after upstream
-    /// NAT / PPPoE carrier rotation behind an unchanged local LAN).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Optional server-observed egress carrier identifier (`"carrier"` on the
+    /// wire, e.g. after upstream NAT / PPPoE carrier rotation behind an
+    /// unchanged local LAN).
+    #[serde(
+        default,
+        rename = "carrier",
+        alias = "observed_carrier",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub observed_carrier: Option<String>,
 }
 
@@ -306,5 +312,22 @@ mod tests {
         ] {
             assert!(!valid_team_id(bad), "expected rejection for {bad:?}");
         }
+    }
+
+    #[test]
+    fn route_reports_response_deserializes_wire_carrier_and_alias() {
+        let from_wire: RouteReportsResponse =
+            serde_json::from_str(r#"{"accepted":2,"dropped":0,"carrier":"carrier_b"}"#).unwrap();
+        assert_eq!(from_wire.accepted, 2);
+        assert_eq!(from_wire.dropped, 0);
+        assert_eq!(from_wire.observed_carrier.as_deref(), Some("carrier_b"));
+        let serialized = serde_json::to_value(&from_wire).unwrap();
+        assert_eq!(serialized["carrier"], "carrier_b");
+        assert!(serialized.get("observed_carrier").is_none());
+
+        let from_alias: RouteReportsResponse =
+            serde_json::from_str(r#"{"accepted":1,"dropped":0,"observed_carrier":"carrier_a"}"#)
+                .unwrap();
+        assert_eq!(from_alias.observed_carrier.as_deref(), Some("carrier_a"));
     }
 }
