@@ -248,6 +248,22 @@ fn sample_throughput_weight(sample: &RouteTelemetrySample) -> u128 {
     }
 }
 
+/// Returns `true` when a `route-reports` response carries a concrete (non-empty,
+/// non-`"unknown"`) `carrier` that differs from the cached `route-dispatch`
+/// `carrier`.
+fn observed_carrier_changed(observed: Option<&str>, cached_carrier: Option<&str>) -> bool {
+    let Some(obs) = observed
+        .map(str::trim)
+        .filter(|obs| !obs.is_empty() && !obs.eq_ignore_ascii_case("unknown"))
+    else {
+        return false;
+    };
+    cached_carrier
+        .map(str::trim)
+        .filter(|cached| !cached.is_empty())
+        .is_some_and(|cached| !cached.eq_ignore_ascii_case(obs))
+}
+
 /// Merges anonymized telemetry drained from standard and enhanced/tunnel cores
 /// by `(endpoint_key, 5m_window_bucket)`, sets `network_type` to `Unknown` for
 /// wire data minimization, and truncates to the 16-sample batch cap. Cores
@@ -742,21 +758,13 @@ impl Client {
                     ctrl.report_denied_until = None;
                     ctrl.report_backoff_secs = 0;
                     ctrl.report_backoff_until = None;
-                    let carrier_changed = resp
-                        .observed_carrier
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|obs| !obs.is_empty())
-                        .is_some_and(|obs| {
-                            ctrl.cached
-                                .as_ref()
-                                .filter(|c| {
-                                    c.api_base == self.config.api_base && c.team_id == team_id
-                                })
-                                .map(|c| c.dispatch.carrier.trim())
-                                .filter(|cached| !cached.is_empty())
-                                .is_some_and(|cached| !cached.eq_ignore_ascii_case(obs))
-                        });
+                    let cached_carrier = ctrl
+                        .cached
+                        .as_ref()
+                        .filter(|c| c.api_base == self.config.api_base && c.team_id == team_id)
+                        .map(|c| c.dispatch.carrier.as_str());
+                    let carrier_changed =
+                        observed_carrier_changed(resp.observed_carrier.as_deref(), cached_carrier);
                     if carrier_changed {
                         let now = Instant::now();
                         let cooled = ctrl.last_carrier_refresh.is_none_or(|last| {
@@ -1204,13 +1212,29 @@ mod tests {
     }
 
     #[test]
-    fn route_reports_response_deserializes_optional_observed_carrier() {
+    fn route_reports_response_deserializes_wire_carrier_and_ignores_unknown_echo() {
         let without: ppvpn_account::route_dispatch::RouteReportsResponse =
             serde_json::from_str(r#"{"accepted":2,"dropped":0}"#).unwrap();
         assert_eq!(without.observed_carrier, None);
 
-        let with_carrier: ppvpn_account::route_dispatch::RouteReportsResponse =
+        let with_wire_carrier: ppvpn_account::route_dispatch::RouteReportsResponse =
+            serde_json::from_str(r#"{"accepted":2,"dropped":0,"carrier":"carrier_b"}"#).unwrap();
+        assert_eq!(
+            with_wire_carrier.observed_carrier.as_deref(),
+            Some("carrier_b")
+        );
+
+        let with_alias: ppvpn_account::route_dispatch::RouteReportsResponse =
             serde_json::from_str(r#"{"accepted":2,"dropped":0,"observed_carrier":"cu"}"#).unwrap();
-        assert_eq!(with_carrier.observed_carrier.as_deref(), Some("cu"));
+        assert_eq!(with_alias.observed_carrier.as_deref(), Some("cu"));
+
+        assert!(!observed_carrier_changed(None, Some("ct")));
+        assert!(!observed_carrier_changed(Some(""), Some("ct")));
+        assert!(!observed_carrier_changed(Some("unknown"), Some("ct")));
+        assert!(!observed_carrier_changed(Some(" UNKNOWN "), Some("ct")));
+        assert!(!observed_carrier_changed(Some("ct"), Some("CT")));
+        assert!(!observed_carrier_changed(Some("cu"), None));
+        assert!(observed_carrier_changed(Some("cu"), Some("ct")));
+        assert!(observed_carrier_changed(Some("cu"), Some("unknown")));
     }
 }
