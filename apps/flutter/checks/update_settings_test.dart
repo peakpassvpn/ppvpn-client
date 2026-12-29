@@ -156,10 +156,15 @@ void main() {
     expect(find.text(s('checkUpdates')), findsOneWidget);
     expect(find.text(s('apkInstall')), findsNothing);
 
-    Updates.notice.value = const UpdateNotice(version: '0.4.1 (101)');
+    Updates.notice.value = const UpdateNotice(
+      version: '0.4.1 (101)',
+      notes: 'What changed\n• Faster tunnel startup\n• In-app release notes',
+    );
     Updates.checked.value = CheckResult.available;
     await tester.pump();
     expect(find.text(s('updAvailT', {'v': '0.4.1 (101)'})), findsOneWidget);
+    expect(find.byKey(const ValueKey('update-release-notes')), findsOneWidget);
+    expect(find.textContaining('In-app release notes'), findsOneWidget);
     expect(find.text(s('apkInstall')), findsOneWidget);
 
     Updates.apkStatus.value = ApkStatus.downloading;

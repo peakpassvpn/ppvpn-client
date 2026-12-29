@@ -152,13 +152,22 @@ class UpdatePluginTest {
         assertTrue(permissions.requestedPermissions.orEmpty().contains("android.permission.REQUEST_INSTALL_PACKAGES"))
         feed()
         assertEquals(mapOf("version" to "0.4.1", "versionCode" to 101L), check())
+        feed(metadata().put("release_notes", "  主要变化\n• 新增应用内发行说明展示  "))
+        assertEquals(
+            mapOf("version" to "0.4.1", "versionCode" to 101L, "releaseNotes" to "主要变化\n• 新增应用内发行说明展示"),
+            check(),
+        )
+        feed(metadata().put("release_notes", "   "))
+        assertEquals(mapOf("version" to "0.4.1", "versionCode" to 101L), check())
+        feed(metadata().put("release_notes", JSONObject.NULL))
+        assertEquals(mapOf("version" to "0.4.1", "versionCode" to 101L), check())
         for (code in listOf(99, 100)) {
             feed(metadata().put("version_code", code))
             assertNull(check())
         }
         val malformed = listOf("schema" to 2, "distribution" to "play", "package" to "other.app",
             "version" to "garbage", "version_code" to 0, "version_code" to 2_100_000_001L,
-            "length" to 0, "length" to 536_870_913L, "sha256" to "00",
+            "length" to 0, "length" to 536_870_913L, "sha256" to "00", "release_notes" to 123,
             "url" to "http://updates.example.test/app.apk", "url" to "https://attacker.invalid/app.apk",
             "url" to "https://user@updates.example.test/app.apk", "url" to "https://updates.example.test:444/app.apk")
         for ((key, value) in malformed) {

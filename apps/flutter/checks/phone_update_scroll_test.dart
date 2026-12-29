@@ -74,6 +74,7 @@ void main() {
         expect(find.byType(VersionSettings), findsOneWidget);
         Updates.notice.value = const UpdateNotice(
           version: '0.7.11 (101)',
+          notes: 'Major changes\n• Kernel upgrade\n• Route telemetry improvements',
         );
 
         tester.view.physicalSize = const Size(320, 568);

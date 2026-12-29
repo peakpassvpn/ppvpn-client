@@ -148,6 +148,12 @@ test("stable releases and rehearsals check the website's download plan before pu
   assert.equal(step.run.trim(), "tools/desktop/ci/upload-downloads.sh --plan release");
   assert.equal(step.if, undefined);
   assert.equal(step["continue-on-error"], undefined);
+  for (const siteJob of ["release-files", "site"]) {
+    const checkout = jobs[siteJob].steps.find(s => s.uses?.startsWith("actions/checkout@"));
+    assert.match(checkout.with["sparse-checkout"], /\bdocs\/releases\b/, `${siteJob} must check out docs/releases`);
+    const feedStep = jobs[siteJob].steps.find(s => s.run?.includes("update_site.py build"));
+    assert.match(feedStep.run, /--notes-dir docs\/releases\b/, `${siteJob} must pass --notes-dir docs/releases`);
+  }
   const env = { ...job.env, ...step.env };
   for (const key of ["VERSION", "BUILD", "CHANNEL"]) {
     assert.ok(env[key], key);
