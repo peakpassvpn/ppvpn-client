@@ -69,8 +69,10 @@ pub fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
 /// is terminal for the saved credential.
 #[derive(Debug)]
 pub enum ApiError {
-    /// No HTTP response (DNS, TCP, TLS, timeout).
+    /// No HTTP response (DNS, TCP, TLS, timeout) from the primary `reqwest` client.
     Transport(reqwest::Error),
+    /// No HTTP response from the automatic DoH/ECH or bootstrap-relay transport.
+    RecoveryTransport(String),
     /// Non-success status with the backend problem code, if any.
     Status {
         /// `METHOD /path` of the request (no query, no credentials).
@@ -120,10 +122,15 @@ impl ApiError {
         matches!(self, Self::Status { status, .. } if *status == StatusCode::UNAUTHORIZED)
     }
 
+    /// True when the request failed at the transport layer (no HTTP status received).
+    pub fn is_transport(&self) -> bool {
+        matches!(self, Self::Transport(_) | Self::RecoveryTransport(_))
+    }
+
     /// Worth retrying on the next poll or refresh tick.
     pub fn is_transient(&self) -> bool {
         match self {
-            Self::Transport(_) => true,
+            Self::Transport(_) | Self::RecoveryTransport(_) => true,
             Self::Status { status, .. } => {
                 *status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
             }
@@ -468,8 +475,13 @@ pub struct Api {
     /// Streaming HTTP clients without a global request timeout (for SSE).
     stream_http: reqwest::Client,
     stream_direct: reqwest::Client,
+    default_headers: reqwest::header::HeaderMap,
     self_proxy: crate::sysproxy::SelfProxyEndpoint,
     dns_recovery: Option<Arc<crate::service_dns::RecoveryDns>>,
+    relay: Arc<std::sync::Mutex<Option<Arc<dyn crate::relay::ControlPlaneRelay>>>>,
+    physical_policy: crate::physical_net::PhysicalBindPolicy,
+    api_recovery: Arc<crate::recovery::RecoveryOrigin>,
+    telemetry_recovery: Option<Arc<crate::recovery::RecoveryOrigin>>,
     base: String,
     telemetry_base: Option<String>,
     header_audience: Option<String>,
@@ -587,14 +599,38 @@ impl Api {
             .telemetry_base
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let base = config.base.trim().to_string();
+        let relay: Arc<std::sync::Mutex<Option<Arc<dyn crate::relay::ControlPlaneRelay>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let physical_policy = crate::physical_net::PhysicalBindPolicy::default();
+        let api_recovery = Arc::new(crate::recovery::RecoveryOrigin::new(
+            &base,
+            relay.clone(),
+            physical_policy.clone(),
+        ));
+        let telemetry_recovery = telemetry_base
+            .as_deref()
+            .filter(|tele| !same_http_origin(tele, &base))
+            .map(|tele| {
+                Arc::new(crate::recovery::RecoveryOrigin::new(
+                    tele,
+                    relay.clone(),
+                    physical_policy.clone(),
+                ))
+            });
         Self {
             http,
             direct,
             stream_http,
             stream_direct,
+            default_headers: headers,
             self_proxy,
             dns_recovery,
-            base: config.base.trim().to_string(),
+            relay,
+            physical_policy,
+            api_recovery,
+            telemetry_recovery,
+            base,
             telemetry_base,
             header_audience: config.header_audience,
             token_audience: config.token_audience,
@@ -606,6 +642,51 @@ impl Api {
     /// so outbound control-plane requests never loop through our own proxy.
     pub fn set_self_proxy_endpoint(&self, endpoint: Option<(String, u16)>) {
         self.self_proxy.set(endpoint);
+    }
+
+    /// Installs or clears the Level 2 out-of-band bootstrap relay.
+    pub fn set_control_plane_relay(&self, relay: Option<Arc<dyn crate::relay::ControlPlaneRelay>>) {
+        *self.relay.lock().unwrap_or_else(|e| e.into_inner()) = relay;
+    }
+
+    /// Sets the platform socket protection callback (Android `:tunnel` / iOS).
+    pub fn set_physical_socket_protect(
+        &self,
+        protect: Option<crate::physical_net::SocketProtectFn>,
+    ) {
+        self.physical_policy.set_protect(protect);
+    }
+
+    /// Overrides the physical egress interface name used by recovery sockets.
+    pub fn set_physical_interface_override(&self, iface: Option<String>) {
+        self.physical_policy.set_interface_override(iface);
+    }
+
+    /// Returns the active recovery tier remembered for the primary API origin.
+    pub fn recovery_tier(&self) -> crate::recovery::RecoveryTier {
+        self.api_recovery.current_tier()
+    }
+
+    /// Resets remembered recovery tiers and offline cooldowns immediately back
+    /// to Tier 0 (`Direct`) after a physical network change or system wake.
+    pub fn notify_network_changed(&self) {
+        self.api_recovery.notify_network_changed();
+        if let Some(tele) = &self.telemetry_recovery {
+            tele.notify_network_changed();
+        }
+        if let Some(relay) = self.relay.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            relay.notify_network_changed();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn api_recovery(&self) -> &Arc<crate::recovery::RecoveryOrigin> {
+        &self.api_recovery
+    }
+
+    #[cfg(test)]
+    pub(crate) fn physical_policy(&self) -> &crate::physical_net::PhysicalBindPolicy {
+        &self.physical_policy
     }
 
     /// The audience access tokens must carry.
@@ -639,9 +720,14 @@ impl Api {
     /// an alternate TLS-valid API address. This lasts for this Api instance;
     /// it changes no system settings and stores no IP addresses.
     pub fn recover_dns_from(&self, report: &crate::reachability::Report) -> bool {
-        self.dns_recovery
+        let enabled = self
+            .dns_recovery
             .as_ref()
-            .is_some_and(|dns| dns.enable_from(report))
+            .is_some_and(|dns| dns.enable_from(report));
+        if enabled {
+            self.api_recovery.promote_manual_doh();
+        }
+        enabled
     }
 
     fn endpoint_on(&self, base_raw: &str, path: &str) -> Result<Url, ApiError> {
@@ -671,25 +757,98 @@ impl Api {
         self.endpoint_on(self.telemetry_base(), path)
     }
 
-    /// Sends through the OS proxy; when that proxy cannot be reached (a
-    /// proxy app quit and left the setting on), this request goes direct.
-    async fn send(
+    /// Builds a replayable [`crate::recovery::BufferedRequest`] merging the
+    /// client's default headers (which `reqwest` applies only at execute time).
+    fn buffer_request(
         &self,
-        request: reqwest::RequestBuilder,
-    ) -> Result<reqwest::Response, reqwest::Error> {
-        self.send_with(&self.http, &self.direct, request).await
+        request: &reqwest::Request,
+        timeout: Option<Duration>,
+        is_sse: bool,
+    ) -> Option<crate::recovery::BufferedRequest> {
+        let mut buffered =
+            crate::recovery::BufferedRequest::from_reqwest(request, timeout, is_sse)?;
+        for (name, value) in &self.default_headers {
+            if !buffered.headers.contains_key(name) {
+                buffered.headers.insert(name.clone(), value.clone());
+            }
+        }
+        Some(buffered)
     }
 
+    /// Sends through the OS proxy (falling back direct if the proxy refuses
+    /// connect), escalating through automatic DoH/ECH (Tier 1) and the
+    /// out-of-band bootstrap relay (Tier 2) on eligible transport failures.
+    async fn send(&self, request: reqwest::RequestBuilder) -> Result<HttpResponse, ApiError> {
+        self.send_with(
+            &self.http,
+            &self.direct,
+            &self.api_recovery,
+            request,
+            Some(Duration::from_secs(20)),
+            false,
+            true,
+        )
+        .await
+    }
+
+    async fn send_direct_to_origin(
+        &self,
+        origin: &Arc<crate::recovery::RecoveryOrigin>,
+        request: reqwest::RequestBuilder,
+    ) -> Result<HttpResponse, ApiError> {
+        self.send_with(
+            &self.direct,
+            &self.direct,
+            origin,
+            request,
+            Some(Duration::from_secs(20)),
+            false,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn send_with(
         &self,
         http: &reqwest::Client,
         direct: &reqwest::Client,
+        origin: &Arc<crate::recovery::RecoveryOrigin>,
         request: reqwest::RequestBuilder,
-    ) -> Result<reqwest::Response, reqwest::Error> {
-        let request = request.build()?;
-        let fallback = crate::sysproxy::for_url_excluding(request.url(), Some(&self.self_proxy))
-            .and_then(|proxy| Some((proxy, request.try_clone()?)));
-        match http.execute(request).await {
+        timeout: Option<Duration>,
+        is_sse: bool,
+        allow_sysproxy_fallback: bool,
+    ) -> Result<HttpResponse, ApiError> {
+        let built = request.build().map_err(ApiError::Transport)?;
+        let buffered = self.buffer_request(&built, timeout, is_sse);
+        let recovery_on = origin.is_enabled() || origin.has_relay();
+        let start_gen = origin.generation();
+
+        if recovery_on {
+            if let Some(ref buf) = buffered {
+                let active_tier = origin.current_tier();
+                if active_tier != crate::recovery::RecoveryTier::Direct {
+                    return origin
+                        .execute_elevated(buf, active_tier, start_gen)
+                        .await
+                        .map(HttpResponse::Recovered)
+                        .map_err(|err| ApiError::RecoveryTransport(err.into_message()));
+                }
+                if origin.in_cooldown() {
+                    return Err(ApiError::RecoveryTransport(
+                        "control-plane recovery cooling down".into(),
+                    ));
+                }
+            }
+        }
+
+        let fallback = allow_sysproxy_fallback
+            .then(|| {
+                crate::sysproxy::for_url_excluding(built.url(), Some(&self.self_proxy))
+                    .and_then(|proxy| Some((proxy, built.try_clone()?)))
+            })
+            .flatten();
+        let direct_result = match http.execute(built).await {
             Err(error) if error.is_connect() => match fallback {
                 Some((proxy, request)) => {
                     tracing::warn!(
@@ -703,6 +862,30 @@ impl Api {
                 None => Err(error),
             },
             result => result,
+        };
+        match direct_result {
+            Ok(response) => {
+                origin.note_direct_success(start_gen);
+                Ok(HttpResponse::Reqwest(response))
+            }
+            Err(error) => {
+                if recovery_on {
+                    if let Some(ref buf) = buffered {
+                        // Only errors before HTTP bytes left (connect/DNS/TLS) may
+                        // replay non-idempotent requests.
+                        let pre_write = error.is_connect();
+                        if pre_write || buf.is_idempotent() {
+                            let detail = error_chain(&error);
+                            return origin
+                                .recover_after_direct_failure(buf, start_gen, detail)
+                                .await
+                                .map(HttpResponse::Recovered)
+                                .map_err(|err| ApiError::RecoveryTransport(err.into_message()));
+                        }
+                    }
+                }
+                Err(ApiError::Transport(error))
+            }
         }
     }
 
@@ -822,11 +1005,18 @@ impl Api {
             .header(reqwest::header::CACHE_CONTROL, "no-store");
         let response = tokio::time::timeout(
             header_timeout,
-            self.send_with(&self.stream_http, &self.stream_direct, request),
+            self.send_with(
+                &self.stream_http,
+                &self.stream_direct,
+                &self.api_recovery,
+                request,
+                Some(header_timeout),
+                true,
+                true,
+            ),
         )
         .await
-        .map_err(|_| ApiError::Decode("unread stream header timeout"))?
-        .map_err(ApiError::Transport)?;
+        .map_err(|_| ApiError::Decode("unread stream header timeout"))??;
         let response = check_status("GET", response).await?;
         if response.status() != StatusCode::OK {
             return Err(ApiError::Decode("unread stream unexpected status"));
@@ -840,7 +1030,7 @@ impl Api {
                 "unread stream did not return text/event-stream",
             ));
         }
-        Ok(crate::sse::UnreadStream::new(response))
+        Ok(response.into_unread_stream())
     }
 
     /// `PUT /messages/{id}/read` (idempotent).
@@ -879,7 +1069,7 @@ impl Api {
             .post(self.endpoint(PATH_DEVICES_UNREGISTER)?)
             .bearer_auth(token)
             .json(&serde_json::json!({ "token": push_token }));
-        let response = self.send(request).await.map_err(ApiError::Transport)?;
+        let response = self.send(request).await?;
         check_status("POST", response).await.map(|_| ())
     }
 
@@ -889,7 +1079,7 @@ impl Api {
             .http
             .delete(self.endpoint(&format!("{PATH_DEVICES}/{id}"))?)
             .bearer_auth(token);
-        let response = self.send(request).await.map_err(ApiError::Transport)?;
+        let response = self.send(request).await?;
         match check_status("DELETE", response).await {
             Ok(_) => Ok(()),
             Err(ApiError::Status { status, .. }) if status == StatusCode::NOT_FOUND => Ok(()),
@@ -992,7 +1182,7 @@ impl Api {
             .delete(self.endpoint(&path)?)
             .bearer_auth(token)
             .json(&serde_json::json!({ "installation_secret": installation_secret }));
-        let response = self.send(request).await.map_err(ApiError::Transport)?;
+        let response = self.send(request).await?;
         match check_status("DELETE", response).await {
             Ok(_) => Ok(()),
             Err(ApiError::Status { status, .. }) if status == StatusCode::NOT_FOUND => Ok(()),
@@ -1053,9 +1243,9 @@ impl Api {
             .get(url)
             .bearer_auth(token)
             .header("Cache-Control", "no-cache");
-        let response = self.send(request).await.map_err(ApiError::Transport)?;
+        let response = self.send(request).await?;
         let response = check_status("GET", response).await?;
-        let bytes = response.bytes().await.map_err(ApiError::Transport)?;
+        let bytes = response.bytes().await?;
         Ok(resolve_profile_rule_set_urls(&bytes, &self.base))
     }
 
@@ -1123,7 +1313,11 @@ impl Api {
             .post(self.telemetry_endpoint(&path)?)
             .bearer_auth(token)
             .json(&body);
-        decode("POST", request.send().await).await
+        let origin = self
+            .telemetry_recovery
+            .as_ref()
+            .unwrap_or(&self.api_recovery);
+        decode("POST", self.send_direct_to_origin(origin, request).await).await
     }
 }
 
@@ -1271,10 +1465,65 @@ pub fn resolve_profile_rule_set_urls(raw: &[u8], api_base: &str) -> Vec<u8> {
     }
 }
 
-async fn check_status(
-    method: &str,
-    response: reqwest::Response,
-) -> Result<reqwest::Response, ApiError> {
+enum HttpResponse {
+    Reqwest(reqwest::Response),
+    Recovered(crate::recovery::RecoveryResponse),
+}
+
+impl HttpResponse {
+    fn status(&self) -> StatusCode {
+        match self {
+            Self::Reqwest(r) => r.status(),
+            Self::Recovered(r) => r.status,
+        }
+    }
+
+    fn url(&self) -> &Url {
+        match self {
+            Self::Reqwest(r) => r.url(),
+            Self::Recovered(r) => &r.url,
+        }
+    }
+
+    fn headers(&self) -> &reqwest::header::HeaderMap {
+        match self {
+            Self::Reqwest(r) => r.headers(),
+            Self::Recovered(r) => &r.headers,
+        }
+    }
+
+    async fn bytes(self) -> Result<bytes::Bytes, ApiError> {
+        match self {
+            Self::Reqwest(r) => r.bytes().await.map_err(ApiError::Transport),
+            Self::Recovered(r) => match r.body {
+                crate::recovery::RecoveryBody::Buffered(bytes) => Ok(bytes),
+                crate::recovery::RecoveryBody::Stream(body) => {
+                    use http_body_util::BodyExt as _;
+                    body.collect()
+                        .await
+                        .map(|c| c.to_bytes())
+                        .map_err(|e| ApiError::RecoveryTransport(e.to_string()))
+                }
+            },
+        }
+    }
+
+    fn into_unread_stream(self) -> crate::sse::UnreadStream {
+        match self {
+            Self::Reqwest(r) => crate::sse::UnreadStream::new(r),
+            Self::Recovered(r) => match r.body {
+                crate::recovery::RecoveryBody::Stream(body) => {
+                    crate::sse::UnreadStream::from_hyper(body)
+                }
+                crate::recovery::RecoveryBody::Buffered(_) => {
+                    unreachable!("SSE requests always return RecoveryBody::Stream")
+                }
+            },
+        }
+    }
+}
+
+async fn check_status(method: &str, response: HttpResponse) -> Result<HttpResponse, ApiError> {
     let status = response.status();
     if status.is_success() {
         return Ok(response);
@@ -1283,7 +1532,11 @@ async fn check_status(
     // travel in headers or bodies, never in the URL.
     let request = format!("{method} {}", response.url().path());
     let retry_after = parse_retry_after(response.headers());
-    let problem = response.json::<ApiProblem>().await.ok();
+    let problem = response
+        .bytes()
+        .await
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<ApiProblem>(&bytes).ok());
     let (code, message, expired_at, detail) = match problem {
         Some(problem) => (
             problem.code,
@@ -1358,10 +1611,10 @@ pub fn expired_at_from_detail(detail: &str) -> Option<String> {
 
 async fn decode<T: DeserializeOwned>(
     method: &str,
-    sent: Result<reqwest::Response, reqwest::Error>,
+    sent: Result<HttpResponse, ApiError>,
 ) -> Result<T, ApiError> {
-    let response = check_status(method, sent.map_err(ApiError::Transport)?).await?;
-    let bytes = response.bytes().await.map_err(ApiError::Transport)?;
+    let response = check_status(method, sent?).await?;
+    let bytes = response.bytes().await?;
     serde_json::from_slice(&bytes)
         .map_err(|_| ApiError::Decode("backend returned an invalid response"))
 }

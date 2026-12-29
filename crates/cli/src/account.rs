@@ -16,6 +16,72 @@ use crate::error::{CliError, Exit, Result};
 /// ([`ApiConfig::cli`]).
 pub const TOKEN_AUDIENCE: &str = ppvpn_account::api::CLI_AUDIENCE;
 
+struct CliBootstrapRelay {
+    profile_path: std::path::PathBuf,
+    api_base: String,
+    dialer: ppvpn_core::bootstrap_dialer::BootstrapDialer,
+    dirty: std::sync::atomic::AtomicBool,
+}
+
+impl CliBootstrapRelay {
+    fn new(profile_path: std::path::PathBuf, api_base: String) -> Self {
+        Self {
+            profile_path,
+            api_base,
+            dialer: ppvpn_core::bootstrap_dialer::BootstrapDialer::new(),
+            dirty: std::sync::atomic::AtomicBool::new(true),
+        }
+    }
+
+    fn reload_if_needed(&self) {
+        if !self.dirty.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        #[derive(serde::Deserialize)]
+        struct SavedFile {
+            version: u32,
+            api_base: String,
+            profile: String,
+        }
+        let raw = std::fs::read(&self.profile_path).ok();
+        let profile_raw = raw.and_then(|bytes| {
+            if let Ok(saved) = serde_json::from_slice::<SavedFile>(&bytes) {
+                if saved.version == 1 && saved.api_base == self.api_base {
+                    return Some(saved.profile.into_bytes());
+                }
+                return None;
+            }
+            None
+        });
+        self.dialer
+            .update_config(profile_raw.map(ppvpn_core::bootstrap_dialer::BootstrapConfig::new));
+    }
+}
+
+impl ppvpn_account::relay::ControlPlaneRelay for CliBootstrapRelay {
+    fn is_available(&self) -> bool {
+        self.dialer.is_configured() || self.profile_path.exists()
+    }
+
+    fn dial_tcp<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+        timeout: std::time::Duration,
+    ) -> ppvpn_account::relay::RelayFuture<'a> {
+        Box::pin(async move {
+            self.reload_if_needed();
+            let stream = self.dialer.dial_tcp(host, port, timeout).await?;
+            let boxed: Box<dyn ppvpn_account::relay::RelayStream> = Box::new(stream);
+            Ok(boxed)
+        })
+    }
+
+    fn notify_network_changed(&self) {
+        self.dialer.notify_network_changed();
+    }
+}
+
 pub fn auth(config: &BuildConfig, env: &Env, store: Arc<dyn CredentialStore>) -> Auth {
     let api = Api::new(
         ApiConfig::cli(
@@ -30,6 +96,15 @@ pub fn auth(config: &BuildConfig, env: &Env, store: Arc<dyn CredentialStore>) ->
             "cli",
         ),
     );
+    if let Ok(paths) = crate::paths::Paths::resolve(env) {
+        let saved_profile = paths.state_dir.join("saved-profile.json");
+        if saved_profile.exists() {
+            api.set_control_plane_relay(Some(Arc::new(CliBootstrapRelay::new(
+                saved_profile,
+                config.api_base.clone(),
+            ))));
+        }
+    }
     // The page's production host is the API's own; a dev build's page is
     // trusted because it is on the configured API base.
     Auth::new(Arc::new(api), store, AuthConfig::production())
@@ -74,7 +149,7 @@ fn subscription_text(problem: SubscriptionProblem) -> &'static str {
 
 pub fn api_error(err: &ApiError) -> CliError {
     match err {
-        ApiError::Transport(_) => CliError::new(
+        ApiError::Transport(_) | ApiError::RecoveryTransport(_) => CliError::new(
             Exit::Backend,
             "BACKEND_UNAVAILABLE",
             "cannot reach the backend",

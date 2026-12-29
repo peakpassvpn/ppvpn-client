@@ -163,6 +163,19 @@ pub(crate) fn load(data_dir: &str, api_base: &str, team_id: &str) -> Option<Cach
     Some(file)
 }
 
+/// Loads the cached route dispatch matching `api_base` regardless of active
+/// team, used before session restoration by the out-of-band bootstrap relay
+/// (#1084). Leaves files belonging to another backend untouched.
+pub(crate) fn load_for_api_base(data_dir: &str, api_base: &str) -> Option<CachedRouteDispatch> {
+    let path = Path::new(data_dir).join(ENTRY_ROUTE_CACHE_FILE);
+    let raw = std::fs::read(&path).ok()?;
+    let file = serde_json::from_slice::<CachedRouteDispatch>(&raw).ok()?;
+    if file.version != CACHE_FILE_VERSION || file.api_base != api_base {
+        return None;
+    }
+    Some(file)
+}
+
 /// Atomically persists `dispatch` for `(api_base, team_id)` with `0600`
 /// permissions.
 pub(crate) fn save(

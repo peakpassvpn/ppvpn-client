@@ -2655,11 +2655,16 @@ name = "ppvpn-account"
 version = "0.8.8"
 dependencies = [
  "base64",
+ "bytes",
  "hickory-proto",
  "http",
+ "http-body-util",
+ "hyper",
  "hyper-util",
+ "libc",
  "rcgen",
  "reqwest",
+ "ring",
  "rustls",
  "serde",
  "serde_json",
@@ -2669,6 +2674,8 @@ dependencies = [
  "uuid",
  "webpki-roots",
  "windows-registry",
+ "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -2751,6 +2758,8 @@ name = "ppvpn-desktop"
 version = "0.8.8"
 dependencies = [
  "base64",
+ "btls",
+ "btls-sys",
  "hex",
  "hmac 0.12.1",
  "iana-time-zone",
@@ -2758,7 +2767,9 @@ dependencies = [
  "ppvpn-account",
  "ppvpn-core",
  "ppvpn-engine-host",
+ "rcgen",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2766,6 +2777,7 @@ dependencies = [
  "sysinfo",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",

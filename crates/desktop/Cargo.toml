@@ -57,3 +57,10 @@ windows-sys = { version = "0.61", features = [
 
 [target.'cfg(target_os = "ios")'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+btls = "0.5.6"
+btls-sys = "0.5.6"
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

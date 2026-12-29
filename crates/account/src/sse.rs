@@ -164,6 +164,7 @@ pub enum UnreadStreamError {
     Timeout,
     FrameTooLarge,
     Transport(reqwest::Error),
+    RecoveryTransport(String),
 }
 
 impl std::fmt::Display for UnreadStreamError {
@@ -176,13 +177,21 @@ impl std::fmt::Display for UnreadStreamError {
                 "unread stream transport error: {}",
                 crate::api::error_chain(error)
             ),
+            Self::RecoveryTransport(error) => {
+                write!(f, "unread stream transport error: {error}")
+            }
         }
     }
 }
 
+enum StreamSource {
+    Reqwest(reqwest::Response),
+    Hyper(hyper::body::Incoming),
+}
+
 /// Active `GET /api/v1/messages/unread-stream` SSE response stream.
 pub struct UnreadStream {
-    response: reqwest::Response,
+    source: StreamSource,
     parser: SseParser,
     pending: VecDeque<UnreadStreamItem>,
 }
@@ -190,9 +199,39 @@ pub struct UnreadStream {
 impl UnreadStream {
     pub(crate) fn new(response: reqwest::Response) -> Self {
         Self {
-            response,
+            source: StreamSource::Reqwest(response),
             parser: SseParser::new(MAX_SSE_FRAME_BYTES),
             pending: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn from_hyper(body: hyper::body::Incoming) -> Self {
+        Self {
+            source: StreamSource::Hyper(body),
+            parser: SseParser::new(MAX_SSE_FRAME_BYTES),
+            pending: VecDeque::new(),
+        }
+    }
+
+    async fn next_chunk(&mut self) -> Result<Option<bytes::Bytes>, UnreadStreamError> {
+        use http_body_util::BodyExt as _;
+        match &mut self.source {
+            StreamSource::Reqwest(response) => {
+                response.chunk().await.map_err(UnreadStreamError::Transport)
+            }
+            StreamSource::Hyper(body) => loop {
+                match body.frame().await {
+                    None => return Ok(None),
+                    Some(Err(error)) => {
+                        return Err(UnreadStreamError::RecoveryTransport(error.to_string()));
+                    }
+                    Some(Ok(frame)) => {
+                        if let Ok(data) = frame.into_data() {
+                            return Ok(Some(data));
+                        }
+                    }
+                }
+            },
         }
     }
 
@@ -207,10 +246,9 @@ impl UnreadStream {
         }
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let chunk = tokio::time::timeout_at(deadline, self.response.chunk())
+            let chunk = tokio::time::timeout_at(deadline, self.next_chunk())
                 .await
-                .map_err(|_| UnreadStreamError::Timeout)?
-                .map_err(UnreadStreamError::Transport)?;
+                .map_err(|_| UnreadStreamError::Timeout)??;
             let Some(bytes) = chunk else {
                 return Ok(None);
             };

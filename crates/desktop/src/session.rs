@@ -768,6 +768,7 @@ impl Client {
         } else {
             // A new sign-in, possibly another account's.
             crate::saved_profile::remove(&self.config.data_dir);
+            self.bootstrap_relay.invalidate();
         }
         self.spawn_refresh_loop(session, Duration::ZERO);
         self.spawn_route_dispatch_tasks(session);
@@ -787,6 +788,7 @@ impl Client {
             _ => {
                 tracing::warn!("saved profile: not a usable profile, removed");
                 crate::saved_profile::remove(&self.config.data_dir);
+                self.bootstrap_relay.invalidate();
                 return;
             }
         };
@@ -858,6 +860,7 @@ impl Client {
             }
             crate::device::remove_agent_files(&self.config.data_dir);
             crate::saved_profile::remove(&self.config.data_dir);
+            self.bootstrap_relay.invalidate();
             let mut snapshot = self
                 .snapshot
                 .lock()
@@ -1147,6 +1150,7 @@ impl Client {
             // Another team's profile.
             state.accepted = None;
             crate::saved_profile::remove(&self.config.data_dir);
+            self.bootstrap_relay.invalidate();
             snapshot.team = Some(team);
             snapshot.profile = None;
             snapshot.profile_status = ProfileStatus::Loading;
@@ -1218,6 +1222,7 @@ impl Client {
             // Nothing to fall back to: the team has no usable profile now.
             state.accepted = None;
             crate::saved_profile::remove(&self.config.data_dir);
+            self.bootstrap_relay.invalidate();
             snapshot.profile = None;
             snapshot.profile_status = status;
             clear_error(snapshot, user_action);
@@ -1305,6 +1310,7 @@ impl Client {
                 // Under the session lock: a sign-out cannot come between and
                 // leave the file behind.
                 crate::saved_profile::save(&self.config.data_dir, &self.config.api_base, &accepted);
+                self.bootstrap_relay.invalidate();
                 state.accepted = Some(accepted);
             }
             // Nothing the snapshot shows changed.
