@@ -191,10 +191,7 @@ fn detect_snapshot_os() -> PhysicalNetSnapshot {
     }
 }
 
-#[cfg_attr(
-    not(any(target_os = "linux", target_os = "android", test)),
-    allow(dead_code)
-)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn parse_linux_default_routes(proc_route_v4: &str, proc_route_v6: &str) -> (Option<String>, bool) {
     let mut physical_candidates: Vec<(u32, String)> = Vec::new();
     let mut virtual_default = false;

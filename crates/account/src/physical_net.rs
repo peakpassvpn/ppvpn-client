@@ -204,7 +204,7 @@ fn bind_tcp_socket(
             .and_then(windows_interface_by_name)
             .or(snapshot.physical_default);
         match chosen {
-            Some(iface) => bind_windows_socket(raw, is_v6, iface.index),
+            Some(iface) => bind_windows_socket(raw as usize, is_v6, iface.index),
             None if snapshot.default_route_is_virtual => Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "virtual TUN owns default route and no physical interface was found",
