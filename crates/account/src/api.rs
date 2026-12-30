@@ -465,8 +465,18 @@ impl ApiConfig {
     }
 }
 
-/// HTTP client bound to one configured API base.
-pub struct Api {
+/// Optional test-only WebPKI CA + static DNS resolution override for L2 HTTPS tests.
+#[derive(Clone, Default)]
+pub(crate) struct TestTlsDnsOverride {
+    pub root_certs_der: Vec<Vec<u8>>,
+    pub host_addrs: Vec<(String, std::net::SocketAddr)>,
+    pub disable_doh: bool,
+}
+
+/// Consistent immutable snapshot of an [`Api`]'s active control-plane and
+/// telemetry origins plus their HTTP/recovery transports. Swapped atomically on
+/// runtime emergency bootstrap override updates without restarting the process.
+pub(crate) struct ApiOrigins {
     /// Through the OS proxy ([`crate::sysproxy`]), read at each request,
     /// excluding our own loopback system-proxy listener when compatible mode is on.
     http: reqwest::Client,
@@ -475,19 +485,29 @@ pub struct Api {
     /// Streaming HTTP clients without a global request timeout (for SSE).
     stream_http: reqwest::Client,
     stream_direct: reqwest::Client,
-    default_headers: reqwest::header::HeaderMap,
-    self_proxy: crate::sysproxy::SelfProxyEndpoint,
     dns_recovery: Option<Arc<crate::service_dns::RecoveryDns>>,
-    relay: Arc<std::sync::Mutex<Option<Arc<dyn crate::relay::ControlPlaneRelay>>>>,
-    physical_policy: crate::physical_net::PhysicalBindPolicy,
-    api_recovery: Arc<crate::recovery::RecoveryOrigin>,
+    pub(crate) api_recovery: Arc<crate::recovery::RecoveryOrigin>,
     telemetry_recovery: Option<Arc<crate::recovery::RecoveryOrigin>>,
     base: String,
     telemetry_base: Option<String>,
-    header_audience: Option<String>,
-    token_audience: String,
     /// `trust_local_backend` and a loopback base.
     trust_local: bool,
+    is_override: bool,
+}
+
+/// HTTP client bound to a configured API base (with hot-swappable L3 bootstrap overrides).
+pub struct Api {
+    default_headers: reqwest::header::HeaderMap,
+    self_proxy: crate::sysproxy::SelfProxyEndpoint,
+    relay: Arc<std::sync::Mutex<Option<Arc<dyn crate::relay::ControlPlaneRelay>>>>,
+    physical_policy: crate::physical_net::PhysicalBindPolicy,
+    default_base: String,
+    default_telemetry_base: Option<String>,
+    config_trust_local_backend: bool,
+    test_tls_dns: std::sync::RwLock<Option<TestTlsDnsOverride>>,
+    origins: std::sync::RwLock<Arc<ApiOrigins>>,
+    header_audience: Option<String>,
+    token_audience: String,
 }
 
 fn sanitize_header_token(raw: &str, fallback: &str) -> String {
@@ -548,10 +568,65 @@ pub fn is_loopback_base(base: &str) -> bool {
 
 impl Api {
     pub fn new(config: ApiConfig) -> Self {
-        let trust_local = config.trust_local_backend && is_loopback_base(&config.base);
-        let dns_recovery = crate::service_dns::RecoveryDns::new(&config.base).map(Arc::new);
         let headers = default_client_headers(&config);
         let self_proxy = crate::sysproxy::SelfProxyEndpoint::default();
+        let default_telemetry_base = config
+            .telemetry_base
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let default_base = config.base.trim().to_string();
+        let relay: Arc<std::sync::Mutex<Option<Arc<dyn crate::relay::ControlPlaneRelay>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let physical_policy = crate::physical_net::PhysicalBindPolicy::default();
+        let initial_origins = Self::build_origins(
+            &default_base,
+            default_telemetry_base.clone(),
+            None,
+            false,
+            config.trust_local_backend,
+            &headers,
+            &self_proxy,
+            &relay,
+            &physical_policy,
+            None,
+        );
+        Self {
+            default_headers: headers,
+            self_proxy,
+            relay,
+            physical_policy,
+            default_base,
+            default_telemetry_base,
+            config_trust_local_backend: config.trust_local_backend,
+            test_tls_dns: std::sync::RwLock::new(None),
+            origins: std::sync::RwLock::new(Arc::new(initial_origins)),
+            header_audience: config.header_audience,
+            token_audience: config.token_audience,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_origins(
+        base: &str,
+        telemetry_base: Option<String>,
+        ech_config_list: Option<Vec<u8>>,
+        is_override: bool,
+        config_trust_local_backend: bool,
+        headers: &reqwest::header::HeaderMap,
+        self_proxy: &crate::sysproxy::SelfProxyEndpoint,
+        relay: &Arc<std::sync::Mutex<Option<Arc<dyn crate::relay::ControlPlaneRelay>>>>,
+        physical_policy: &crate::physical_net::PhysicalBindPolicy,
+        test_tls_dns: Option<&TestTlsDnsOverride>,
+    ) -> ApiOrigins {
+        let clean_base = base.trim().to_string();
+        let clean_tele = telemetry_base
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let trust_local = config_trust_local_backend && is_loopback_base(&clean_base);
+        let has_static_host_map = test_tls_dns.is_some_and(|ov| !ov.host_addrs.is_empty());
+        let dns_recovery = (!has_static_host_map)
+            .then(|| crate::service_dns::RecoveryDns::new(&clean_base).map(Arc::new))
+            .flatten();
         // Building only fails when the TLS backend cannot initialise; fall
         // back to the default client instead of panicking (hosts may call
         // this across an FFI boundary).
@@ -568,6 +643,16 @@ impl Api {
                 .danger_accept_invalid_certs(trust_local);
             if let Some(timeout) = request_timeout {
                 builder = builder.timeout(timeout);
+            }
+            if let Some(ov) = test_tls_dns {
+                for der in &ov.root_certs_der {
+                    if let Ok(cert) = reqwest::Certificate::from_der(der) {
+                        builder = builder.add_root_certificate(cert);
+                    }
+                }
+                for (host, addr) in &ov.host_addrs {
+                    builder = builder.resolve(host, *addr);
+                }
             }
             match &dns_recovery {
                 Some(resolver) => builder.dns_resolver(resolver.clone()),
@@ -595,22 +680,16 @@ impl Api {
             .build()
             .unwrap_or_default();
         let stream_direct = builder(None).no_proxy().build().unwrap_or_default();
-        let telemetry_base = config
-            .telemetry_base
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let base = config.base.trim().to_string();
-        let relay: Arc<std::sync::Mutex<Option<Arc<dyn crate::relay::ControlPlaneRelay>>>> =
-            Arc::new(std::sync::Mutex::new(None));
-        let physical_policy = crate::physical_net::PhysicalBindPolicy::default();
-        let api_recovery = Arc::new(crate::recovery::RecoveryOrigin::new(
-            &base,
+
+        let api_recovery = Arc::new(crate::recovery::RecoveryOrigin::with_ech_hint(
+            &clean_base,
             relay.clone(),
             physical_policy.clone(),
+            ech_config_list,
         ));
-        let telemetry_recovery = telemetry_base
+        let telemetry_recovery = clean_tele
             .as_deref()
-            .filter(|tele| !same_http_origin(tele, &base))
+            .filter(|tele| !same_http_origin(tele, &clean_base))
             .map(|tele| {
                 Arc::new(crate::recovery::RecoveryOrigin::new(
                     tele,
@@ -618,23 +697,123 @@ impl Api {
                     physical_policy.clone(),
                 ))
             });
-        Self {
+
+        if let Some(ov) = test_tls_dns {
+            if !ov.root_certs_der.is_empty() {
+                let mut roots = rustls::RootCertStore::empty();
+                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                for der in &ov.root_certs_der {
+                    let _ = roots.add(rustls::pki_types::CertificateDer::from(der.clone()));
+                }
+                api_recovery.set_custom_roots(Some(roots.clone()));
+                if let Some(ref tele) = telemetry_recovery {
+                    tele.set_custom_roots(Some(roots));
+                }
+            }
+            if ov.disable_doh {
+                api_recovery.set_disable_doh(true);
+                if let Some(ref tele) = telemetry_recovery {
+                    tele.set_disable_doh(true);
+                }
+            }
+        }
+
+        ApiOrigins {
             http,
             direct,
             stream_http,
             stream_direct,
-            default_headers: headers,
-            self_proxy,
             dns_recovery,
-            relay,
-            physical_policy,
             api_recovery,
             telemetry_recovery,
-            base,
-            telemetry_base,
-            header_audience: config.header_audience,
-            token_audience: config.token_audience,
+            base: clean_base,
+            telemetry_base: clean_tele,
             trust_local,
+            is_override,
+        }
+    }
+
+    fn origins(&self) -> Arc<ApiOrigins> {
+        self.origins
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn set_test_tls_and_dns(&self, ov: TestTlsDnsOverride) {
+        let current = self.origins();
+        *self.test_tls_dns.write().unwrap_or_else(|e| e.into_inner()) = Some(ov.clone());
+        let rebuilt = Self::build_origins(
+            &current.base,
+            current.telemetry_base.clone(),
+            None,
+            current.is_override,
+            self.config_trust_local_backend,
+            &self.default_headers,
+            &self.self_proxy,
+            &self.relay,
+            &self.physical_policy,
+            Some(&ov),
+        );
+        *self.origins.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rebuilt);
+    }
+
+    /// Atomically hot-switches the active control-plane `api_base` and optional
+    /// dedicated `telemetry_base` (plus optional `ECHConfigList` hint),
+    /// rebuilding and resetting the L0/L1/L2 recovery state machines without
+    /// restarting the process (#1098).
+    pub fn apply_origin_override(
+        &self,
+        api_base: &str,
+        telemetry_base: Option<&str>,
+        ech_config_list: Option<&[u8]>,
+    ) {
+        let test_ov = self
+            .test_tls_dns
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let next = Self::build_origins(
+            api_base,
+            telemetry_base.map(str::to_string),
+            ech_config_list.map(<[u8]>::to_vec),
+            true,
+            self.config_trust_local_backend,
+            &self.default_headers,
+            &self.self_proxy,
+            &self.relay,
+            &self.physical_policy,
+            test_ov.as_ref(),
+        );
+        *self.origins.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
+        if let Some(relay) = self.relay.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            relay.notify_network_changed();
+        }
+    }
+
+    /// Clears any runtime origin override and restores the initial configured
+    /// `api_base` and `telemetry_base`, resetting L0/L1/L2 recovery state.
+    pub fn clear_origin_override(&self) {
+        let test_ov = self
+            .test_tls_dns
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let next = Self::build_origins(
+            &self.default_base,
+            self.default_telemetry_base.clone(),
+            None,
+            false,
+            self.config_trust_local_backend,
+            &self.default_headers,
+            &self.self_proxy,
+            &self.relay,
+            &self.physical_policy,
+            test_ov.as_ref(),
+        );
+        *self.origins.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
+        if let Some(relay) = self.relay.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            relay.notify_network_changed();
         }
     }
 
@@ -670,14 +849,15 @@ impl Api {
 
     /// Returns the active recovery tier remembered for the primary API origin.
     pub fn recovery_tier(&self) -> crate::recovery::RecoveryTier {
-        self.api_recovery.current_tier()
+        self.origins().api_recovery.current_tier()
     }
 
     /// Resets remembered recovery tiers and offline cooldowns immediately back
     /// to Tier 0 (`Direct`) after a physical network change or system wake.
     pub fn notify_network_changed(&self) {
-        self.api_recovery.notify_network_changed();
-        if let Some(tele) = &self.telemetry_recovery {
+        let origins = self.origins();
+        origins.api_recovery.notify_network_changed();
+        if let Some(tele) = &origins.telemetry_recovery {
             tele.notify_network_changed();
         }
         if let Some(relay) = self.relay.lock().unwrap_or_else(|e| e.into_inner()).clone() {
@@ -686,8 +866,8 @@ impl Api {
     }
 
     #[cfg(test)]
-    pub(crate) fn api_recovery(&self) -> &Arc<crate::recovery::RecoveryOrigin> {
-        &self.api_recovery
+    pub(crate) fn api_recovery(&self) -> Arc<crate::recovery::RecoveryOrigin> {
+        self.origins().api_recovery.clone()
     }
 
     /// The audience access tokens must carry.
@@ -695,47 +875,70 @@ impl Api {
         &self.token_audience
     }
 
-    /// The local-backend test relaxations apply.
+    /// The local-backend test relaxations apply to the active API origin.
     pub fn trusts_local_backend(&self) -> bool {
-        self.trust_local
+        self.origins().trust_local
     }
 
-    pub fn base(&self) -> &str {
-        &self.base
+    /// Current active API base URL.
+    pub fn base(&self) -> String {
+        self.origins().base.clone()
+    }
+
+    /// Initial default API base URL before any runtime bootstrap override.
+    pub fn default_base(&self) -> &str {
+        &self.default_base
+    }
+
+    /// True when a runtime bootstrap origin override is active.
+    pub fn has_origin_override(&self) -> bool {
+        self.origins().is_override
     }
 
     /// Whether write-only `route-reports` are configured to use a dedicated
-    /// telemetry origin separate from `self.base`.
+    /// telemetry origin separate from the active `base`.
     pub fn has_dedicated_telemetry_origin(&self) -> bool {
-        self.telemetry_base
+        let origins = self.origins();
+        origins
+            .telemetry_base
             .as_deref()
-            .is_some_and(|tele| !same_http_origin(tele, &self.base))
+            .is_some_and(|tele| !same_http_origin(tele, &origins.base))
     }
 
     /// Effective base URL used for write-only `route-reports` telemetry.
-    pub fn telemetry_base(&self) -> &str {
-        self.telemetry_base.as_deref().unwrap_or(&self.base)
+    pub fn telemetry_base(&self) -> String {
+        let origins = self.origins();
+        origins
+            .telemetry_base
+            .clone()
+            .unwrap_or_else(|| origins.base.clone())
+    }
+
+    /// Dedicated telemetry origin when explicitly configured, else `None`.
+    pub fn dedicated_telemetry_base(&self) -> Option<String> {
+        self.origins().telemetry_base.clone()
     }
 
     /// After an explicitly requested diagnostic, recover only when it proves
-    /// an alternate TLS-valid API address. This lasts for this Api instance;
+    /// an alternate TLS-valid API address. This lasts for this Api origin;
     /// it changes no system settings and stores no IP addresses.
     pub fn recover_dns_from(&self, report: &crate::reachability::Report) -> bool {
-        let enabled = self
+        let origins = self.origins();
+        let enabled = origins
             .dns_recovery
             .as_ref()
             .is_some_and(|dns| dns.enable_from(report));
         if enabled {
-            self.api_recovery.promote_manual_doh();
+            origins.api_recovery.promote_manual_doh();
         }
         enabled
     }
 
-    fn endpoint_on(&self, base_raw: &str, path: &str) -> Result<Url, ApiError> {
+    fn endpoint_on_for(origins: &ApiOrigins, base_raw: &str, path: &str) -> Result<Url, ApiError> {
         let mut url =
             Url::parse(base_raw).map_err(|_| ApiError::Config("API base URL is invalid"))?;
         let local_http = url.scheme() == "http"
-            && ((self.trust_local && is_loopback_base(base_raw))
+            && ((origins.trust_local && is_loopback_base(base_raw))
                 || (cfg!(debug_assertions) && is_loopback_base(base_raw)));
         if url.scheme() != "https" && !local_http {
             return Err(ApiError::Config("API base URL must use HTTPS"));
@@ -750,12 +953,15 @@ impl Api {
     /// `base` + `path`, keeping any path prefix of the base. HTTPS only,
     /// except loopback hosts in debug builds or under the test switch.
     pub fn endpoint(&self, path: &str) -> Result<Url, ApiError> {
-        self.endpoint_on(&self.base, path)
+        let origins = self.origins();
+        Self::endpoint_on_for(&origins, &origins.base, path)
     }
 
     /// Effective telemetry `base` + `path` for write-only `route-reports`.
     pub fn telemetry_endpoint(&self, path: &str) -> Result<Url, ApiError> {
-        self.endpoint_on(self.telemetry_base(), path)
+        let origins = self.origins();
+        let tele = origins.telemetry_base.as_deref().unwrap_or(&origins.base);
+        Self::endpoint_on_for(&origins, tele, path)
     }
 
     /// Builds a replayable [`crate::recovery::BufferedRequest`] merging the
@@ -779,11 +985,15 @@ impl Api {
     /// Sends through the OS proxy (falling back direct if the proxy refuses
     /// connect), escalating through automatic DoH/ECH (Tier 1) and the
     /// out-of-band bootstrap relay (Tier 2) on eligible transport failures.
-    async fn send(&self, request: reqwest::RequestBuilder) -> Result<HttpResponse, ApiError> {
+    async fn send_on(
+        &self,
+        origins: &ApiOrigins,
+        request: reqwest::RequestBuilder,
+    ) -> Result<HttpResponse, ApiError> {
         self.send_with(
-            &self.http,
-            &self.direct,
-            &self.api_recovery,
+            &origins.http,
+            &origins.direct,
+            &origins.api_recovery,
             request,
             Some(Duration::from_secs(20)),
             false,
@@ -794,12 +1004,13 @@ impl Api {
 
     async fn send_direct_to_origin(
         &self,
+        origins: &ApiOrigins,
         origin: &Arc<crate::recovery::RecoveryOrigin>,
         request: reqwest::RequestBuilder,
     ) -> Result<HttpResponse, ApiError> {
         self.send_with(
-            &self.direct,
-            &self.direct,
+            &origins.direct,
+            &origins.direct,
             origin,
             request,
             Some(Duration::from_secs(20)),
@@ -896,11 +1107,13 @@ impl Api {
         path: &str,
         body: &Value,
     ) -> Result<T, ApiError> {
-        let mut request = self.http.post(self.endpoint(path)?);
+        let origins = self.origins();
+        let url = Self::endpoint_on_for(&origins, &origins.base, path)?;
+        let mut request = origins.http.post(url);
         if let Some(audience) = &self.header_audience {
             request = request.header("X-Product-Aud", audience);
         }
-        decode("POST", self.send(request.json(body)).await).await
+        decode("POST", self.send_on(&origins, request.json(body)).await).await
     }
 
     async fn get_bearer<T: DeserializeOwned>(
@@ -908,8 +1121,10 @@ impl Api {
         path: &str,
         token: &str,
     ) -> Result<T, ApiError> {
-        let request = self.http.get(self.endpoint(path)?).bearer_auth(token);
-        decode("GET", self.send(request).await).await
+        let origins = self.origins();
+        let url = Self::endpoint_on_for(&origins, &origins.base, path)?;
+        let request = origins.http.get(url).bearer_auth(token);
+        decode("GET", self.send_on(&origins, request).await).await
     }
 
     /// `GET /users/me`.
@@ -931,12 +1146,14 @@ impl Api {
         token: &str,
         team_id: &str,
     ) -> Result<SwitchTeamResponse, ApiError> {
-        let request = self
+        let origins = self.origins();
+        let url = Self::endpoint_on_for(&origins, &origins.base, PATH_SWITCH_TEAM)?;
+        let request = origins
             .http
-            .post(self.endpoint(PATH_SWITCH_TEAM)?)
+            .post(url)
             .bearer_auth(token)
             .json(&serde_json::json!({ "team_id": team_id }));
-        decode("POST", self.send(request).await).await
+        decode("POST", self.send_on(&origins, request).await).await
     }
 
     async fn get_query<T: DeserializeOwned>(
@@ -945,11 +1162,12 @@ impl Api {
         token: &str,
         query: &[(&str, String)],
     ) -> Result<T, ApiError> {
-        let mut url = self.endpoint(path)?;
+        let origins = self.origins();
+        let mut url = Self::endpoint_on_for(&origins, &origins.base, path)?;
         url.query_pairs_mut()
             .extend_pairs(query.iter().map(|(key, value)| (*key, value.as_str())));
-        let request = self.http.get(url).bearer_auth(token);
-        decode("GET", self.send(request).await).await
+        let request = origins.http.get(url).bearer_auth(token);
+        decode("GET", self.send_on(&origins, request).await).await
     }
 
     async fn put_query<T: DeserializeOwned>(
@@ -958,13 +1176,14 @@ impl Api {
         token: &str,
         query: &[(&str, String)],
     ) -> Result<T, ApiError> {
-        let mut url = self.endpoint(path)?;
+        let origins = self.origins();
+        let mut url = Self::endpoint_on_for(&origins, &origins.base, path)?;
         if !query.is_empty() {
             url.query_pairs_mut()
                 .extend_pairs(query.iter().map(|(key, value)| (*key, value.as_str())));
         }
-        let request = self.http.put(url).bearer_auth(token);
-        decode("PUT", self.send(request).await).await
+        let request = origins.http.put(url).bearer_auth(token);
+        decode("PUT", self.send_on(&origins, request).await).await
     }
 
     /// `GET /messages?page=&page_size=`: newest first.
@@ -998,18 +1217,20 @@ impl Api {
         token: &str,
         header_timeout: Duration,
     ) -> Result<crate::sse::UnreadStream, ApiError> {
-        let request = self
+        let origins = self.origins();
+        let url = Self::endpoint_on_for(&origins, &origins.base, PATH_MESSAGES_UNREAD_STREAM)?;
+        let request = origins
             .stream_http
-            .get(self.endpoint(PATH_MESSAGES_UNREAD_STREAM)?)
+            .get(url)
             .bearer_auth(token)
             .header(reqwest::header::ACCEPT, "text/event-stream")
             .header(reqwest::header::CACHE_CONTROL, "no-store");
         let response = tokio::time::timeout(
             header_timeout,
             self.send_with(
-                &self.stream_http,
-                &self.stream_direct,
-                &self.api_recovery,
+                &origins.stream_http,
+                &origins.stream_direct,
+                &origins.api_recovery,
                 request,
                 Some(header_timeout),
                 true,
@@ -1049,12 +1270,10 @@ impl Api {
         token: &str,
         body: &crate::device::DeviceRegistrationRequest,
     ) -> Result<DeviceRegistration, ApiError> {
-        let request = self
-            .http
-            .post(self.endpoint(PATH_DEVICES_REGISTER)?)
-            .bearer_auth(token)
-            .json(body);
-        decode("POST", self.send(request).await).await
+        let origins = self.origins();
+        let url = Self::endpoint_on_for(&origins, &origins.base, PATH_DEVICES_REGISTER)?;
+        let request = origins.http.post(url).bearer_auth(token).json(body);
+        decode("POST", self.send_on(&origins, request).await).await
     }
 
     /// `POST /devices/unregister`: disables the device holding an APNs or
@@ -1065,22 +1284,23 @@ impl Api {
         token: &str,
         push_token: &str,
     ) -> Result<(), ApiError> {
-        let request = self
+        let origins = self.origins();
+        let url = Self::endpoint_on_for(&origins, &origins.base, PATH_DEVICES_UNREGISTER)?;
+        let request = origins
             .http
-            .post(self.endpoint(PATH_DEVICES_UNREGISTER)?)
+            .post(url)
             .bearer_auth(token)
             .json(&serde_json::json!({ "token": push_token }));
-        let response = self.send(request).await?;
+        let response = self.send_on(&origins, request).await?;
         check_status("POST", response).await.map(|_| ())
     }
 
     /// `DELETE /devices/{id}`; an unknown device counts as deleted.
     pub async fn delete_device(&self, token: &str, id: u64) -> Result<(), ApiError> {
-        let request = self
-            .http
-            .delete(self.endpoint(&format!("{PATH_DEVICES}/{id}"))?)
-            .bearer_auth(token);
-        let response = self.send(request).await?;
+        let origins = self.origins();
+        let url = Self::endpoint_on_for(&origins, &origins.base, &format!("{PATH_DEVICES}/{id}"))?;
+        let request = origins.http.delete(url).bearer_auth(token);
+        let response = self.send_on(&origins, request).await?;
         match check_status("DELETE", response).await {
             Ok(_) => Ok(()),
             Err(ApiError::Status { status, .. }) if status == StatusCode::NOT_FOUND => Ok(()),
@@ -1105,12 +1325,10 @@ impl Api {
         if !crate::device::valid_non_nil_uuid(&body.installation_id) {
             return Err(ApiError::Config("invalid Apple installation id"));
         }
-        let request = self
-            .http
-            .post(self.endpoint(PATH_APPLE_INSTALLATIONS)?)
-            .bearer_auth(token)
-            .json(body);
-        decode("POST", self.send(request).await).await
+        let origins = self.origins();
+        let url = Self::endpoint_on_for(&origins, &origins.base, PATH_APPLE_INSTALLATIONS)?;
+        let request = origins.http.post(url).bearer_auth(token).json(body);
+        decode("POST", self.send_on(&origins, request).await).await
     }
 
     /// `POST /devices/apple/installations/{id}/bindings`: bind the active login session.
@@ -1130,12 +1348,10 @@ impl Api {
             return Err(ApiError::Config("invalid Apple binding request"));
         }
         let path = format!("{PATH_APPLE_INSTALLATIONS}/{installation_id}/bindings");
-        let request = self
-            .http
-            .post(self.endpoint(&path)?)
-            .bearer_auth(token)
-            .json(body);
-        decode("POST", self.send(request).await).await
+        let origins = self.origins();
+        let url = Self::endpoint_on_for(&origins, &origins.base, &path)?;
+        let request = origins.http.post(url).bearer_auth(token).json(body);
+        decode("POST", self.send_on(&origins, request).await).await
     }
 
     /// `POST /devices/apple/installations/{id}/registrations`: register or rotate an APNs token.
@@ -1156,12 +1372,10 @@ impl Api {
             return Err(ApiError::Config("invalid Apple registration request"));
         }
         let path = format!("{PATH_APPLE_INSTALLATIONS}/{installation_id}/registrations");
-        let request = self
-            .http
-            .post(self.endpoint(&path)?)
-            .bearer_auth(token)
-            .json(body);
-        decode("POST", self.send(request).await).await
+        let origins = self.origins();
+        let url = Self::endpoint_on_for(&origins, &origins.base, &path)?;
+        let request = origins.http.post(url).bearer_auth(token).json(body);
+        decode("POST", self.send_on(&origins, request).await).await
     }
 
     /// `DELETE /devices/apple/installations/{id}/bindings/{binding_id}` on sign-out.
@@ -1178,12 +1392,14 @@ impl Api {
             return Err(ApiError::Config("invalid Apple unbind identifier"));
         }
         let path = format!("{PATH_APPLE_INSTALLATIONS}/{installation_id}/bindings/{binding_id}");
-        let request = self
+        let origins = self.origins();
+        let url = Self::endpoint_on_for(&origins, &origins.base, &path)?;
+        let request = origins
             .http
-            .delete(self.endpoint(&path)?)
+            .delete(url)
             .bearer_auth(token)
             .json(&serde_json::json!({ "installation_secret": installation_secret }));
-        let response = self.send(request).await?;
+        let response = self.send_on(&origins, request).await?;
         match check_status("DELETE", response).await {
             Ok(_) => Ok(()),
             Err(ApiError::Status { status, .. }) if status == StatusCode::NOT_FOUND => Ok(()),
@@ -1230,24 +1446,25 @@ impl Api {
     }
 
     /// `GET /me/proxy-profile` as raw bytes (with any valid `/`-relative
-    /// `routing.rule_sets[].url` resolved against `self.base`); the core
+    /// `routing.rule_sets[].url` resolved against the active `base`); the core
     /// validates the document. Explicitly advertises supported ingress
     /// protocols (#1015).
     pub async fn proxy_profile(&self, token: &str) -> Result<Vec<u8>, ApiError> {
-        let mut url = self.endpoint(PATH_PROXY_PROFILE)?;
+        let origins = self.origins();
+        let mut url = Self::endpoint_on_for(&origins, &origins.base, PATH_PROXY_PROFILE)?;
         url.set_query(Some(&format!(
             "protocols={}",
             crate::profile::SUPPORTED_PROTOCOLS_QUERY
         )));
-        let request = self
+        let request = origins
             .http
             .get(url)
             .bearer_auth(token)
             .header("Cache-Control", "no-cache");
-        let response = self.send(request).await?;
+        let response = self.send_on(&origins, request).await?;
         let response = check_status("GET", response).await?;
         let bytes = response.bytes().await?;
-        Ok(resolve_profile_rule_set_urls(&bytes, &self.base))
+        Ok(resolve_profile_rule_set_urls(&bytes, &origins.base))
     }
 
     /// `GET /api/v1/teams/{team_id}/route-dispatch`: fetches per-instance
@@ -1262,8 +1479,9 @@ impl Api {
         if !crate::route_dispatch::valid_team_id(team_id) {
             return Err(ApiError::Config("invalid team id"));
         }
+        let origins = self.origins();
         let path = format!("{PATH_TEAMS_BASE}/{team_id}/route-dispatch");
-        let mut url = self.endpoint(&path)?;
+        let mut url = Self::endpoint_on_for(&origins, &origins.base, &path)?;
         {
             let mut pairs = url.query_pairs_mut();
             if let Some(instance_id) = instance_id.filter(|id| !id.is_empty()) {
@@ -1282,8 +1500,8 @@ impl Api {
             _ => protocols_param,
         };
         url.set_query(Some(&combined));
-        let request = self.http.get(url).bearer_auth(token);
-        decode("GET", self.send(request).await).await
+        let request = origins.http.get(url).bearer_auth(token);
+        decode("GET", self.send_on(&origins, request).await).await
     }
 
     /// `POST /api/v1/teams/{team_id}/route-reports`: submits up to 16
@@ -1306,19 +1524,22 @@ impl Api {
                 observed_carrier: None,
             });
         }
+        let origins = self.origins();
         let path = format!("{PATH_TEAMS_BASE}/{team_id}/route-reports");
+        let tele = origins.telemetry_base.as_deref().unwrap_or(&origins.base);
+        let url = Self::endpoint_on_for(&origins, tele, &path)?;
         let body =
             crate::route_dispatch::RouteReportsRequest::with_report_token(samples, report_token);
-        let request = self
-            .direct
-            .post(self.telemetry_endpoint(&path)?)
-            .bearer_auth(token)
-            .json(&body);
-        let origin = self
+        let request = origins.direct.post(url).bearer_auth(token).json(&body);
+        let origin = origins
             .telemetry_recovery
             .as_ref()
-            .unwrap_or(&self.api_recovery);
-        decode("POST", self.send_direct_to_origin(origin, request).await).await
+            .unwrap_or(&origins.api_recovery);
+        decode(
+            "POST",
+            self.send_direct_to_origin(&origins, origin, request).await,
+        )
+        .await
     }
 }
 

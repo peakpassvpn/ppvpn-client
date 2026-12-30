@@ -59,6 +59,9 @@ target_dir=$(jq -er '.target_directory' <<<"$metadata")
 unset PPVPN_BUILD_PROFILE PPVPN_VERSION
 [ -n "${PPVPN_API_BASE_DEFAULT:-}" ] || fail "PPVPN_API_BASE_DEFAULT (the backend) is empty"
 export PPVPN_API_BASE_DEFAULT
+export PPVPN_BOOTSTRAP_PUBKEY_PRIMARY="${PPVPN_BOOTSTRAP_PUBKEY_PRIMARY:-}"
+export PPVPN_BOOTSTRAP_PUBKEY_NEXT="${PPVPN_BOOTSTRAP_PUBKEY_NEXT:-}"
+export PPVPN_BOOTSTRAP_MIN_REVISION="${PPVPN_BOOTSTRAP_MIN_REVISION:-}"
 case "${CHANNEL:-}" in
 "")
 	version=$crate

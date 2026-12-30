@@ -777,8 +777,8 @@ impl Client {
     /// Puts the profile an earlier run saved in place at launch, until the
     /// backend serves one the core accepts (#532).
     fn load_saved_profile(&self, session: u64) {
-        let Some(saved) = crate::saved_profile::load(&self.config.data_dir, &self.config.api_base)
-        else {
+        let active_base = self.active_api_base();
+        let Some(saved) = crate::saved_profile::load(&self.config.data_dir, &active_base) else {
             return;
         };
         let parsed = match api::parse_profile(&saved.raw) {
@@ -844,6 +844,13 @@ impl Client {
     /// already cleared): sign out and say why.
     fn end_session(&self, session: u64, error: Option<ClientErrorInfo>) {
         self.drop_session(Some(session), error);
+    }
+
+    /// Drops the current signed-in session locally (without deleting stored
+    /// credentials belonging to the previous origin) when a runtime bootstrap
+    /// origin switch moves to another control-plane origin.
+    pub(crate) fn drop_session_for_origin_change(&self) {
+        self.drop_session(None, None);
     }
 
     /// Forget the session, its node selection and everything the snapshot
@@ -1309,7 +1316,8 @@ impl Client {
                 };
                 // Under the session lock: a sign-out cannot come between and
                 // leave the file behind.
-                crate::saved_profile::save(&self.config.data_dir, &self.config.api_base, &accepted);
+                let active_base = self.active_api_base();
+                crate::saved_profile::save(&self.config.data_dir, &active_base, &accepted);
                 self.bootstrap_relay.invalidate();
                 state.accepted = Some(accepted);
             }

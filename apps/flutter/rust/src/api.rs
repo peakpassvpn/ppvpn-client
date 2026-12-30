@@ -393,6 +393,59 @@ pub async fn diagnose_reachability() -> Result<String, String> {
         .await
 }
 
+/// Offline Ed25519-signed connection bootstrap code status (#1098).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiBootstrapStatus {
+    pub key_configured: bool,
+    pub active: bool,
+    pub revision: Option<i64>,
+    pub expires_at: Option<String>,
+}
+
+/// Categorized offline bootstrap code validation errors for localized UI copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiBootstrapErrorKind {
+    KeyNotConfigured,
+    MalformedUri,
+    UnsupportedVersion,
+    InvalidSignature,
+    InvalidPayload,
+    InvalidTimestamps,
+    Expired,
+    RevisionReplayOrRollback,
+    RevisionBelowMinimum,
+    InvalidOrigin,
+    StorageFailed,
+}
+
+/// Outcome of [`apply_bootstrap_code`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiBootstrapApplyResult {
+    pub ok: bool,
+    pub status: UiBootstrapStatus,
+    pub error: Option<UiBootstrapErrorKind>,
+}
+
+/// Current connection bootstrap code override status.
+#[frb(sync)]
+pub fn bootstrap_status() -> Result<UiBootstrapStatus, String> {
+    Ok(bridge::ui_bootstrap_status(
+        bridge::get()?.client.bootstrap_status(),
+    ))
+}
+
+/// Verifies and persists a `ppvpn://bootstrap?...` connection code and
+/// hot-switches the active control-plane origin without restarting the app.
+pub async fn apply_bootstrap_code(code: String) -> Result<UiBootstrapApplyResult, String> {
+    bridge::get()?.apply_bootstrap_code(code).await
+}
+
+/// Clears any persisted connection bootstrap code override and restores the
+/// compiled default control-plane origin live.
+pub async fn clear_bootstrap_override() -> Result<UiBootstrapStatus, String> {
+    bridge::get()?.clear_bootstrap_override().await
+}
+
 /// Opens `url` in the default browser ("reopen the browser").
 #[frb(sync)]
 pub fn open_url(url: String) -> bool {

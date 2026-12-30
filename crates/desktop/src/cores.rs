@@ -75,6 +75,7 @@ pub(crate) fn is_enhanced_error(info: &ClientErrorInfo) -> bool {
 #[allow(clippy::too_many_arguments)] // one sink per core, plus the shared settings
 pub(crate) fn build_cores(
     config: &ClientConfig,
+    api_origin: crate::bootstrap::ApiOriginCell,
     platform: Arc<dyn PlatformHooks>,
     service: Arc<dyn ServiceApi>,
     launcher: Arc<dyn CoreLauncher>,
@@ -114,6 +115,7 @@ pub(crate) fn build_cores(
             }
         }),
         StandardSettings {
+            api_origin: Some(api_origin.clone()),
             routing: routing.clone(),
             ingress_pins: ingress_pins.clone(),
             route_dispatch: route_dispatch.clone(),
@@ -129,6 +131,7 @@ pub(crate) fn build_cores(
     let weak_error = this.clone();
     let enhanced = Enhanced::new(
         EnhancedConfig {
+            api_origin: Some(api_origin),
             routing,
             ingress_pins,
             route_dispatch,
@@ -168,6 +171,7 @@ pub(crate) fn build_cores(
 /// (`filesDir/data` on Android, `<App Group>/data` on iOS); `None` elsewhere.
 pub(crate) fn build_tunnel(
     config: &ClientConfig,
+    api_origin: crate::bootstrap::ApiOriginCell,
     routing: crate::routing::RoutingModeCell,
     ingress_pins: crate::ingress::PinsCell,
     route_dispatch: crate::route_dispatch::RouteDispatchCell,
@@ -182,6 +186,7 @@ pub(crate) fn build_tunnel(
         std::path::Path::new(&config.data_dir),
         TunnelConfig {
             rule_set_hosts: crate::core_ipc::rule_set_hosts(&config.api_base),
+            api_origin: Some(api_origin),
             routing,
             ingress_pins,
             route_dispatch,

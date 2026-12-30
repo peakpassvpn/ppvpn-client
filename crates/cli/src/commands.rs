@@ -6,6 +6,7 @@ use clap::CommandFactory;
 use serde_json::{json, Value};
 
 use crate::account;
+use crate::bootstrap::{self, EffectiveBuildConfig};
 use crate::buildinfo::{self, BuildConfig, Profile};
 use crate::cli::{Cli, Command, IngressCommand, ProxyCommand, TeamCommand};
 use crate::client::{self, Client};
@@ -19,15 +20,18 @@ use crate::queries;
 use crate::settings::{RoutingMode, Settings, SettingsLock};
 use crate::Hooks;
 
-fn build_config(env: &Env, hooks: &Hooks) -> Result<BuildConfig> {
-    match &hooks.build {
-        Some(config) => Ok(config.clone()),
-        None => buildinfo::resolve(env),
-    }
+fn effective_config(env: &Env, hooks: &Hooks) -> Result<EffectiveBuildConfig> {
+    bootstrap::resolve_effective_config(env, hooks)
 }
 
-fn auth(config: &BuildConfig, env: &Env, hooks: &Hooks) -> ppvpn_account::auth::Auth {
-    account::auth(config, env, store(hooks))
+fn auth(resolved: &EffectiveBuildConfig, env: &Env, hooks: &Hooks) -> ppvpn_account::auth::Auth {
+    account::auth_with_bootstrap(
+        &resolved.default_config,
+        resolved.active_override.as_ref(),
+        hooks.api_hook.as_deref(),
+        env,
+        store(hooks),
+    )
 }
 
 fn store(hooks: &Hooks) -> std::sync::Arc<dyn ppvpn_account::auth::CredentialStore> {
@@ -80,6 +84,7 @@ pub fn run(cli: &Cli, env: &Env, hooks: &Hooks, out: &mut Printer) -> Result<()>
         Command::Completion { shell } => completion(shell, out).map_err(io),
         Command::Mode { mode } => mode_command(mode.as_deref(), env, hooks, out),
         Command::Doctor { network } => doctor(env, hooks, *network, out),
+        Command::Bootstrap { command } => bootstrap::run_command(command, env, hooks, out),
         Command::Login { no_browser } => login(env, hooks, out, *no_browser),
         Command::Account => account_command(env, hooks, out),
         Command::Logout => logout(env, hooks, out),
@@ -175,10 +180,10 @@ fn mode_command(mode: Option<&str>, env: &Env, hooks: &Hooks, out: &mut Printer)
         // The profile the daemon holds is past its expiry: fetch a new one
         // and apply that with the new mode.
         Err(err) if err.code == "PROFILE_EXPIRED" => {
-            let config = build_config(env, hooks)?;
+            let resolved = effective_config(env, hooks)?;
             runtime()?.block_on(async {
-                let profile = load_profile(env, hooks, &config).await?;
-                let request = apply_request(profile, &settings, &config);
+                let profile = load_profile(env, hooks, &resolved).await?;
+                let request = apply_request(profile, &settings, &resolved.effective_config);
                 apply_and_start(&Client::new(&paths)?, request, &paths, &mut warnings).await?;
                 // The new profile may have cleared pins or reset a selection.
                 let mut refreshed = Settings::load(&paths.settings)?;
@@ -199,7 +204,8 @@ fn mode_command(mode: Option<&str>, env: &Env, hooks: &Hooks, out: &mut Printer)
 }
 
 fn doctor(env: &Env, hooks: &Hooks, network: bool, out: &mut Printer) -> Result<()> {
-    let config = build_config(env, hooks)?;
+    let resolved = effective_config(env, hooks)?;
+    let config = &resolved.effective_config;
     let paths = Paths::resolve(env)?;
     let platform = platform(env.os);
     let mut value: Value = json!({
@@ -212,6 +218,14 @@ fn doctor(env: &Env, hooks: &Hooks, network: bool, out: &mut Printer) -> Result<
         "state_directory": paths.state_dir,
         "settings_file": paths.settings,
     });
+    if let Some(ov) = &resolved.active_override {
+        value["bootstrap_override"] = json!({
+            "active": true,
+            "revision": ov.payload.revision,
+            "default_api_origin": resolved.default_config.api_base,
+            "expires_at": ov.payload.expires_at,
+        });
+    }
     let profile = serde_json::to_value(config.profile)
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
@@ -224,6 +238,12 @@ fn doctor(env: &Env, hooks: &Hooks, network: bool, out: &mut Printer) -> Result<
         paths.state_dir.display(),
         paths.settings.display(),
     );
+    if let Some(ov) = &resolved.active_override {
+        human.push_str(&format!(
+            "\nBootstrap override: revision {} (expires {})",
+            ov.payload.revision, ov.payload.expires_at
+        ));
+    }
     // Reaching the API host (#521), only when asked: it queries third-party
     // DoH resolvers.
     if network {
@@ -271,8 +291,12 @@ pub(crate) fn output_error(err: std::io::Error) -> CliError {
 
 /// The profile to apply: downloaded with the saved login, or, in a dev
 /// build only, read from the absolute path in `PPVPN_PROFILE_FILE`.
-async fn load_profile(env: &Env, hooks: &Hooks, config: &BuildConfig) -> Result<Vec<u8>> {
-    if config.profile == Profile::Dev {
+async fn load_profile(
+    env: &Env,
+    hooks: &Hooks,
+    resolved: &EffectiveBuildConfig,
+) -> Result<Vec<u8>> {
+    if resolved.effective_config.profile == Profile::Dev {
         if let Some(path) = env.checked_var("PPVPN_PROFILE_FILE")? {
             if !path.starts_with('/') {
                 return Err(CliError::argument(
@@ -287,7 +311,7 @@ async fn load_profile(env: &Env, hooks: &Hooks, config: &BuildConfig) -> Result<
             });
         }
     }
-    account::download_profile(&auth(config, env, hooks)).await
+    account::download_profile(&auth(resolved, env, hooks)).await
 }
 
 fn apply_request(
@@ -420,14 +444,18 @@ fn start(
     foreground: bool,
     restart: bool,
 ) -> Result<()> {
-    let config = build_config(env, hooks)?;
+    let resolved = effective_config(env, hooks)?;
     let paths = Paths::resolve(env)?;
     runtime()?.block_on(async {
         // Fetch the profile before touching the daemon, so a missing login
         // or an unreachable backend never stops a running instance.
-        let profile = load_profile(env, hooks, &config).await?;
+        let profile = load_profile(env, hooks, &resolved).await?;
         let lock = Settings::lock(&paths.config_dir)?;
-        let request = apply_request(profile, &Settings::load(&paths.settings)?, &config);
+        let request = apply_request(
+            profile,
+            &Settings::load(&paths.settings)?,
+            &resolved.effective_config,
+        );
         if restart {
             stop_daemon(&paths).await?;
         }
@@ -582,14 +610,20 @@ fn open_browser(os: Os, url: &str) {
 }
 
 fn login(env: &Env, hooks: &Hooks, out: &mut Printer, no_browser: bool) -> Result<()> {
-    let config = build_config(env, hooks)?;
+    let resolved = effective_config(env, hooks)?;
     // A login is only worth starting when it can be saved: without a
     // usable secret store, say so now rather than after the user has
     // confirmed the code in the browser.
     let store = store(hooks);
     load_saved(store.as_ref())?;
     check_writable(hooks)?;
-    let auth = account::auth(&config, env, store);
+    let auth = account::auth_with_bootstrap(
+        &resolved.default_config,
+        resolved.active_override.as_ref(),
+        hooks.api_hook.as_deref(),
+        env,
+        store,
+    );
     let platform = match env.os {
         Os::Macos => "macos",
         Os::Linux => "linux",
@@ -635,8 +669,8 @@ fn login(env: &Env, hooks: &Hooks, out: &mut Printer, no_browser: bool) -> Resul
 }
 
 fn account_command(env: &Env, hooks: &Hooks, out: &mut Printer) -> Result<()> {
-    let config = build_config(env, hooks)?;
-    let auth = auth(&config, env, hooks);
+    let resolved = effective_config(env, hooks)?;
+    let auth = auth(&resolved, env, hooks);
     runtime()?.block_on(async {
         let token = account::access_token(&auth).await?;
         let user = auth
@@ -671,8 +705,8 @@ fn team_command(
     hooks: &Hooks,
     out: &mut Printer,
 ) -> Result<()> {
-    let config = build_config(env, hooks)?;
-    let auth = auth(&config, env, hooks);
+    let resolved = effective_config(env, hooks)?;
+    let auth = auth(&resolved, env, hooks);
     runtime()?.block_on(async {
         let token = account::access_token(&auth).await?;
         let teams = auth.api().teams(&token).await;
@@ -766,12 +800,18 @@ fn teams_text(teams: &[ppvpn_account::api::TeamEntry]) -> String {
 }
 
 fn logout(env: &Env, hooks: &Hooks, out: &mut Printer) -> Result<()> {
-    let config = build_config(env, hooks)?;
+    let resolved = effective_config(env, hooks)?;
     let store = store(hooks);
     if load_saved(store.as_ref())?.is_none() {
         return Err(account::not_logged_in());
     }
-    let auth = account::auth(&config, env, store);
+    let auth = account::auth_with_bootstrap(
+        &resolved.default_config,
+        resolved.active_override.as_ref(),
+        hooks.api_hook.as_deref(),
+        env,
+        store,
+    );
     runtime()?.block_on(async {
         // Revoking on the backend is best effort; removing the local
         // credential is what logs this device out.

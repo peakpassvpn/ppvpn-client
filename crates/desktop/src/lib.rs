@@ -24,6 +24,7 @@ mod auto_route_gate;
 #[cfg(feature = "controlled-auto")]
 #[allow(dead_code)]
 mod auto_route_profile;
+mod bootstrap;
 mod bootstrap_relay;
 mod compat;
 mod connection;
@@ -67,6 +68,7 @@ mod traffic;
 mod tunnel;
 mod tunnel_mode;
 
+pub use bootstrap::{BootstrapError, BootstrapStatus, BootstrapTrustConfig};
 pub use detect::ConflictReport;
 pub use errors::{ClientError, ClientErrorInfo, ErrorCode};
 pub use push_shown::PushMessage;
@@ -609,6 +611,8 @@ struct SnapshotDelivery {
 
 pub struct Client {
     config: ClientConfig,
+    api_origin: bootstrap::ApiOriginCell,
+    bootstrap: bootstrap::BootstrapState,
     platform: Arc<dyn PlatformHooks>,
     listener: Arc<dyn ClientListener>,
     runtime: tokio::runtime::Runtime,
@@ -965,11 +969,11 @@ fn site_url_for(api_base: &str, path: &str) -> String {
 }
 
 impl Client {
-    /// `path` on the site root of `ClientConfig::api_base`, for the pages
-    /// the apps open (#517): the configured backend's own site, not a
-    /// hardcoded host.
+    /// `path` on the site root of the active API base (`bootstrap-override.json`
+    /// when active, else `ClientConfig::api_base`), for the pages the apps open
+    /// (#517, #1098): the active backend's own site, not a hardcoded host.
     pub fn site_url(&self, path: &str) -> String {
-        site_url_for(&self.config.api_base, path)
+        site_url_for(&self.active_api_base(), path)
     }
 
     /// [`Client::new`] with the privileged-service client and the core
@@ -991,10 +995,18 @@ impl Client {
         if config.platform == "macos" {
             device::remove_agent_files(&config.data_dir);
         }
+        let api_origin = bootstrap::ApiOriginCell::new(config.api_base.clone());
         let api_client = Arc::new(api::client_api_for_config(&config));
+        let bootstrap = bootstrap::BootstrapState::load_initial(
+            &config.data_dir,
+            bootstrap::BootstrapTrustConfig::compiled(),
+            &api_client,
+            &api_origin,
+        );
+        service.set_api_origin(api_origin.clone());
         let bootstrap_relay = Arc::new(bootstrap_relay::BootstrapRelay::new(
             config.data_dir.clone(),
-            config.api_base.clone(),
+            api_origin.clone(),
             api_client.physical_policy(),
         ));
         api_client.set_control_plane_relay(Some(bootstrap_relay.clone()));
@@ -1023,6 +1035,7 @@ impl Client {
         let client = Arc::new_cyclic(|this| {
             let (standard, enhanced, compat) = cores::build_cores(
                 &config,
+                api_origin.clone(),
                 platform.clone(),
                 service,
                 launcher,
@@ -1035,6 +1048,7 @@ impl Client {
             );
             let tunnel = cores::build_tunnel(
                 &config,
+                api_origin.clone(),
                 routing.clone(),
                 ingress_pins.clone(),
                 route_dispatch_cell.clone(),
@@ -1042,6 +1056,8 @@ impl Client {
             );
             Self {
                 config,
+                api_origin,
+                bootstrap,
                 platform,
                 listener,
                 runtime,

@@ -48,6 +48,7 @@ pub(crate) type StateSink = Arc<dyn Fn(EnhancedState) + Send + Sync>;
 /// What every apply carries, shared with the client.
 pub(crate) struct TunnelConfig {
     pub rule_set_hosts: Vec<String>,
+    pub api_origin: Option<crate::bootstrap::ApiOriginCell>,
     pub routing: crate::routing::RoutingModeCell,
     pub ingress_pins: crate::ingress::PinsCell,
     pub route_dispatch: crate::route_dispatch::RouteDispatchCell,
@@ -424,10 +425,18 @@ impl Inner {
     async fn apply_profile(&self, profile: &Profile) -> Result<(), CoreCallError> {
         let routing_mode = self.config.routing.get();
         let choices = self.choices();
+        let live_hosts;
+        let hosts = match &self.config.api_origin {
+            Some(origin) => {
+                live_hosts = origin.rule_set_hosts();
+                &live_hosts
+            }
+            None => &self.config.rule_set_hosts,
+        };
         core_ipc::apply_profile(
             &self.transport,
             &profile.value,
-            Some(&self.config.rule_set_hosts),
+            Some(hosts),
             Some(routing_mode),
             &choices,
         )
@@ -702,6 +711,7 @@ mod tests {
             dir,
             TunnelConfig {
                 rule_set_hosts: vec!["www.example.com".into()],
+                api_origin: None,
                 routing: Default::default(),
                 ingress_pins: Default::default(),
                 route_dispatch: Default::default(),

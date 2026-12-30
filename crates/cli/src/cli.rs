@@ -111,6 +111,11 @@ pub enum Command {
         #[arg(long)]
         network: bool,
     },
+    /// Inspect, apply, clear, or sign an offline connection bootstrap code.
+    Bootstrap {
+        #[command(subcommand)]
+        command: BootstrapCommand,
+    },
     /// Generate a shell completion script (bash, zsh or fish).
     Completion { shell: String },
     /// Run the background daemon (started by `ppvpn start`).
@@ -140,6 +145,52 @@ pub enum IngressCommand {
     },
     /// Restore automatic ingress failover for a node.
     Auto { node_id: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BootstrapCommand {
+    /// Show the current connection bootstrap code override state.
+    Status,
+    /// Verify and persist an Ed25519-signed connection bootstrap code.
+    Apply {
+        /// A ppvpn://bootstrap?v=1&p=...&s=... URI (or text containing one).
+        code: String,
+    },
+    /// Clear any persisted connection bootstrap code override.
+    Clear,
+    /// Generate a local Ed25519 private signing seed file (0600) and print its public key.
+    Keygen {
+        /// Output file path for the 32-byte private signing seed.
+        #[arg(long)]
+        out: std::path::PathBuf,
+    },
+    /// Sign a ppvpn://bootstrap v1 URI using a local Ed25519 private seed file.
+    Sign {
+        /// Path to the 32-byte Ed25519 private signing seed file.
+        #[arg(long)]
+        key: std::path::PathBuf,
+        /// Verified HTTPS control-plane API origin (for example https://api.example.com).
+        #[arg(long)]
+        api_base: String,
+        /// Strictly monotonic positive revision number.
+        #[arg(long)]
+        revision: u64,
+        /// Optional dedicated HTTPS telemetry origin.
+        #[arg(long)]
+        telemetry_base: Option<String>,
+        /// Optional base64url-nopad ECHConfigList hint.
+        #[arg(long)]
+        ech_config_list: Option<String>,
+        /// Validity duration when --expires-at is omitted (for example 168h or 7d).
+        #[arg(long, default_value = "168h")]
+        ttl: String,
+        /// Optional explicit RFC 3339 issued_at timestamp (defaults to current UTC time).
+        #[arg(long)]
+        issued_at: Option<String>,
+        /// Optional explicit RFC 3339 expires_at timestamp (overrides --ttl).
+        #[arg(long)]
+        expires_at: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,6 +254,47 @@ impl Command {
                 command: Some(IngressCommand::Auto { node_id }),
                 ..
             } => non_empty(node_id, "ingress auto requires exactly one node ID"),
+            Command::Bootstrap { command } => match command {
+                BootstrapCommand::Status | BootstrapCommand::Clear => Ok(()),
+                BootstrapCommand::Apply { code } => {
+                    non_empty(code, "bootstrap apply requires a connection bootstrap code")
+                }
+                BootstrapCommand::Keygen { out } => {
+                    if out.as_os_str().is_empty() {
+                        Err(CliError::argument("bootstrap keygen requires --out"))
+                    } else {
+                        Ok(())
+                    }
+                }
+                BootstrapCommand::Sign {
+                    key,
+                    api_base,
+                    revision,
+                    ttl,
+                    expires_at,
+                    ..
+                } => {
+                    if key.as_os_str().is_empty() {
+                        return Err(CliError::argument("bootstrap sign requires --key"));
+                    }
+                    non_empty(api_base, "bootstrap sign requires --api-base")?;
+                    if *revision == 0 {
+                        return Err(CliError::argument(
+                            "bootstrap sign --revision must be at least 1",
+                        ));
+                    }
+                    if expires_at.is_none()
+                        && crate::bootstrap::parse_ttl(ttl)
+                            .filter(|d| *d >= Duration::from_secs(1))
+                            .is_none()
+                    {
+                        return Err(CliError::argument(
+                            "bootstrap sign --ttl must be at least 1s (such as 168h or 7d)",
+                        ));
+                    }
+                    Ok(())
+                }
+            },
             Command::Completion { shell } => {
                 if json {
                     return Err(CliError::argument(

@@ -127,12 +127,22 @@ impl ppvpn_account::relay::ControlPlaneRelay for CliBootstrapRelay {
 }
 
 pub fn auth(config: &BuildConfig, env: &Env, store: Arc<dyn CredentialStore>) -> Auth {
+    auth_with_bootstrap(config, None, None, env, store)
+}
+
+pub fn auth_with_bootstrap(
+    default_config: &BuildConfig,
+    active_override: Option<&ppvpn_account::bootstrap_code::VerifiedBootstrapCode>,
+    api_hook: Option<&(dyn Fn(&Api) + Send + Sync)>,
+    env: &Env,
+    store: Arc<dyn CredentialStore>,
+) -> Auth {
     let api = Api::new(
         ApiConfig::cli(
-            &config.api_base,
+            &default_config.api_base,
             locale(env),
             // Only a dev build may talk to a local mock backend.
-            config.profile == Profile::Dev,
+            default_config.profile == Profile::Dev,
         )
         .with_client_identity(
             crate::buildinfo::version(),
@@ -140,11 +150,25 @@ pub fn auth(config: &BuildConfig, env: &Env, store: Arc<dyn CredentialStore>) ->
             "cli",
         ),
     );
+    if let Some(hook) = api_hook {
+        hook(&api);
+    }
+    let effective_api_base = match active_override {
+        Some(verified) => {
+            api.apply_origin_override(
+                &verified.payload.api_base,
+                verified.payload.telemetry_base.as_deref(),
+                verified.ech_config_list_bytes.as_deref(),
+            );
+            verified.payload.api_base.clone()
+        }
+        None => default_config.api_base.clone(),
+    };
     if let Ok(paths) = crate::paths::Paths::resolve(env) {
         let saved_profile = paths.state_dir.join("saved-profile.json");
         api.set_control_plane_relay(Some(Arc::new(CliBootstrapRelay::new(
             saved_profile,
-            config.api_base.clone(),
+            effective_api_base,
             api.physical_policy(),
         ))));
     }

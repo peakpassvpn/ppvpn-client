@@ -12,17 +12,17 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use ppvpn_client::{
-    resolve_localized_text, sanitize_help_url, AuthState, BlockNoticeEvent, Client, ClientConfig,
-    ClientError, ClientErrorInfo, ClientListener, ClientSnapshot, ConnectionMode, ConnectionPhase,
-    ConnectionState, ErrorCode, Node, ProbeMethod, ProbeResult, ProfileStatus, RoutingMode,
-    StandardState, TrafficSample,
+    resolve_localized_text, sanitize_help_url, AuthState, BlockNoticeEvent, BootstrapError,
+    BootstrapStatus, Client, ClientConfig, ClientError, ClientErrorInfo, ClientListener,
+    ClientSnapshot, ConnectionMode, ConnectionPhase, ConnectionState, ErrorCode, Node, ProbeMethod,
+    ProbeResult, ProfileStatus, RoutingMode, StandardState, TrafficSample,
 };
 use tokio::sync::Notify;
 
 use crate::api::{
-    UiAuth, UiBlockNotice, UiConnectionMode, UiContended, UiDeviceCode, UiError, UiEvents, UiLine,
-    UiLocalProxy, UiNode, UiPhase, UiProbe, UiProbeMethod, UiProfile, UiRoutingMode, UiSnapshot,
-    UiTraffic,
+    UiAuth, UiBlockNotice, UiBootstrapApplyResult, UiBootstrapErrorKind, UiBootstrapStatus,
+    UiConnectionMode, UiContended, UiDeviceCode, UiError, UiEvents, UiLine, UiLocalProxy, UiNode,
+    UiPhase, UiProbe, UiProbeMethod, UiProfile, UiRoutingMode, UiSnapshot, UiTraffic,
 };
 use crate::hooks::Hooks;
 
@@ -359,6 +359,41 @@ impl Bridge {
 }
 
 impl Bridge {
+    pub(crate) async fn apply_bootstrap_code(
+        &self,
+        code: String,
+    ) -> Result<UiBootstrapApplyResult, String> {
+        let client = self.client.clone();
+        self.runtime
+            .spawn(async move {
+                match client.apply_bootstrap_code(code).await {
+                    Ok(status) => UiBootstrapApplyResult {
+                        ok: true,
+                        status: ui_bootstrap_status(status),
+                        error: None,
+                    },
+                    Err(err) => UiBootstrapApplyResult {
+                        ok: false,
+                        status: ui_bootstrap_status(client.bootstrap_status()),
+                        error: Some(ui_bootstrap_error(&err)),
+                    },
+                }
+            })
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub(crate) async fn clear_bootstrap_override(&self) -> Result<UiBootstrapStatus, String> {
+        let client = self.client.clone();
+        let status = self
+            .runtime
+            .spawn(async move { client.clear_bootstrap_override().await })
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+        Ok(ui_bootstrap_status(status))
+    }
+
     pub(crate) async fn local_proxies(&self, generation: u32) -> Result<Vec<UiLocalProxy>, String> {
         self.events.check_proxy_generation(generation)?;
         let client = self.client.clone();
@@ -401,6 +436,35 @@ pub(crate) fn routing_mode(mode: UiRoutingMode) -> RoutingMode {
     match mode {
         UiRoutingMode::Rules => RoutingMode::Rules,
         UiRoutingMode::Global => RoutingMode::Global,
+    }
+}
+
+pub(crate) fn ui_bootstrap_status(status: BootstrapStatus) -> UiBootstrapStatus {
+    UiBootstrapStatus {
+        key_configured: status.key_configured,
+        active: status.active,
+        revision: status
+            .revision
+            .map(|rev| i64::try_from(rev).unwrap_or(i64::MAX)),
+        expires_at: status.expires_at,
+    }
+}
+
+fn ui_bootstrap_error(err: &BootstrapError) -> UiBootstrapErrorKind {
+    match err {
+        BootstrapError::KeyNotConfigured => UiBootstrapErrorKind::KeyNotConfigured,
+        BootstrapError::MalformedUri(_) => UiBootstrapErrorKind::MalformedUri,
+        BootstrapError::UnsupportedVersion(_) => UiBootstrapErrorKind::UnsupportedVersion,
+        BootstrapError::InvalidSignature => UiBootstrapErrorKind::InvalidSignature,
+        BootstrapError::InvalidPayload(_) => UiBootstrapErrorKind::InvalidPayload,
+        BootstrapError::InvalidTimestamps(_) => UiBootstrapErrorKind::InvalidTimestamps,
+        BootstrapError::Expired => UiBootstrapErrorKind::Expired,
+        BootstrapError::RevisionReplayOrRollback { .. } => {
+            UiBootstrapErrorKind::RevisionReplayOrRollback
+        }
+        BootstrapError::RevisionBelowMinimum { .. } => UiBootstrapErrorKind::RevisionBelowMinimum,
+        BootstrapError::InvalidOrigin(_) => UiBootstrapErrorKind::InvalidOrigin,
+        BootstrapError::Storage(_) => UiBootstrapErrorKind::StorageFailed,
     }
 }
 

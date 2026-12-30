@@ -299,7 +299,8 @@ class Button extends StatelessWidget {
             _ => null,
           },
         ),
-        // As wide as its label, centred in its height.
+        // As wide as its label, centred in its height; Flexible + ellipsis
+        // prevents horizontal RenderFlex overflow on compact narrow dialogs.
         child: Center(
           widthFactor: 1,
           child: Row(
@@ -309,11 +310,14 @@ class Button extends StatelessWidget {
                 Icon(icon, size: kind == ButtonKind.icon ? 18 : 14, color: fg),
               if (icon != null && label != null) const SizedBox(width: 6),
               if (label != null)
-                Text(
-                  label!,
-                  maxLines: 1,
-                  softWrap: false,
-                  style: t.control.copyWith(fontSize: fontSize, color: fg),
+                Flexible(
+                  child: Text(
+                    label!,
+                    maxLines: 1,
+                    softWrap: false,
+                    overflow: TextOverflow.ellipsis,
+                    style: t.control.copyWith(fontSize: fontSize, color: fg),
+                  ),
                 ),
             ],
           ),
@@ -483,8 +487,10 @@ class TextInput extends StatefulWidget {
   const TextInput({
     super.key,
     required this.label,
-    required this.initial,
+    this.initial = '',
     required this.onSubmit,
+    this.controller,
+    this.submitOnBlur = true,
     this.onChanged,
     this.placeholder,
     this.invalid = false,
@@ -492,6 +498,8 @@ class TextInput extends StatefulWidget {
 
   final String label;
   final String initial;
+  final TextEditingController? controller;
+  final bool submitOnBlur;
   final String? placeholder;
   final ValueChanged<String> onSubmit;
   final ValueChanged<String>? onChanged;
@@ -505,9 +513,10 @@ class TextInput extends StatefulWidget {
 
 class _TextInputState extends State<TextInput>
     implements TextSelectionGestureDetectorBuilderDelegate {
-  late final TextEditingController _controller = TextEditingController(
-    text: widget.initial,
-  );
+  TextEditingController? _ownController;
+  TextEditingController get _controller =>
+      widget.controller ??
+      (_ownController ??= TextEditingController(text: widget.initial));
   final FocusNode _focus = FocusNode();
   late final _gestures = _FieldGestures(this);
 
@@ -529,14 +538,25 @@ class _TextInputState extends State<TextInput>
 
   void _onFocus() {
     setState(() {});
-    if (!_focus.hasFocus) widget.onSubmit(_controller.text);
+    if (!_focus.hasFocus && widget.submitOnBlur) {
+      widget.onSubmit(_controller.text);
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant TextInput oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.controller != null && _ownController != null) {
+      _ownController!.dispose();
+      _ownController = null;
+    }
   }
 
   @override
   void dispose() {
     _focus.removeListener(_onFocus);
     _focus.dispose();
-    _controller.dispose();
+    _ownController?.dispose();
     super.dispose();
   }
 
@@ -594,8 +614,14 @@ class _TextInputState extends State<TextInput>
                     textInputAction: TextInputAction.done,
                     rendererIgnoresPointer: true,
                     onChanged: widget.onChanged,
-                    // Done also releases focus. Commit only in _onFocus.
-                    onSubmitted: (_) => _focus.unfocus(),
+                    // Done also releases focus. Commit only in _onFocus when submitOnBlur is enabled.
+                    onSubmitted: (_) {
+                      if (widget.submitOnBlur) {
+                        _focus.unfocus();
+                      } else {
+                        widget.onSubmit(_controller.text);
+                      }
+                    },
                   ),
                 ],
               ),

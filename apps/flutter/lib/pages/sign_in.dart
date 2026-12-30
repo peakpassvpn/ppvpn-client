@@ -15,6 +15,7 @@ import '../src/rust/api.dart' as rust;
 import '../strings.dart';
 import '../theme.dart';
 import '../widgets.dart';
+import 'bootstrap_code.dart';
 import 'diagnostics.dart';
 
 class SignInPage extends StatelessWidget {
@@ -126,7 +127,15 @@ class _SignedOut extends StatelessWidget {
         const SizedBox(height: 32),
         Button(kind: ButtonKind.primary, label: button, fontSize: 14, onPress: app.signIn),
         const SizedBox(height: 8),
-        const DiagnosticsButton(),
+        Wrap(
+          spacing: 8,
+          runSpacing: 4,
+          children: [
+            const DiagnosticsButton(),
+            if (error == SignInError.network)
+              const BootstrapCodeButton(key: ValueKey('signin-bootstrap-btn')),
+          ],
+        ),
       ],
     );
   }

@@ -2,6 +2,7 @@
 //! a thin wrapper, and tests drive [`run`] directly.
 
 pub mod account;
+pub mod bootstrap;
 pub mod buildinfo;
 pub mod cli;
 pub mod client;
@@ -26,12 +27,19 @@ use crate::env::Env;
 use crate::error::{CliError, Exit};
 use crate::output::Printer;
 
+/// Callback invoked on a freshly constructed [`ppvpn_account::api::Api`]
+/// before origin overrides or requests run.
+pub type ApiHook = std::sync::Arc<dyn Fn(&ppvpn_account::api::Api) + Send + Sync>;
+
 /// What an embedder or a test may replace: the compiled-in build
-/// configuration and the platform secret store.
+/// configuration, the platform secret store, and explicit bootstrap trust
+/// or transport hooks.
 #[derive(Clone, Default)]
 pub struct Hooks {
     pub build: Option<buildinfo::BuildConfig>,
     pub store: Option<std::sync::Arc<dyn ppvpn_account::auth::CredentialStore>>,
+    pub bootstrap_trust: Option<ppvpn_account::bootstrap_code::BootstrapTrustConfig>,
+    pub api_hook: Option<ApiHook>,
 }
 
 /// Runs one invocation and returns its exit code. `args` includes the

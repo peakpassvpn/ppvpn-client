@@ -16,6 +16,7 @@ import 'package:flutter_svg/flutter_svg.dart';
 import '../app_state.dart';
 import '../distribution.dart';
 import '../links.dart';
+import '../pages/bootstrap_code.dart';
 import '../pages/diagnostics.dart';
 import '../pages/logs.dart';
 import '../pages/settings.dart';
@@ -148,6 +149,26 @@ class PhoneMe extends StatelessWidget {
                         child: TabletContentBox(
                           maxWidth: 720,
                           child: DiagnosticsView(),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              _Row(
+                icon: AppIcons.link,
+                title: s('bootstrapTitle'),
+                onPress: () => unawaited(
+                  pushPhonePage<void>(
+                    context,
+                    PhoneScaffold(
+                      title: s('bootstrapTitle'),
+                      back: true,
+                      child: const SingleChildScrollView(
+                        padding: EdgeInsets.fromLTRB(16, 8, 16, 24),
+                        child: TabletContentBox(
+                          maxWidth: 720,
+                          child: BootstrapCodeView(),
                         ),
                       ),
                     ),

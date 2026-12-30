@@ -31,7 +31,7 @@ pub(crate) fn device_name(platform: &str) -> String {
 /// configured API base's own host aside).
 pub(crate) fn client_auth(api: Arc<Api>, platform: Arc<dyn PlatformHooks>) -> Auth {
     let allow_loopback_legacy = crate::testmode::loopback_legacy_seed_allowed()
-        && ppvpn_account::api::is_loopback_base(api.base());
+        && ppvpn_account::api::is_loopback_base(&api.base());
     Auth::new(
         api,
         Arc::new(PlatformStore(platform)),

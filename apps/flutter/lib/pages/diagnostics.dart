@@ -17,6 +17,40 @@ import '../src/rust/api.dart' as rust;
 import '../strings.dart';
 import '../theme.dart';
 import '../widgets.dart';
+import 'bootstrap_code.dart';
+
+Future<void> showDiagnosticsDialog(BuildContext context) => showFDialog<void>(
+  context: context,
+  builder: (context, _, animation) => FDialog(
+    animation: animation,
+    semanticsLabel: S.current('diagnostics'),
+    constraints: BoxConstraints(maxWidth: 640, maxHeight: MediaQuery.sizeOf(context).height * 0.8),
+    builder: (context, _) => SingleChildScrollView(
+      padding: Tokens.dialogPadding,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Semantics(
+            header: true,
+            child: Text(S.current('diagnostics'), style: Tokens.of(context).pageTitle),
+          ),
+          const SizedBox(height: 16),
+          const DiagnosticsView(),
+          const SizedBox(height: 16),
+          Align(
+            alignment: Alignment.centerRight,
+            child: Button(
+              kind: ButtonKind.secondary,
+              label: S.current('close'),
+              onPress: () => Navigator.of(context).pop(),
+            ),
+          ),
+        ],
+      ),
+    ),
+  ),
+);
 
 /// Available before sign-in, when the API may be unreachable. Opening the
 /// explanation does not start any probes; the user must press Run inside.
@@ -27,36 +61,7 @@ class DiagnosticsButton extends StatelessWidget {
   Widget build(BuildContext context) => Button(
     kind: ButtonKind.text,
     label: S.current('diagnostics'),
-    onPress: () => unawaited(
-      showFDialog<void>(
-        context: context,
-        builder: (context, _, animation) => FDialog(
-          animation: animation,
-          constraints: BoxConstraints(maxWidth: 640, maxHeight: MediaQuery.sizeOf(context).height * 0.8),
-          builder: (context, _) => SingleChildScrollView(
-            padding: Tokens.dialogPadding,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text(S.current('diagnostics'), style: Tokens.of(context).pageTitle),
-                const SizedBox(height: 16),
-                const DiagnosticsView(),
-                const SizedBox(height: 16),
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: Button(
-                    kind: ButtonKind.secondary,
-                    label: S.current('close'),
-                    onPress: () => Navigator.of(context).pop(),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    ),
+    onPress: () => unawaited(showDiagnosticsDialog(context)),
   );
 }
 
@@ -106,6 +111,10 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
               height: Tokens.controlHeight,
               label: _running ? s('diagnosticsRunning') : s('diagnosticsRun'),
               onPress: _running ? null : () => unawaited(_run()),
+            ),
+            const BootstrapCodeButton(
+              key: ValueKey('diagnostics-bootstrap-btn'),
+              kind: ButtonKind.secondary,
             ),
             if (report != null && !_running) CopyButton(text: report),
           ],

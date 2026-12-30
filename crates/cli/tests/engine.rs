@@ -86,6 +86,7 @@ impl Session {
                     api_base: "https://api.example.com".to_string(),
                 }),
                 store: None,
+                ..Hooks::default()
             },
         };
         let paths = session.paths();
