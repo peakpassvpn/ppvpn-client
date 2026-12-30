@@ -9,6 +9,7 @@
 
 #![cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 
+mod acl;
 mod core;
 mod ipc;
 mod killswitch;

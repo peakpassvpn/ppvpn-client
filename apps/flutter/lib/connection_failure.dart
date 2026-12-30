@@ -17,6 +17,8 @@ String? serviceFailureCode(String? detail) {
     'TUN_INSTANCE_EXISTS',
     'TUN_NAME_TAKEN',
     'STATE_DIR_IN_USE',
+    'CORE_STATE_DIR_FAILED',
+    'CORE_STATE_ACL_FAILED',
     'KILL_SWITCH_UNSUPPORTED',
     'KILL_SWITCH_ARM_FAILED',
     'KILL_SWITCH_RESTORED_BLOCKED',
@@ -39,7 +41,7 @@ String enhancedFailureMessage(String? code, String? detail) {
     'ConnectHealthCheckFailed' => 'fr_health',
     _ => switch (reason) {
       'WINTUN_UNAVAILABLE' => 'fr_driver',
-      'PERMISSION_DENIED' => 'fr_permission',
+      'PERMISSION_DENIED' || 'CORE_STATE_DIR_FAILED' || 'CORE_STATE_ACL_FAILED' => 'fr_permission',
       'TUN_INSTANCE_EXISTS' || 'TUN_NAME_TAKEN' || 'STATE_DIR_IN_USE' => 'fr_tunBusy',
       _ => 'fr_connect',
     },
