@@ -995,6 +995,7 @@ impl Client {
         let bootstrap_relay = Arc::new(bootstrap_relay::BootstrapRelay::new(
             config.data_dir.clone(),
             config.api_base.clone(),
+            api_client.physical_policy(),
         ));
         api_client.set_control_plane_relay(Some(bootstrap_relay.clone()));
         let auth = auth::client_auth(api_client, platform.clone());

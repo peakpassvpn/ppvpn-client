@@ -23,6 +23,18 @@ fn invalid(code: &'static str, field: impl Into<String>, message: impl Into<Stri
 
 /// Validates a decoded profile at `now`.
 pub fn validate(p: &Profile, now: DateTime<Utc>) -> Result {
+    validate_inner(p, Some(now))
+}
+
+/// Validates a cached profile for out-of-band bootstrap dialing: enforces all
+/// schema, timestamp-ordering, protocol, endpoint, TLS, and credential checks
+/// while exempting wall-clock expiry so an expired cached profile can still
+/// fetch a fresh configuration during a tunnel outage.
+pub fn validate_for_bootstrap(p: &Profile) -> Result {
+    validate_inner(p, None)
+}
+
+fn validate_inner(p: &Profile, now: Option<DateTime<Utc>>) -> Result {
     if p.schema_version != CURRENT_SCHEMA_VERSION {
         return Err(invalid(
             codes::SCHEMA_UNSUPPORTED,
@@ -46,7 +58,7 @@ pub fn validate(p: &Profile, now: DateTime<Utc>) -> Result {
             ));
         }
     }
-    if let Some(expires) = p.expires_at {
+    if let (Some(now), Some(expires)) = (now, p.expires_at) {
         if now >= expires {
             return Err(invalid(
                 codes::PROFILE_EXPIRED,

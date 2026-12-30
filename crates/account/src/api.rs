@@ -662,6 +662,12 @@ impl Api {
         self.physical_policy.set_interface_override(iface);
     }
 
+    /// Returns a shared handle to the physical interface binding policy so host
+    /// `BootstrapRelay` adapters share the exact same override and snapshot.
+    pub fn physical_policy(&self) -> crate::physical_net::PhysicalBindPolicy {
+        self.physical_policy.clone()
+    }
+
     /// Returns the active recovery tier remembered for the primary API origin.
     pub fn recovery_tier(&self) -> crate::recovery::RecoveryTier {
         self.api_recovery.current_tier()
@@ -682,11 +688,6 @@ impl Api {
     #[cfg(test)]
     pub(crate) fn api_recovery(&self) -> &Arc<crate::recovery::RecoveryOrigin> {
         &self.api_recovery
-    }
-
-    #[cfg(test)]
-    pub(crate) fn physical_policy(&self) -> &crate::physical_net::PhysicalBindPolicy {
-        &self.physical_policy
     }
 
     /// The audience access tokens must carry.

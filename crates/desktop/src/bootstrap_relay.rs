@@ -3,38 +3,57 @@
 
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
+use ppvpn_account::physical_net::PhysicalBindPolicy;
 use ppvpn_account::relay::{ControlPlaneRelay, RelayFuture, RelayStream};
 use ppvpn_account::route_dispatch::RouteHealthState;
 use ppvpn_core::bootstrap_dialer::{BootstrapConfig, BootstrapDialer};
 
 use crate::storage::SAVED_PROFILE_FILE;
 
+struct RelayCacheState {
+    dirty: bool,
+    last_egress: Option<(Option<String>, bool)>,
+}
+
 /// Out-of-band bootstrap relay backed by `saved-profile.json` and
 /// `entry-route-cache.json` inside `data_dir`.
 pub(crate) struct BootstrapRelay {
     data_dir: String,
     api_base: String,
+    physical_policy: PhysicalBindPolicy,
     dialer: BootstrapDialer,
-    dirty: AtomicBool,
+    state: Mutex<RelayCacheState>,
 }
 
 impl BootstrapRelay {
-    pub(crate) fn new(data_dir: String, api_base: String) -> Self {
+    pub(crate) fn new(
+        data_dir: String,
+        api_base: String,
+        physical_policy: PhysicalBindPolicy,
+    ) -> Self {
         Self {
             data_dir,
             api_base,
+            physical_policy,
             dialer: BootstrapDialer::new(),
-            dirty: AtomicBool::new(true),
+            state: Mutex::new(RelayCacheState {
+                dirty: true,
+                last_egress: None,
+            }),
         }
     }
 
-    /// Marks the cached profile or route-dispatch ranking as stale so the next
-    /// bootstrap dial reloads fresh state from disk.
+    /// Marks the cached profile, route-dispatch ranking, or egress interface
+    /// as stale so the next bootstrap dial reloads fresh state.
     pub(crate) fn invalidate(&self) {
-        self.dirty.store(true, Ordering::Release);
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.dirty = true;
+            st.last_egress = None;
+        }
         self.dialer.notify_network_changed();
     }
 
@@ -43,15 +62,35 @@ impl BootstrapRelay {
         self.dialer.stop().await;
     }
 
-    fn reload_if_needed(&self) {
-        if !self.dirty.swap(false, Ordering::AcqRel) {
-            return;
+    fn reload_if_needed(&self) -> io::Result<()> {
+        let egress = self.physical_policy.resolve_bootstrap_egress();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (physical_interface, default_route_is_virtual) = match egress {
+            Ok(pair) => pair,
+            Err(err) => {
+                st.dirty = true;
+                st.last_egress = None;
+                self.dialer.update_config(None);
+                return Err(err);
+            }
+        };
+        if !st.dirty
+            && st.last_egress.as_ref().is_some_and(|prev| {
+                prev.0 == physical_interface && prev.1 == default_route_is_virtual
+            })
+        {
+            return Ok(());
         }
+        st.dirty = false;
+        st.last_egress = Some((physical_interface.clone(), default_route_is_virtual));
+
         let Some(saved) = crate::saved_profile::load(&self.data_dir, &self.api_base) else {
             self.dialer.update_config(None);
-            return;
+            return Ok(());
         };
         let mut config = BootstrapConfig::new((*saved.raw).clone());
+        config.physical_interface = physical_interface;
+        config.default_route_is_virtual = default_route_is_virtual;
         if let Some(cached) =
             crate::route_dispatch_cache::load_for_api_base(&self.data_dir, &self.api_base)
         {
@@ -68,17 +107,30 @@ impl BootstrapRelay {
             }
         }
         self.dialer.update_config(Some(config));
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resolve_egress_for_test(&self) -> io::Result<(Option<String>, bool)> {
+        self.reload_if_needed()?;
+        Ok(self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_egress
+            .clone()
+            .expect("populated after reload_if_needed"))
     }
 }
 
 impl ControlPlaneRelay for BootstrapRelay {
     fn is_available(&self) -> bool {
-        self.dialer.is_configured() || Path::new(&self.data_dir).join(SAVED_PROFILE_FILE).exists()
+        Path::new(&self.data_dir).join(SAVED_PROFILE_FILE).exists()
     }
 
     fn dial_tcp<'a>(&'a self, host: &'a str, port: u16, timeout: Duration) -> RelayFuture<'a> {
         Box::pin(async move {
-            self.reload_if_needed();
+            self.reload_if_needed()?;
             let stream = self.dialer.dial_tcp(host, port, timeout).await?;
             let boxed: Box<dyn RelayStream> = Box::new(stream);
             Ok::<_, io::Error>(boxed)
@@ -86,6 +138,6 @@ impl ControlPlaneRelay for BootstrapRelay {
     }
 
     fn notify_network_changed(&self) {
-        self.dialer.notify_network_changed();
+        self.invalidate();
     }
 }
