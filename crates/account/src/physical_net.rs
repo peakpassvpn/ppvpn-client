@@ -395,51 +395,35 @@ fn bind_unix_socket(
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn interface_local_ip(iface_name: &str, want_v6: bool) -> Option<IpAddr> {
-    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
-    // SAFETY: `getifaddrs` populates `head`, freed below.
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return None;
-    }
-    let mut chosen: Option<IpAddr> = None;
-    let mut cur = head;
-    while !cur.is_null() {
-        // SAFETY: valid entry owned by `head`.
-        let ifa = unsafe { &*cur };
-        cur = ifa.ifa_next;
-        if ifa.ifa_addr.is_null()
-            || ifa.ifa_flags & libc::IFF_UP as u32 == 0
-            || ifa.ifa_flags & libc::IFF_LOOPBACK as u32 != 0
+    use getifaddrs::{Address, InterfaceFilter, InterfaceFlags};
+
+    let filter = InterfaceFilter::new().name(iface_name);
+    let filter = if want_v6 { filter.v6() } else { filter.v4() };
+    let ifaces = filter.get().ok()?;
+    for iface in ifaces {
+        if !iface.flags.contains(InterfaceFlags::UP)
+            || iface.flags.contains(InterfaceFlags::LOOPBACK)
         {
             continue;
         }
-        // SAFETY: `ifa_name` is NUL-terminated.
-        let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
-        if name != iface_name {
-            continue;
-        }
-        // SAFETY: `ifa_addr` is non-null.
-        let family = unsafe { (*ifa.ifa_addr).sa_family };
-        if !want_v6 && i32::from(family) == libc::AF_INET {
-            // SAFETY: AF_INET sockaddr is sockaddr_in.
-            let sin = unsafe { &*(ifa.ifa_addr.cast::<libc::sockaddr_in>()) };
-            let ip = std::net::Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes());
-            if !ip.is_loopback() && !ip.is_unspecified() {
-                chosen = Some(IpAddr::V4(ip));
-                break;
+        match iface.address {
+            Address::V4(v4)
+                if !want_v6 && !v4.address.is_loopback() && !v4.address.is_unspecified() =>
+            {
+                return Some(IpAddr::V4(v4.address));
             }
-        } else if want_v6 && i32::from(family) == libc::AF_INET6 {
-            // SAFETY: AF_INET6 sockaddr is sockaddr_in6.
-            let sin6 = unsafe { &*(ifa.ifa_addr.cast::<libc::sockaddr_in6>()) };
-            let ip = std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr);
-            if !ip.is_loopback() && !ip.is_unspecified() && (ip.segments()[0] & 0xffc0) != 0xfe80 {
-                chosen = Some(IpAddr::V6(ip));
-                break;
+            Address::V6(v6)
+                if want_v6
+                    && !v6.address.is_loopback()
+                    && !v6.address.is_unspecified()
+                    && (v6.address.segments()[0] & 0xffc0) != 0xfe80 =>
+            {
+                return Some(IpAddr::V6(v6.address));
             }
+            _ => {}
         }
     }
-    // SAFETY: frees the list returned by `getifaddrs`.
-    unsafe { libc::freeifaddrs(head) };
-    chosen
+    None
 }
 
 #[cfg(all(

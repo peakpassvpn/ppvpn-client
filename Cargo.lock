@@ -2656,6 +2656,7 @@ version = "0.8.8"
 dependencies = [
  "base64",
  "bytes",
+ "getifaddrs",
  "hickory-proto",
  "http",
  "http-body-util",
