@@ -16,27 +16,61 @@ use crate::error::{CliError, Exit, Result};
 /// ([`ApiConfig::cli`]).
 pub const TOKEN_AUDIENCE: &str = ppvpn_account::api::CLI_AUDIENCE;
 
+struct CliRelayStamp {
+    file_stamp: (Option<std::time::SystemTime>, u64),
+    egress: (Option<String>, bool),
+}
+
 struct CliBootstrapRelay {
     profile_path: std::path::PathBuf,
     api_base: String,
+    physical_policy: ppvpn_account::physical_net::PhysicalBindPolicy,
     dialer: ppvpn_core::bootstrap_dialer::BootstrapDialer,
-    dirty: std::sync::atomic::AtomicBool,
+    cached_stamp: std::sync::Mutex<Option<CliRelayStamp>>,
 }
 
 impl CliBootstrapRelay {
-    fn new(profile_path: std::path::PathBuf, api_base: String) -> Self {
+    fn new(
+        profile_path: std::path::PathBuf,
+        api_base: String,
+        physical_policy: ppvpn_account::physical_net::PhysicalBindPolicy,
+    ) -> Self {
         Self {
             profile_path,
             api_base,
+            physical_policy,
             dialer: ppvpn_core::bootstrap_dialer::BootstrapDialer::new(),
-            dirty: std::sync::atomic::AtomicBool::new(true),
+            cached_stamp: std::sync::Mutex::new(None),
         }
     }
 
-    fn reload_if_needed(&self) {
-        if !self.dirty.swap(false, std::sync::atomic::Ordering::AcqRel) {
-            return;
+    fn reload_if_needed(&self) -> std::io::Result<()> {
+        let egress = self.physical_policy.resolve_bootstrap_egress();
+        let mut guard = self.cached_stamp.lock().unwrap_or_else(|e| e.into_inner());
+        let (physical_interface, default_route_is_virtual) = match egress {
+            Ok(pair) => pair,
+            Err(err) => {
+                *guard = None;
+                self.dialer.update_config(None);
+                return Err(err);
+            }
+        };
+        let Ok(meta) = std::fs::metadata(&self.profile_path) else {
+            if guard.is_some() || self.dialer.is_configured() {
+                *guard = None;
+                self.dialer.update_config(None);
+            }
+            return Ok(());
+        };
+        let file_stamp = (meta.modified().ok(), meta.len());
+        if guard.as_ref().is_some_and(|s| {
+            s.file_stamp == file_stamp
+                && s.egress.0 == physical_interface
+                && s.egress.1 == default_route_is_virtual
+        }) {
+            return Ok(());
         }
+
         #[derive(serde::Deserialize)]
         struct SavedFile {
             version: u32,
@@ -45,22 +79,31 @@ impl CliBootstrapRelay {
         }
         let raw = std::fs::read(&self.profile_path).ok();
         let profile_raw = raw.and_then(|bytes| {
-            if let Ok(saved) = serde_json::from_slice::<SavedFile>(&bytes) {
-                if saved.version == 1 && saved.api_base == self.api_base {
-                    return Some(saved.profile.into_bytes());
-                }
-                return None;
+            let saved = serde_json::from_slice::<SavedFile>(&bytes).ok()?;
+            if saved.version == 1 && saved.api_base == self.api_base {
+                Some(saved.profile.into_bytes())
+            } else {
+                None
             }
-            None
         });
-        self.dialer
-            .update_config(profile_raw.map(ppvpn_core::bootstrap_dialer::BootstrapConfig::new));
+        let config = profile_raw.map(|bytes| {
+            let mut cfg = ppvpn_core::bootstrap_dialer::BootstrapConfig::new(bytes);
+            cfg.physical_interface = physical_interface.clone();
+            cfg.default_route_is_virtual = default_route_is_virtual;
+            cfg
+        });
+        self.dialer.update_config(config);
+        *guard = Some(CliRelayStamp {
+            file_stamp,
+            egress: (physical_interface, default_route_is_virtual),
+        });
+        Ok(())
     }
 }
 
 impl ppvpn_account::relay::ControlPlaneRelay for CliBootstrapRelay {
     fn is_available(&self) -> bool {
-        self.dialer.is_configured() || self.profile_path.exists()
+        self.profile_path.exists()
     }
 
     fn dial_tcp<'a>(
@@ -70,7 +113,7 @@ impl ppvpn_account::relay::ControlPlaneRelay for CliBootstrapRelay {
         timeout: std::time::Duration,
     ) -> ppvpn_account::relay::RelayFuture<'a> {
         Box::pin(async move {
-            self.reload_if_needed();
+            self.reload_if_needed()?;
             let stream = self.dialer.dial_tcp(host, port, timeout).await?;
             let boxed: Box<dyn ppvpn_account::relay::RelayStream> = Box::new(stream);
             Ok(boxed)
@@ -78,6 +121,7 @@ impl ppvpn_account::relay::ControlPlaneRelay for CliBootstrapRelay {
     }
 
     fn notify_network_changed(&self) {
+        *self.cached_stamp.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.dialer.notify_network_changed();
     }
 }
@@ -98,12 +142,11 @@ pub fn auth(config: &BuildConfig, env: &Env, store: Arc<dyn CredentialStore>) ->
     );
     if let Ok(paths) = crate::paths::Paths::resolve(env) {
         let saved_profile = paths.state_dir.join("saved-profile.json");
-        if saved_profile.exists() {
-            api.set_control_plane_relay(Some(Arc::new(CliBootstrapRelay::new(
-                saved_profile,
-                config.api_base.clone(),
-            ))));
-        }
+        api.set_control_plane_relay(Some(Arc::new(CliBootstrapRelay::new(
+            saved_profile,
+            config.api_base.clone(),
+            api.physical_policy(),
+        ))));
     }
     // The page's production host is the API's own; a dev build's page is
     // trusted because it is on the configured API base.
@@ -412,5 +455,82 @@ mod tests {
         assert_eq!(auth_error(&AuthError::Untrusted("x")).exit_code(), 4);
         assert_eq!(api_error(&ApiError::Decode("x")).exit_code(), 4);
         assert_eq!(api_error(&ApiError::Config("x")).exit_code(), 2);
+    }
+
+    #[test]
+    fn cli_bootstrap_relay_tracks_dynamic_profile_creation_updates_and_removal() {
+        use ppvpn_account::relay::ControlPlaneRelay;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ppvpn-cli-relay-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("saved-profile.json");
+        let policy = ppvpn_account::physical_net::PhysicalBindPolicy::default();
+        policy.set_interface_override(Some("en0".into()));
+        let relay = CliBootstrapRelay::new(
+            path.clone(),
+            "https://api.example.test".into(),
+            policy.clone(),
+        );
+
+        // Initially absent.
+        assert!(!relay.is_available());
+        relay.reload_if_needed().unwrap();
+        assert!(!relay.dialer.is_configured());
+
+        // Created later with matching API base.
+        let doc1 = serde_json::json!({
+            "version": 1,
+            "api_base": "https://api.example.test",
+            "profile": "{}"
+        });
+        std::fs::write(&path, serde_json::to_vec(&doc1).unwrap()).unwrap();
+        assert!(relay.is_available());
+        relay.reload_if_needed().unwrap();
+        assert!(relay.dialer.is_configured());
+
+        // Updated to another API base clears config on reload.
+        let doc2 = serde_json::json!({
+            "version": 1,
+            "api_base": "https://other.example.test",
+            "profile": "{\"changed\":true}"
+        });
+        std::fs::write(&path, serde_json::to_vec(&doc2).unwrap()).unwrap();
+        relay.reload_if_needed().unwrap();
+        assert!(!relay.dialer.is_configured());
+
+        // Updated back with valid payload reloads config.
+        let doc3 = serde_json::json!({
+            "version": 1,
+            "api_base": "https://api.example.test",
+            "profile": "{\"rev\":\"r2-updated\"}"
+        });
+        std::fs::write(&path, serde_json::to_vec(&doc3).unwrap()).unwrap();
+        relay.reload_if_needed().unwrap();
+        assert!(relay.dialer.is_configured());
+
+        // Virtual interface override fails closed and clears config.
+        policy.set_interface_override(Some("utun4".into()));
+        assert_eq!(
+            relay.reload_if_needed().unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert!(!relay.dialer.is_configured());
+
+        // Deleted file clears availability and cached stamp.
+        policy.set_interface_override(Some("en0".into()));
+        std::fs::remove_file(&path).unwrap();
+        assert!(!relay.is_available());
+        relay.reload_if_needed().unwrap();
+        assert!(!relay.dialer.is_configured());
+        assert!(relay.cached_stamp.lock().unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

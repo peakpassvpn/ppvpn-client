@@ -51,7 +51,7 @@ flowchart LR
 | `localproxy` | 本地代理的 prefix、密码和端口，存在 `state_dir` | 否 |
 | `rulesets` | 规则集下载、sha256 校验、缓存和后台刷新 | 否 |
 | `localdns` | dns-local：读默认网卡的 DNS 服务器，在回环上应答 Sail | 否 |
-| `tunrules`、`hostipv6`、`physical_net` | Linux TUN 的策略路由守护；主机 IPv6 地址与出口探测；排除虚拟 TUN 接口的物理默认网卡探测 |
+| `tunrules`、`hostipv6` | Linux TUN 的策略路由守护；主机 IPv6 地址与出口探测 |
 | `bootstrap_dialer` | 无 TUN、无本地监听端口、无规则集下载的瞬时 `sail::embed` 引导拨号器（`BootstrapDialer`），优先从缓存选最多 3 个入口并按空闲超时自动回收 | 否 |
 | `probe` | 入口探测（TCP、ICMP）与可用性探测 | 否 |
 | `ppvpn_core::internal` | 只给本 crate 的测试和 `ppvpn-core-lab` 用 | 否，宿主不得使用 |
@@ -61,7 +61,7 @@ flowchart LR
 | crate | 作用 |
 | --- | --- |
 | `crates/cli` | `ppvpn` 命令行客户端，daemon 里运行一个标准实例，见 [CLI](cli.md) |
-| `crates/account` | CLI 和桌面端共用的账号代码：后端 API、三级控制面抗干扰自愈（直连快路径、物理出口强绑定的自动 DoH/ECH、带外引导中继端到端 WebPKI TLS）、设备登录和凭据轮换、401 重试、推送设备注册、Profile 的界面视图；两端只在产品头、token audience 和凭据存储上不同 |
+| `crates/account` | CLI 和桌面端共用的账号代码：后端 API、`physical_net` 物理默认网卡探测与出口绑定单一事实源、三级控制面抗干扰自愈（直连快路径、物理出口强绑定的自动 DoH/ECH、带外引导中继端到端 WebPKI TLS）、设备登录和凭据轮换、401 重试、推送设备注册、Profile 的界面视图；两端只在产品头、token audience 和凭据存储上不同 |
 | `crates/core-lab` | 测试宿主：以 `ppvpn-core serve` 的参数和日志格式、经 Unix socket 提供 lab 用到的 Core API v1，不是产品 |
 | `crates/engine-host` | 桌面端的 Core API v1 到 `Engine` 的映射 |
 

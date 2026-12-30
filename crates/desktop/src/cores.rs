@@ -298,6 +298,7 @@ impl Client {
     /// grace window and evaluates ephemeral network-token transitions for
     /// `route-dispatch` (#1087).
     pub(crate) fn on_desktop_network_event(&self, ephemeral_token: Option<u64>) {
+        self.bootstrap_relay.invalidate();
         self.auth.api().notify_network_changed();
         self.enhanced.network_changed();
         self.on_route_dispatch_network_token(ephemeral_token);
@@ -307,6 +308,7 @@ impl Client {
     /// without a default-route change: grants `Enhanced` its post-wake settle
     /// window and triggers a fresh `route-dispatch` check.
     pub(crate) fn on_desktop_system_wake(&self) {
+        self.bootstrap_relay.invalidate();
         self.auth.api().notify_network_changed();
         self.enhanced.network_changed();
         self.request_route_dispatch_force_refresh();
@@ -321,6 +323,10 @@ impl Client {
                 format!("MOBILE_NETWORK_INVALID: {error}"),
             )
         })?;
+        self.auth
+            .api()
+            .set_physical_interface_override(state.interface.clone());
+        self.bootstrap_relay.invalidate();
         self.auth.api().notify_network_changed();
         let token = state.ephemeral_token();
         let result = self.standard.network_changed(state).map_err(Into::into);
@@ -2553,6 +2559,74 @@ mod tests {
         // Desktop token transitions work identically.
         client.on_desktop_network_event(Some(999_001));
         assert_eq!(client.current_ephemeral_network_token(), Some(999_001));
+
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn set_mobile_network_drives_physical_policy_and_bootstrap_relay_egress() {
+        let (client, _, _, data_dir) = signed_in_client();
+        wait_for(&client, |s| {
+            matches!(s.standard, StandardState::Ready { .. })
+        });
+
+        client
+            .set_mobile_network(
+                r#"{"interface":"en0","type":"wifi","addresses":["192.168.1.10/24"],"gateway":"192.168.1.1"}"#
+                    .to_string(),
+            )
+            .unwrap();
+        assert_eq!(
+            client
+                .auth
+                .api()
+                .physical_policy()
+                .interface_override()
+                .as_deref(),
+            Some("en0")
+        );
+        assert_eq!(
+            client
+                .bootstrap_relay
+                .resolve_egress_for_test()
+                .unwrap()
+                .0
+                .as_deref(),
+            Some("en0")
+        );
+
+        // Switching to a virtual interface fails closed on both layers.
+        client
+            .set_mobile_network(
+                r#"{"interface":"utun4","type":"other","addresses":["10.0.0.2/32"]}"#.to_string(),
+            )
+            .unwrap();
+        assert_eq!(
+            client
+                .auth
+                .api()
+                .physical_policy()
+                .resolve_bootstrap_egress()
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            client
+                .bootstrap_relay
+                .resolve_egress_for_test()
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+
+        // Offline clears the override.
+        client.set_mobile_network("{}".to_string()).unwrap();
+        assert_eq!(
+            client.auth.api().physical_policy().interface_override(),
+            None
+        );
 
         client.shutdown();
         let _ = std::fs::remove_dir_all(data_dir);

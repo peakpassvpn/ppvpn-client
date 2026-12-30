@@ -393,6 +393,57 @@ pub(crate) fn translate(profile: &Profile, options: &Options) -> Result<Translat
     Ok(translation)
 }
 
+/// Minimal headless `sail` configuration used by `BootstrapDialer` (#1084).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BootstrapTranslation {
+    pub json: String,
+    pub outbound_tags: Vec<String>,
+}
+
+/// Builds a minimal headless `sail` JSON directly from selected single-ingress
+/// candidates with no inbounds, no routing rules, no rule sets, and no health
+/// probes.
+pub(crate) fn translate_bootstrap(
+    candidates: &[(String, &Ingress)],
+    default_interface: Option<&str>,
+    auto_detect_interface: bool,
+) -> Result<BootstrapTranslation, Error> {
+    if candidates.is_empty() {
+        return Err(failed("bootstrap requires at least one candidate ingress"));
+    }
+    let mut outbounds = Vec::with_capacity(candidates.len() + 1);
+    let mut outbound_tags = Vec::with_capacity(candidates.len());
+    let mut seen_tags = HashSet::new();
+    for (node_id, ingress) in candidates {
+        let tag = ingress_tag(node_id, &ingress.endpoint_key);
+        if !seen_tags.insert(tag.clone()) {
+            return Err(failed(format!("bootstrap outbound tag collision: {tag}")));
+        }
+        let ob = outbound(ingress, &tag).map_err(|e| failed(format!("bootstrap ingress: {e}")))?;
+        outbounds.push(ob);
+        outbound_tags.push(tag);
+    }
+    outbounds.push(json!({ "type": "direct", "tag": DIRECT_TAG }));
+
+    let mut route = Map::new();
+    route.insert("final".into(), Value::String(DIRECT_TAG.into()));
+    if let Some(iface) = default_interface.filter(|name| !name.is_empty()) {
+        route.insert("default_interface".into(), Value::String(iface.to_string()));
+    } else if auto_detect_interface {
+        route.insert("auto_detect_interface".into(), true.into());
+    }
+
+    let root = json!({
+        "outbounds": outbounds,
+        "route": route,
+    });
+    let json = serde_json::to_string(&root).map_err(|e| failed(e.to_string()))?;
+    Ok(BootstrapTranslation {
+        json,
+        outbound_tags,
+    })
+}
+
 /// The credentials a translation carries (the nodes', the local proxy's):
 /// what no log line or leftover may show (contract sections 3 and 10).
 pub(crate) fn secrets(json: &str) -> Vec<String> {

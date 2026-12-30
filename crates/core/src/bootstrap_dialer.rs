@@ -5,7 +5,7 @@
 //! `Healthy` entries from route-dispatch cache) with no TUN inbound, no local
 //! listening port, no rule-set downloads, and automatic idle teardown.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
@@ -19,9 +19,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::task::JoinSet;
 
 use crate::config::SocketProtect;
-use crate::physical_net::{detect_snapshot, is_virtual_tunnel_interface, PhysicalNetSnapshot};
-use crate::profile::{self, Node, Profile, Routing, RoutingAction, Selection};
-use crate::request::RoutingMode;
+use crate::profile::{self, Node, Profile};
 use crate::translate;
 
 /// Maximum candidate ingresses raced concurrently per bootstrap dial.
@@ -48,8 +46,12 @@ pub struct BootstrapConfig {
     pub idle_timeout: Duration,
     /// Optional platform socket protection hook (Android `:tunnel` / iOS).
     pub socket_protect: Option<SocketProtect>,
-    /// Optional explicit physical interface name (rejected if virtual).
-    pub interface_override: Option<String>,
+    /// Physical non-tunnel egress interface resolved by the host's
+    /// `PhysicalBindPolicy::resolve_bootstrap_egress()`.
+    pub physical_interface: Option<String>,
+    /// Whether the OS currently routes default traffic through a virtual TUN
+    /// interface (fail-closed if no `physical_interface` or `socket_protect`).
+    pub default_route_is_virtual: bool,
 }
 
 impl BootstrapConfig {
@@ -62,7 +64,8 @@ impl BootstrapConfig {
             dial_timeout: DEFAULT_DIAL_TIMEOUT,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             socket_protect: None,
-            interface_override: None,
+            physical_interface: None,
+            default_route_is_virtual: false,
         }
     }
 }
@@ -330,12 +333,11 @@ impl BootstrapDialer {
             }
         }
 
-        let snapshot = self.snapshot();
         #[cfg(test)]
         let skip_validate = self.inner.allow_loopback_profile.load(Ordering::Relaxed);
         #[cfg(not(test))]
         let skip_validate = false;
-        let plan = build_plan_inner(&config, &snapshot, skip_validate)?;
+        let plan = build_plan_inner(&config, skip_validate)?;
         let mut options = Options::new()
             .run_dir(RunDir::Off)
             .threads(Threads::One)
@@ -350,13 +352,16 @@ impl BootstrapDialer {
             .map_err(|e| io::Error::other(format!("bootstrap sail init: {e}")))?;
         #[cfg(target_os = "ios")]
         if !plan.all_loopback {
-            let iface_name = config
-                .interface_override
-                .clone()
-                .filter(|n| !is_virtual_tunnel_interface(n))
-                .or_else(|| snapshot.physical_default.as_ref().map(|p| p.name.clone()));
-            if let Some(name) = iface_name {
-                let net = crate::mobile::NetworkState::new(name, crate::mobile::NetworkKind::Other);
+            if let Some(name) = config
+                .physical_interface
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+            {
+                let net = crate::mobile::NetworkState::new(
+                    name.to_string(),
+                    crate::mobile::NetworkKind::Other,
+                );
                 if let Ok(json) = serde_json::to_string(&net) {
                     let _ = instance.set_network_state(&json);
                 }
@@ -428,10 +433,6 @@ impl BootstrapDialer {
                 return;
             }
         });
-    }
-
-    fn snapshot(&self) -> PhysicalNetSnapshot {
-        detect_snapshot()
     }
 
     #[cfg(test)]
@@ -526,16 +527,12 @@ fn endpoint_is_loopback(ing: &profile::Ingress) -> bool {
 }
 
 #[cfg(test)]
-fn build_plan(
-    config: &BootstrapConfig,
-    snapshot: &PhysicalNetSnapshot,
-) -> io::Result<PreparedPlan> {
-    build_plan_inner(config, snapshot, false)
+fn build_plan(config: &BootstrapConfig) -> io::Result<PreparedPlan> {
+    build_plan_inner(config, false)
 }
 
 fn build_plan_inner(
     config: &BootstrapConfig,
-    snapshot: &PhysicalNetSnapshot,
     allow_loopback_profile: bool,
 ) -> io::Result<PreparedPlan> {
     let profile = profile::parse(&config.profile_raw).map_err(|e| {
@@ -547,11 +544,7 @@ fn build_plan_inner(
     // Validate structure/credentials without blocking recovery if the cached
     // profile's refresh TTL expired during an outage.
     if !allow_loopback_profile {
-        let validate_at = profile
-            .generated_at
-            .map(|dt| dt.with_timezone(&chrono::Utc))
-            .unwrap_or_else(chrono::Utc::now);
-        profile::validate(&profile, validate_at).map_err(|e| {
+        profile::validate_for_bootstrap(&profile).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("bootstrap profile: {e}"),
@@ -573,114 +566,58 @@ fn build_plan_inner(
     }
     let all_loopback = chosen.iter().all(|(_, ing)| endpoint_is_loopback(ing));
 
-    // One synthetic single-ingress node per candidate suppresses fallback group
-    // background URL probes and gives each candidate a direct dialable tag.
-    let mut synthetic_nodes = Vec::with_capacity(chosen.len());
+    let mut candidate_refs = Vec::with_capacity(chosen.len());
     let mut meta = Vec::with_capacity(chosen.len());
-    for (idx, (node, mut ing)) in chosen.into_iter().enumerate() {
+    for (idx, (node, ing)) in chosen.iter().enumerate() {
         let synthetic_id = format!("boot-{idx}");
-        ing.role = "primary".into();
-        ing.replica_ordinal = 0;
         meta.push((
-            synthetic_id.clone(),
             node.id.clone(),
             ing.endpoint_key.clone(),
             ing.protocol.clone(),
         ));
-        let mut single = node;
-        single.id = synthetic_id;
-        single.ingresses = vec![ing];
-        synthetic_nodes.push(single);
+        candidate_refs.push((synthetic_id, ing));
     }
-    let default_node_id = synthetic_nodes[0].id.clone();
-    let subset = Profile {
-        schema_version: profile.schema_version,
-        revision: profile.revision,
-        generated_at: profile.generated_at,
-        expires_at: profile.expires_at,
-        selection: Selection {
-            mode: profile.selection.mode.clone(),
-            default_node_id,
-        },
-        nodes: synthetic_nodes,
-        routing: Routing {
-            rule_sets: Vec::new(),
-            rules: Vec::new(),
-            final_action: RoutingAction {
-                kind: "direct".into(),
-                target: String::new(),
-                node_id: String::new(),
-            },
-            block_notices: Vec::new(),
-        },
-        all_nodes_unsupported: false,
+
+    let explicit_iface = config
+        .physical_interface
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let (default_iface, auto_detect) = if !all_loopback
+        && cfg!(not(any(target_os = "android", target_os = "ios")))
+    {
+        if let Some(iface) = explicit_iface {
+            (Some(iface), false)
+        } else if config.default_route_is_virtual && config.socket_protect.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "virtual TUN owns default route and no physical interface was found for bootstrap relay",
+            ));
+        } else {
+            (None, true)
+        }
+    } else {
+        (None, false)
     };
-    let opts = translate::Options {
-        mode: RoutingMode::Rules,
-        selected_node_id: None,
-        pins: HashMap::new(),
-        ingress_order: HashMap::new(),
-        local_proxy: None,
-        local_proxy_left_out: false,
-        system_proxy_port: None,
-        rule_sets: HashMap::new(),
-        bypass_hosts: Vec::new(),
-        health_check: translate::HealthCheck::default(),
-        tun: None,
-        log_level: String::new(),
-    };
-    let translation = translate::translate(&subset, &opts)
+
+    let translation = translate::translate_bootstrap(&candidate_refs, default_iface, auto_detect)
         .map_err(|e| io::Error::other(format!("bootstrap translate: {e}")))?;
 
-    let mut candidates = Vec::with_capacity(meta.len());
-    for (synthetic_id, node_id, endpoint_key, protocol) in meta {
-        if let Some(outbound_tag) = translation.node_tags.get(&synthetic_id) {
-            candidates.push(SelectedCandidate {
+    let candidates = meta
+        .into_iter()
+        .zip(translation.outbound_tags)
+        .map(
+            |((node_id, endpoint_key, protocol), outbound_tag)| SelectedCandidate {
                 node_id,
                 endpoint_key,
                 protocol,
-                outbound_tag: outbound_tag.clone(),
-            });
-        }
-    }
+                outbound_tag,
+            },
+        )
+        .collect();
 
-    let mut doc: serde_json::Value = serde_json::from_str(&translation.json)
-        .map_err(|e| io::Error::other(format!("bootstrap JSON: {e}")))?;
-    doc.as_object_mut().expect("object").remove("inbounds");
-    let route = doc
-        .get_mut("route")
-        .and_then(serde_json::Value::as_object_mut)
-        .expect("route object");
-    route.remove("rule_set");
-    route.remove("rules");
-
-    if !all_loopback {
-        if let Some(ref explicit) = config.interface_override {
-            if is_virtual_tunnel_interface(explicit) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("refusing to bind bootstrap dialer to virtual interface {explicit}"),
-                ));
-            }
-            route.insert("default_interface".into(), explicit.clone().into());
-        } else if cfg!(not(any(target_os = "android", target_os = "ios"))) {
-            if let Some(ref physical) = snapshot.physical_default {
-                route.insert("default_interface".into(), physical.name.clone().into());
-            } else if snapshot.default_route_is_virtual && config.socket_protect.is_none() {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotConnected,
-                    "virtual TUN owns default route and no physical interface was found for bootstrap relay",
-                ));
-            } else {
-                route.insert("auto_detect_interface".into(), true.into());
-            }
-        }
-    }
-
-    let sail_json = serde_json::to_string(&doc)
-        .map_err(|e| io::Error::other(format!("bootstrap JSON encode: {e}")))?;
     Ok(PreparedPlan {
-        sail_json,
+        sail_json: translation.json,
         candidates,
         all_loopback,
     })

@@ -1,5 +1,4 @@
 use super::*;
-use crate::physical_net::PhysicalInterface;
 
 const MULTI_PROFILE: &[u8] = include_bytes!("../../../testdata/profiles/multi-ingress.json");
 
@@ -28,18 +27,14 @@ fn select_ingresses_prioritizes_healthy_and_diversifies_nodes_up_to_three() {
 }
 
 #[test]
-fn build_plan_strips_inbounds_and_rules_and_binds_physical_interface() {
-    let cfg = BootstrapConfig::new(MULTI_PROFILE.to_vec());
-    let snap = PhysicalNetSnapshot {
-        physical_default: Some(PhysicalInterface {
-            name: "eth0".into(),
-            index: 2,
-        }),
-        default_route_is_virtual: true,
-    };
-    let plan = build_plan(&cfg, &snap).unwrap();
+fn build_plan_uses_minimal_translate_bootstrap_and_binds_physical_interface() {
+    let mut cfg = BootstrapConfig::new(MULTI_PROFILE.to_vec());
+    cfg.physical_interface = Some("eth0".into());
+    cfg.default_route_is_virtual = true;
+    let plan = build_plan(&cfg).unwrap();
     assert!(!plan.all_loopback);
     assert!(plan.candidates.len() <= MAX_BOOTSTRAP_CANDIDATES);
+    translate::check(&plan.sail_json).unwrap();
     let doc: serde_json::Value = serde_json::from_str(&plan.sail_json).unwrap();
     assert!(doc.get("inbounds").is_none());
     assert!(doc["route"].get("rules").is_none());
@@ -49,25 +44,34 @@ fn build_plan_strips_inbounds_and_rules_and_binds_physical_interface() {
 }
 
 #[test]
-fn build_plan_refuses_virtual_override_and_blackhole_tun_without_physical_interface() {
-    let mut cfg = BootstrapConfig::new(MULTI_PROFILE.to_vec());
-    cfg.interface_override = Some("utun4".into());
-    let snap = PhysicalNetSnapshot::default();
-    assert_eq!(
-        build_plan(&cfg, &snap).unwrap_err().kind(),
-        io::ErrorKind::InvalidInput
-    );
+fn build_plan_accepts_expired_cached_profile_and_rejects_inverted_timestamps() {
+    let mut doc: serde_json::Value = serde_json::from_slice(MULTI_PROFILE).unwrap();
+    doc["generated_at"] = "2020-01-01T00:00:00Z".into();
+    doc["expires_at"] = "2020-01-01T01:00:00Z".into();
+    let expired_cfg = BootstrapConfig::new(serde_json::to_vec(&doc).unwrap());
+    assert!(build_plan(&expired_cfg).is_ok());
 
-    let cfg2 = BootstrapConfig::new(MULTI_PROFILE.to_vec());
-    let blackhole = PhysicalNetSnapshot {
-        physical_default: None,
-        default_route_is_virtual: true,
-    };
+    doc["generated_at"] = "2020-01-01T02:00:00Z".into();
+    doc["expires_at"] = "2020-01-01T01:00:00Z".into();
+    let inverted_cfg = BootstrapConfig::new(serde_json::to_vec(&doc).unwrap());
+    assert_eq!(
+        build_plan(&inverted_cfg).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn build_plan_fails_closed_for_blackhole_tun_without_physical_interface() {
+    let mut cfg = BootstrapConfig::new(MULTI_PROFILE.to_vec());
+    cfg.physical_interface = None;
+    cfg.default_route_is_virtual = true;
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     assert_eq!(
-        build_plan(&cfg2, &blackhole).unwrap_err().kind(),
+        build_plan(&cfg).unwrap_err().kind(),
         io::ErrorKind::NotConnected
     );
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let _ = cfg;
 }
 
 fn self_signed_pem() -> (Vec<String>, Vec<String>) {

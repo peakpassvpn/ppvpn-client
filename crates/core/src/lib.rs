@@ -17,7 +17,6 @@ pub(crate) mod localdns;
 mod localproxy;
 mod logfmt;
 pub mod mobile;
-pub mod physical_net;
 mod probe;
 pub(crate) mod profile;
 pub mod request;
