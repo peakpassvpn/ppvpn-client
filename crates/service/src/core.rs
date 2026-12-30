@@ -81,11 +81,25 @@ pub const LEASE_DURATION: Duration = Duration::from_secs(45);
 const RESTART_EXIT_CODE: i32 = 3;
 
 #[cfg(target_os = "macos")]
-const CORE_STATE: &str = "/Library/Application Support/PPVPN/core/state";
+fn default_core_state_dir() -> PathBuf {
+    PathBuf::from("/Library/Application Support/PPVPN/core/state")
+}
+
 #[cfg(windows)]
-const CORE_STATE: &str = r"C:\ProgramData\PPVPN\core\state";
+fn default_core_state_dir() -> PathBuf {
+    std::env::var_os("ProgramData")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+        .join("PPVPN")
+        .join("core")
+        .join("state")
+}
+
 #[cfg(not(any(windows, target_os = "macos")))]
-const CORE_STATE: &str = "";
+fn default_core_state_dir() -> PathBuf {
+    PathBuf::new()
+}
 
 // ---------------------------------------------------------------------------
 // Instances
@@ -207,7 +221,7 @@ impl EngineLauncher {
 
 impl Launcher for EngineLauncher {
     fn launch(&self, state: &Path, debug: bool) -> Result<Arc<dyn Instance>> {
-        prepare_state_dir(state)?;
+        crate::acl::prepare_state_dir(state)?;
         let level = if debug {
             LogLevel::Debug
         } else {
@@ -339,7 +353,7 @@ impl Default for CoreManager {
     fn default() -> Self {
         Self {
             launcher: Box::<EngineLauncher>::default(),
-            state_dir: PathBuf::from(CORE_STATE),
+            state_dir: default_core_state_dir(),
             state: None,
             launched: 0,
             watchers: Default::default(),
@@ -1115,65 +1129,6 @@ fn validate_session(session: &SessionRef) -> Result<()> {
 fn debug_log_flag(state_dir: &Path) -> Option<PathBuf> {
     let flag = state_dir.parent()?.join("debug-log");
     flag.is_file().then_some(flag)
-}
-
-/// Creates the state directory, its parent private to the administrators.
-fn prepare_state_dir(state: &Path) -> Result<()> {
-    let parent = state
-        .parent()
-        .ok_or_else(|| anyhow!("invalid core state path"))?;
-    std::fs::create_dir_all(state)?;
-    harden_permissions(parent)?;
-    Ok(())
-}
-
-#[cfg(windows)]
-pub(crate) fn harden_permissions(path: &Path) -> Result<()> {
-    use anyhow::Context;
-    use std::collections::HashSet;
-    use std::sync::OnceLock;
-
-    static HARDENED_DIRS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if canonical.is_dir()
-        && HARDENED_DIRS
-            .get_or_init(|| Mutex::new(HashSet::new()))
-            .lock()
-            .contains(&canonical)
-    {
-        return Ok(());
-    }
-
-    let status = std::process::Command::new("icacls.exe")
-        .arg(path)
-        .args([
-            "/inheritance:r",
-            "/grant:r",
-            "*S-1-5-18:(OI)(CI)F",
-            "*S-1-5-32-544:(OI)(CI)F",
-        ])
-        .status()
-        .context("apply private core state ACL")?;
-    if !status.success() {
-        return Err(anyhow!(
-            "CORE_STATE_ACL_FAILED:{}",
-            status.code().unwrap_or(-1)
-        ));
-    }
-    HARDENED_DIRS
-        .get_or_init(|| Mutex::new(HashSet::new()))
-        .lock()
-        .insert(canonical);
-    Ok(())
-}
-
-#[cfg(unix)]
-fn harden_permissions(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let mut permissions = std::fs::metadata(path)?.permissions();
-    permissions.set_mode(0o700);
-    std::fs::set_permissions(path, permissions)?;
-    Ok(())
 }
 
 #[cfg(windows)]

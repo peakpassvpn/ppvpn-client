@@ -1377,7 +1377,7 @@ mod platform {
 
     pub(super) fn make_private(path: &Path) -> Result<(), String> {
         trusted_dir(path)?;
-        crate::core::harden_permissions(path).map_err(|error| format!("{error:#}"))
+        crate::acl::harden_permissions(path).map_err(|error| format!("{error:#}"))
     }
 
     /// Inherits current/'s DACL.

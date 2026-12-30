@@ -15,6 +15,8 @@ void main() {
     for (final (code, detail, key) in [
       ('ConnectFailed', 'WINTUN_UNAVAILABLE: missing', 'fr_driver'),
       ('ConnectFailed', 'PERMISSION_DENIED: denied', 'fr_permission'),
+      ('ConnectFailed', 'CORE_STATE_DIR_FAILED: create directory failed [start_stage=create]', 'fr_permission'),
+      ('ConnectFailed', 'CORE_STATE_ACL_FAILED: SetNamedSecurityInfoW failed [start_stage=create]', 'fr_permission'),
       ('ConnectFailed', 'TUN_NAME_TAKEN: occupied', 'fr_tunBusy'),
       ('ConnectHealthCheckFailed', 'private detail', 'fr_health'),
       ('ConnectHealthCheckFailed', 'HEALTH_DIRECT_FAILED: direct API unavailable', 'fr_health'),
@@ -38,6 +40,22 @@ void main() {
     );
     expect(text, 'PPVPN 0.7.4 (windows)\nmode=enhanced\nerror=ConnectFailed\nreason=PERMISSION_DENIED\nstage=start');
     expect(text, isNot(contains('secret')));
+    final aclReport = enhancedFailureReport(
+      version: '0.8.8',
+      platform: 'windows',
+      code: 'ConnectFailed',
+      detail: 'CORE_STATE_ACL_FAILED: $secret [start_stage=create]',
+    );
+    expect(aclReport, 'PPVPN 0.8.8 (windows)\nmode=enhanced\nerror=ConnectFailed\nreason=CORE_STATE_ACL_FAILED\nstage=create');
+    expect(aclReport, isNot(contains('secret')));
+    final dirReport = enhancedFailureReport(
+      version: '0.8.8',
+      platform: 'windows',
+      code: 'ConnectFailed',
+      detail: 'CORE_STATE_DIR_FAILED: $secret [start_stage=create]',
+    );
+    expect(dirReport, 'PPVPN 0.8.8 (windows)\nmode=enhanced\nerror=ConnectFailed\nreason=CORE_STATE_DIR_FAILED\nstage=create');
+    expect(dirReport, isNot(contains('secret')));
     final hostile = enhancedFailureReport(
       version: 'private\nvalue',
       platform: 'bad platform',
