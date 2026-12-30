@@ -9,6 +9,10 @@
 
 /// Connection mode, routing mode, and other crate settings.
 pub(crate) const CLIENT_SETTINGS_FILE: &str = "client-settings.json";
+/// Offline Ed25519-signed control-plane origin override ([`crate::bootstrap`]).
+#[allow(dead_code)]
+pub(crate) const BOOTSTRAP_OVERRIDE_FILE: &str =
+    ppvpn_account::bootstrap_code::BOOTSTRAP_OVERRIDE_FILE;
 /// Enhanced-mode connection state.
 pub(crate) const ENHANCED_STATE_FILE: &str = "enhanced-connection.json";
 /// Cached route dispatch plan per `(api_base, team_id)` ([`crate::route_dispatch_cache`]).

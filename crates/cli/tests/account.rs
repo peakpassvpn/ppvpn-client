@@ -150,6 +150,7 @@ impl Cli {
                 api_base: base.to_string(),
             }),
             store: Some(store.clone()),
+            ..Hooks::default()
         };
         Cli {
             home: tempfile::tempdir().unwrap(),

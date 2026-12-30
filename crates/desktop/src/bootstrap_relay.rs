@@ -22,7 +22,7 @@ struct RelayCacheState {
 /// `entry-route-cache.json` inside `data_dir`.
 pub(crate) struct BootstrapRelay {
     data_dir: String,
-    api_base: String,
+    api_origin: crate::bootstrap::ApiOriginCell,
     physical_policy: PhysicalBindPolicy,
     dialer: BootstrapDialer,
     state: Mutex<RelayCacheState>,
@@ -31,12 +31,12 @@ pub(crate) struct BootstrapRelay {
 impl BootstrapRelay {
     pub(crate) fn new(
         data_dir: String,
-        api_base: String,
+        api_origin: crate::bootstrap::ApiOriginCell,
         physical_policy: PhysicalBindPolicy,
     ) -> Self {
         Self {
             data_dir,
-            api_base,
+            api_origin,
             physical_policy,
             dialer: BootstrapDialer::new(),
             state: Mutex::new(RelayCacheState {
@@ -84,7 +84,8 @@ impl BootstrapRelay {
         st.dirty = false;
         st.last_egress = Some((physical_interface.clone(), default_route_is_virtual));
 
-        let Some(saved) = crate::saved_profile::load(&self.data_dir, &self.api_base) else {
+        let api_base = self.api_origin.get();
+        let Some(saved) = crate::saved_profile::load(&self.data_dir, &api_base) else {
             self.dialer.update_config(None);
             return Ok(());
         };
@@ -92,7 +93,7 @@ impl BootstrapRelay {
         config.physical_interface = physical_interface;
         config.default_route_is_virtual = default_route_is_virtual;
         if let Some(cached) =
-            crate::route_dispatch_cache::load_for_api_base(&self.data_dir, &self.api_base)
+            crate::route_dispatch_cache::load_for_api_base(&self.data_dir, &api_base)
         {
             for instance in &cached.dispatch.instances {
                 let entries = std::iter::once(&instance.primary).chain(instance.backups.iter());

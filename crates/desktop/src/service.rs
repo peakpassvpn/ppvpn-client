@@ -733,6 +733,9 @@ pub(crate) trait ServiceApi: Send + Sync {
     }
     /// Drop cached handshake credentials (after a reinstall).
     fn reset_auth(&self) {}
+    /// Connects a live control-plane origin cell so `allowed_rule_set_hosts`
+    /// tracks runtime bootstrap code switches without recreating `ServiceClient`.
+    fn set_api_origin(&self, _origin: crate::bootstrap::ApiOriginCell) {}
 }
 
 #[derive(Clone)]
@@ -749,8 +752,9 @@ pub(crate) struct ServiceClient {
     /// Coalesces concurrent `Handshake` calls when the cached token is absent
     /// or entering its 15 s renewal window (`#1019`).
     handshake_lock: tokio::sync::Mutex<()>,
-    /// `allowed_rule_set_hosts` sent with every Connect / UpdateProfile.
+    /// Static `allowed_rule_set_hosts` fallback when no live `api_origin` cell is attached.
     rule_set_hosts: Vec<String>,
+    api_origin: Mutex<Option<crate::bootstrap::ApiOriginCell>>,
 }
 
 impl Default for ServiceClient {
@@ -766,6 +770,7 @@ impl ServiceClient {
             auth: Mutex::new(None),
             handshake_lock: tokio::sync::Mutex::new(()),
             rule_set_hosts: Vec::new(),
+            api_origin: Mutex::new(None),
         }
     }
 
@@ -774,6 +779,18 @@ impl ServiceClient {
     pub(crate) fn with_rule_set_hosts(mut self, hosts: Vec<String>) -> Self {
         self.rule_set_hosts = hosts;
         self
+    }
+
+    fn current_rule_set_hosts(&self) -> Vec<String> {
+        if let Some(cell) = self
+            .api_origin
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            return cell.rule_set_hosts();
+        }
+        self.rule_set_hosts.clone()
     }
 
     fn cached_auth(&self) -> Option<IpcAuth> {
@@ -1088,12 +1105,13 @@ impl ServiceApi for ServiceClient {
         kill_switch: bool,
     ) -> BoxFuture<'a, Result<u32, ServiceError>> {
         Box::pin(async move {
+            let hosts = self.current_rule_set_hosts();
             let payload = encode(ProfilePayload {
                 session,
                 profile,
                 take_over,
                 replace_session,
-                allowed_rule_set_hosts: &self.rule_set_hosts,
+                allowed_rule_set_hosts: &hosts,
                 routing_mode: crate::routing::wire_name(routing_mode),
                 choices,
                 kill_switch,
@@ -1114,12 +1132,13 @@ impl ServiceApi for ServiceClient {
         choices: &'a ApplyChoices,
     ) -> BoxFuture<'a, Result<ServiceStatus, ServiceError>> {
         Box::pin(async move {
+            let hosts = self.current_rule_set_hosts();
             let payload = encode(ProfilePayload {
                 session,
                 profile,
                 take_over: false,
                 replace_session: None,
-                allowed_rule_set_hosts: &self.rule_set_hosts,
+                allowed_rule_set_hosts: &hosts,
                 routing_mode: crate::routing::wire_name(routing_mode),
                 choices,
                 kill_switch: false,
@@ -1255,6 +1274,13 @@ impl ServiceApi for ServiceClient {
 
     fn reset_auth(&self) {
         self.store_auth(None);
+    }
+
+    fn set_api_origin(&self, origin: crate::bootstrap::ApiOriginCell) {
+        *self
+            .api_origin
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(origin);
     }
 }
 

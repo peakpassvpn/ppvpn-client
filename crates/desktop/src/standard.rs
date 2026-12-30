@@ -112,6 +112,8 @@ pub(crate) trait CoreLauncher: Send + Sync {
 /// Shared with the client.
 #[derive(Clone, Default)]
 pub(crate) struct StandardSettings {
+    /// Live control-plane origin overriding `Launched::rule_set_hosts` when set.
+    pub api_origin: Option<crate::bootstrap::ApiOriginCell>,
     /// Sent with every `apply-profile`.
     pub routing: RoutingModeCell,
     /// Sent with every `apply-profile`.
@@ -134,6 +136,7 @@ struct Running {
     instance: u64,
     transport: Arc<dyn CoreTransport>,
     rule_set_hosts: Vec<String>,
+    applied_hosts: Vec<String>,
     applied_revision: Option<String>,
     /// `routing_mode` `applied_revision` was applied with.
     applied_mode: Option<RoutingMode>,
@@ -373,20 +376,35 @@ impl Inner {
             }
         }
         let route_dispatch = self.settings.route_dispatch.get();
-        let Some((transport, hosts, applied, applied_mode, applied_route_dispatch, mode, started)) =
-            self.slot.lock().ok().and_then(|slot| {
-                slot.running.as_ref().map(|r| {
-                    (
-                        r.transport.clone(),
-                        r.rule_set_hosts.clone(),
-                        r.applied_revision.clone(),
-                        r.applied_mode,
-                        r.applied_route_dispatch.clone(),
-                        Some(self.settings.routing.get()),
-                        r.started,
-                    )
-                })
+        let live_hosts = self
+            .settings
+            .api_origin
+            .as_ref()
+            .filter(|cell| cell.was_updated())
+            .map(crate::bootstrap::ApiOriginCell::rule_set_hosts);
+        let Some((
+            transport,
+            hosts,
+            applied_hosts,
+            applied,
+            applied_mode,
+            applied_route_dispatch,
+            mode,
+            started,
+        )) = self.slot.lock().ok().and_then(|slot| {
+            slot.running.as_ref().map(|r| {
+                (
+                    r.transport.clone(),
+                    live_hosts.unwrap_or_else(|| r.rule_set_hosts.clone()),
+                    r.applied_hosts.clone(),
+                    r.applied_revision.clone(),
+                    r.applied_mode,
+                    r.applied_route_dispatch.clone(),
+                    Some(self.settings.routing.get()),
+                    r.started,
+                )
             })
+        })
         else {
             return Err(self.fail(ClientErrorInfo::new(
                 ErrorCode::StandardCoreFailed,
@@ -397,6 +415,7 @@ impl Inner {
             && applied.as_deref() == Some(desired.revision.as_str())
             && applied_mode == mode
             && applied_route_dispatch == route_dispatch
+            && applied_hosts == hosts
         {
             self.publish(StandardState::Ready {
                 revision: desired.revision,
@@ -453,6 +472,7 @@ impl Inner {
         if let Ok(mut slot) = self.slot.lock() {
             if let Some(running) = slot.running.as_mut() {
                 running.started = true;
+                running.applied_hosts = hosts;
                 running.applied_revision = Some(desired.revision.clone());
                 running.applied_mode = mode;
                 running.applied_route_dispatch = route_dispatch;
@@ -491,6 +511,7 @@ impl Inner {
             instance,
             transport: launched.transport,
             rule_set_hosts: launched.rule_set_hosts,
+            applied_hosts: Vec::new(),
             applied_revision: None,
             applied_mode: None,
             applied_route_dispatch: crate::route_dispatch::AppliedRouteDispatch::default(),

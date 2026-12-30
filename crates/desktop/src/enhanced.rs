@@ -248,6 +248,7 @@ pub(crate) type ErrorSink = Arc<dyn Fn(ClientErrorInfo) + Send + Sync>;
 #[derive(Debug, Clone)]
 pub(crate) struct EnhancedConfig {
     pub api_base: String,
+    pub api_origin: Option<crate::bootstrap::ApiOriginCell>,
     /// `<data_dir>/enhanced-connection.json` (was `connection/state.json`).
     pub state_file: PathBuf,
     /// Build id of the service shipped with this client
@@ -277,6 +278,7 @@ impl EnhancedConfig {
     pub(crate) fn from_client(config: &ClientConfig) -> Self {
         Self {
             api_base: config.api_base.clone(),
+            api_origin: None,
             state_file: PathBuf::from(&config.data_dir).join(crate::storage::ENHANCED_STATE_FILE),
             expected_service_build_id: crate::service::expected_service_build_id(),
             reinstall_rejecting_service: cfg!(target_os = "macos"),
@@ -2492,7 +2494,12 @@ impl Inner {
                 return targets;
             }
         }
-        connectivity_probe_urls(&self.config.api_base)
+        let active_base = self
+            .config
+            .api_origin
+            .as_ref()
+            .map_or_else(|| self.config.api_base.clone(), |src| src.get());
+        connectivity_probe_urls(&active_base)
     }
 
     /// Runs one periodic or initial health step. `include_probe`: whether
@@ -5283,6 +5290,7 @@ mod tests {
         let selection: Arc<Mutex<Option<String>>> = Arc::default();
         let config = EnhancedConfig {
             api_base: "http://localhost:8080".into(),
+            api_origin: None,
             state_file: dir.join(crate::storage::ENHANCED_STATE_FILE),
             expected_service_build_id: expected_build.map(String::from),
             reinstall_rejecting_service,

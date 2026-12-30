@@ -19,6 +19,7 @@
 
 pub mod api;
 pub mod auth;
+pub mod bootstrap_code;
 pub mod device;
 mod doh_https;
 mod hpke_ring;
@@ -54,5 +55,18 @@ pub mod internal {
 
     pub fn extract_ech_retry_configs(err: &std::io::Error) -> Option<Vec<u8>> {
         crate::hpke_ring::extract_ech_retry_configs(err)
+    }
+
+    pub fn configure_test_tls_and_dns(
+        api: &crate::api::Api,
+        root_certs_der: Vec<Vec<u8>>,
+        host_addrs: Vec<(String, std::net::SocketAddr)>,
+        disable_doh: bool,
+    ) {
+        api.set_test_tls_and_dns(crate::api::TestTlsDnsOverride {
+            root_certs_der,
+            host_addrs,
+            disable_doh,
+        });
     }
 }

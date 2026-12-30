@@ -107,6 +107,11 @@ env:
   PPVPN_UPDATE_SITE: ${{ vars.DESKTOP_SITE_BASE }}
   # Public half of the update feeds' key; empty disables in-app updates.
   PPVPN_SPARKLE_PUBLIC_KEY: ${{ vars.PPVPN_SPARKLE_PUBLIC_KEY }}
+  # Optional Ed25519 verification public keys and minimum revision for
+  # offline ppvpn://bootstrap connection codes (#1098); empty fails closed.
+  PPVPN_BOOTSTRAP_PUBKEY_PRIMARY: ${{ vars.PPVPN_BOOTSTRAP_PUBKEY_PRIMARY }}
+  PPVPN_BOOTSTRAP_PUBKEY_NEXT: ${{ vars.PPVPN_BOOTSTRAP_PUBKEY_NEXT }}
+  PPVPN_BOOTSTRAP_MIN_REVISION: ${{ vars.PPVPN_BOOTSTRAP_MIN_REVISION }}
 
 jobs:
   prepare:

@@ -128,6 +128,7 @@ impl RecoveryState {
 /// Per-origin recovery coordinator and hyper HTTP/1.1 + rustls transport.
 pub(crate) struct RecoveryOrigin {
     target: Option<Target>,
+    ech_config_list_hint: Option<Vec<u8>>,
     relay: Arc<Mutex<Option<Arc<dyn ControlPlaneRelay>>>>,
     physical_policy: PhysicalBindPolicy,
     state: Mutex<RecoveryState>,
@@ -145,9 +146,19 @@ impl RecoveryOrigin {
         relay: Arc<Mutex<Option<Arc<dyn ControlPlaneRelay>>>>,
         physical_policy: PhysicalBindPolicy,
     ) -> Self {
+        Self::with_ech_hint(base, relay, physical_policy, None)
+    }
+
+    pub(crate) fn with_ech_hint(
+        base: &str,
+        relay: Arc<Mutex<Option<Arc<dyn ControlPlaneRelay>>>>,
+        physical_policy: PhysicalBindPolicy,
+        ech_config_list_hint: Option<Vec<u8>>,
+    ) -> Self {
         let target = crate::reachability::api_target(base).filter(|t| t.tls.is_some());
         Self {
             target,
+            ech_config_list_hint,
             relay,
             physical_policy,
             state: Mutex::new(RecoveryState::default()),
@@ -208,7 +219,6 @@ impl RecoveryOrigin {
 
     /// Configures a custom trust anchor store (used by integration tests with
     /// ephemeral CA certificates while keeping full WebPKI verification on).
-    #[cfg(test)]
     pub(crate) fn set_custom_roots(&self, roots: Option<rustls::RootCertStore>) {
         *self.custom_roots.lock().unwrap_or_else(|e| e.into_inner()) = roots;
     }
@@ -220,7 +230,6 @@ impl RecoveryOrigin {
         *self.doh_override.lock().unwrap_or_else(|e| e.into_inner()) = lookup;
     }
 
-    #[cfg(test)]
     pub(crate) fn set_disable_doh(&self, disabled: bool) {
         self.disable_doh
             .store(disabled, std::sync::atomic::Ordering::Relaxed);
@@ -455,11 +464,15 @@ impl RecoveryOrigin {
             ));
         }
 
-        let ech_mode = match answer.ech_config_list.as_deref() {
+        let ech_bytes = answer
+            .ech_config_list
+            .as_deref()
+            .or(self.ech_config_list_hint.as_deref());
+        let ech_mode = match ech_bytes {
             Some(list) => match hpke_ring::ech_mode_from_config_list(list) {
                 Ok(mode) => mode,
                 Err(error) => {
-                    tracing::warn!(%error, "ignoring unsupported HTTPS RR ECHConfigList; using GREASE");
+                    tracing::warn!(%error, "ignoring unsupported ECHConfigList; using GREASE");
                     hpke_ring::grease_ech_mode()
                         .map_err(|e| RecoveryError::PreWrite(format!("ECH GREASE init: {e}")))?
                 }

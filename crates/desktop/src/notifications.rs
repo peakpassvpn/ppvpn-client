@@ -496,11 +496,12 @@ impl Client {
             .await
             .map_err(|error| self.report(error))?;
         let _ = self.refresh_unread(session).await;
+        let active_base = self.active_api_base();
         Ok(InboxPage {
             items: listed
                 .items
                 .into_iter()
-                .map(|message| to_notification(message, &self.config.api_base))
+                .map(|message| to_notification(message, &active_base))
                 .collect(),
             total: u32::try_from(listed.total).unwrap_or(u32::MAX),
         })
@@ -587,7 +588,8 @@ impl Client {
         if !self.session_is(session) || self.session_state().team_epoch != epoch {
             return Err(ClientError::Cancelled);
         }
-        Ok(found.map(|message| to_notification(message, &self.config.api_base)))
+        let active_base = self.active_api_base();
+        Ok(found.map(|message| to_notification(message, &active_base)))
     }
 }
 

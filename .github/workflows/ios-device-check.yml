@@ -16,6 +16,9 @@ jobs:
     timeout-minutes: 90
     env:
       PPVPN_API_BASE_DEFAULT: ${{ vars.PPVPN_API_BASE }}
+      PPVPN_BOOTSTRAP_PUBKEY_PRIMARY: ${{ vars.PPVPN_BOOTSTRAP_PUBKEY_PRIMARY }}
+      PPVPN_BOOTSTRAP_PUBKEY_NEXT: ${{ vars.PPVPN_BOOTSTRAP_PUBKEY_NEXT }}
+      PPVPN_BOOTSTRAP_MIN_REVISION: ${{ vars.PPVPN_BOOTSTRAP_MIN_REVISION }}
       PPVPN_BUILD_NUMBER: ${{ github.run_number }}
       FLUTTER_TARGET: ios
       IOS_SDK: device

@@ -68,9 +68,8 @@ impl Client {
     }
 
     fn reachability_targets(&self) -> Vec<Target> {
-        let mut targets: Vec<Target> = reachability::api_target(&self.config.api_base)
-            .into_iter()
-            .collect();
+        let active_base = self.active_api_base();
+        let mut targets: Vec<Target> = reachability::api_target(&active_base).into_iter().collect();
         if let Some(profile) = self.profile_raw() {
             targets.extend(reachability::profile_targets(&profile));
         }

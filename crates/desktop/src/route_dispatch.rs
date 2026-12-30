@@ -372,18 +372,16 @@ impl Client {
         let Some(team_id) = self.current_team_id() else {
             return false;
         };
+        let active_api_base = self.active_api_base();
         let cached = {
             let mut ctrl = self.route_dispatch_ctrl();
             let reuse = ctrl
                 .cached
                 .as_ref()
-                .is_some_and(|c| c.api_base == self.config.api_base && c.team_id == team_id);
+                .is_some_and(|c| c.api_base == active_api_base && c.team_id == team_id);
             if !reuse {
-                ctrl.cached = route_dispatch_cache::load(
-                    &self.config.data_dir,
-                    &self.config.api_base,
-                    &team_id,
-                );
+                ctrl.cached =
+                    route_dispatch_cache::load(&self.config.data_dir, &active_api_base, &team_id);
             }
             ctrl.cached.clone()
         };
@@ -496,6 +494,7 @@ impl Client {
             return None;
         }
         let team_id = self.current_team_id()?;
+        let active_api_base = self.active_api_base();
         {
             let mut ctrl = self.route_dispatch_ctrl();
             let now = Instant::now();
@@ -516,7 +515,7 @@ impl Client {
             let remaining = ctrl
                 .cached
                 .as_ref()
-                .filter(|c| c.api_base == self.config.api_base && c.team_id == team_id)
+                .filter(|c| c.api_base == active_api_base && c.team_id == team_id)
                 .and_then(|c| c.remaining_ttl(SystemTime::now()));
             if !effective_force {
                 if let Some(rem) = remaining {
@@ -544,17 +543,14 @@ impl Client {
                     .clamp(MIN_DISPATCH_TTL, MAX_DISPATCH_TTL);
                 route_dispatch_cache::save(
                     &self.config.data_dir,
-                    &self.config.api_base,
+                    &active_api_base,
                     &team_id,
                     &dispatch,
                     now,
                 );
                 self.bootstrap_relay.invalidate();
-                let cached = route_dispatch_cache::load(
-                    &self.config.data_dir,
-                    &self.config.api_base,
-                    &team_id,
-                );
+                let cached =
+                    route_dispatch_cache::load(&self.config.data_dir, &active_api_base, &team_id);
                 {
                     let mut ctrl = self.route_dispatch_ctrl();
                     ctrl.dispatch_denied_until = None;
@@ -685,6 +681,7 @@ impl Client {
         let Some(team_id) = self.current_team_id() else {
             return;
         };
+        let active_api_base = self.active_api_base();
         let (in_backoff, report_token) = {
             let mut ctrl = self.route_dispatch_ctrl();
             let now = Instant::now();
@@ -696,7 +693,7 @@ impl Client {
             let token = ctrl
                 .cached
                 .as_ref()
-                .filter(|c| c.api_base == self.config.api_base && c.team_id == team_id)
+                .filter(|c| c.api_base == active_api_base && c.team_id == team_id)
                 .and_then(|c| c.dispatch.report_token.as_deref())
                 .map(str::trim)
                 .filter(|tok| !tok.is_empty())
@@ -761,7 +758,7 @@ impl Client {
                     let cached_carrier = ctrl
                         .cached
                         .as_ref()
-                        .filter(|c| c.api_base == self.config.api_base && c.team_id == team_id)
+                        .filter(|c| c.api_base == active_api_base && c.team_id == team_id)
                         .map(|c| c.dispatch.carrier.as_str());
                     let carrier_changed =
                         observed_carrier_changed(resp.observed_carrier.as_deref(), cached_carrier);

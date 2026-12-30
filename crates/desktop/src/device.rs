@@ -701,7 +701,7 @@ impl Client {
             return;
         }
         let file = AgentFile {
-            api_base: self.config.api_base.clone(),
+            api_base: self.active_api_base(),
             device_id: registration.id,
             push_token: registration.push_token,
             installation_id: installation,

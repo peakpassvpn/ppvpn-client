@@ -245,11 +245,25 @@ impl OriginPolicy {
     }
 }
 
+enum OriginPolicySource {
+    Static(OriginPolicy),
+    Live { api: Arc<Api>, config: AuthConfig },
+}
+
+impl OriginPolicySource {
+    fn current(&self) -> OriginPolicy {
+        match self {
+            Self::Static(policy) => policy.clone(),
+            Self::Live { api, config } => OriginPolicy::from_config(&api.base(), config),
+        }
+    }
+}
+
 /// Write-through cache over the credential store. The blob is read once per
 /// process, so the OS prompts at most once.
 pub struct Credentials {
     platform: Arc<dyn CredentialStore>,
-    policy: OriginPolicy,
+    policy: OriginPolicySource,
     cache: Mutex<Option<CredentialBlob>>,
 }
 
@@ -261,7 +275,19 @@ impl Credentials {
     fn with_policy(platform: Arc<dyn CredentialStore>, policy: OriginPolicy) -> Self {
         Self {
             platform,
-            policy,
+            policy: OriginPolicySource::Static(policy),
+            cache: Mutex::new(None),
+        }
+    }
+
+    fn with_live_api(
+        platform: Arc<dyn CredentialStore>,
+        api: Arc<Api>,
+        config: AuthConfig,
+    ) -> Self {
+        Self {
+            platform,
+            policy: OriginPolicySource::Live { api, config },
             cache: Mutex::new(None),
         }
     }
@@ -329,7 +355,7 @@ impl Credentials {
     }
 
     pub fn get(&self, slot: Slot) -> Result<Option<String>, AuthError> {
-        let policy = &self.policy;
+        let policy = self.policy.current();
         self.with(|blob, _| {
             if !blob.is_empty() && !policy.accepts(blob) {
                 tracing::warn!(
@@ -345,7 +371,7 @@ impl Credentials {
         if value.len() > MAX_REFRESH_TOKEN_LEN {
             return Err(AuthError::Untrusted("credential exceeds the storable size"));
         }
-        let policy = &self.policy;
+        let policy = self.policy.current();
         self.with(|blob, platform| {
             let mut next = if policy.accepts(blob) {
                 blob.clone()
@@ -363,7 +389,7 @@ impl Credentials {
     }
 
     pub fn delete(&self, slot: Slot) -> Result<(), AuthError> {
-        let policy = &self.policy;
+        let policy = self.policy.current();
         self.with(|blob, platform| {
             if !policy.accepts(blob) || blob.slot(slot).is_none() {
                 return Ok(());
@@ -580,14 +606,21 @@ impl PendingLogout {
 
 impl Auth {
     pub fn new(api: Arc<Api>, store: Arc<dyn CredentialStore>, config: AuthConfig) -> Self {
-        let policy = OriginPolicy::from_config(api.base(), &config);
+        let credentials = Credentials::with_live_api(store, api.clone(), config.clone());
         Self {
             api,
             config,
-            credentials: Credentials::with_policy(store, policy),
+            credentials,
             flow: Mutex::new(FlowState::default()),
             credential_lock: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// True when the stored credential blob has a usable slot accepted for the
+    /// currently active `api.base()`.
+    pub fn has_credential_for_current_origin(&self) -> Result<bool, AuthError> {
+        Ok(self.credentials.get(Slot::Active)?.is_some()
+            || self.credentials.get(Slot::PendingActivation)?.is_some())
     }
 
     pub fn api(&self) -> &Api {
@@ -675,12 +708,13 @@ impl Auth {
         {
             return Err(AuthError::Untrusted("invalid device transaction"));
         }
+        let active_base = self.api.base();
         let verification_url = validate_device_verification_urls(
             &self.config,
             &created.verification_uri,
             &created.verification_uri_complete,
             &created.user_code,
-            self.api.base(),
+            &active_base,
             self.api.trusts_local_backend(),
         )?;
         let now = Instant::now();

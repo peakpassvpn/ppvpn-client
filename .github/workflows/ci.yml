@@ -797,6 +797,9 @@ jobs:
       # fork pull_request runs do not receive repository vars, so fall back
       # to the RFC 6761 reserved test origin (`release.yml` stays strict).
       PPVPN_API_BASE_DEFAULT: ${{ matrix.os != 'ubuntu-latest' && (vars.PPVPN_API_BASE || 'https://api.example.test') || '' }}
+      PPVPN_BOOTSTRAP_PUBKEY_PRIMARY: ${{ vars.PPVPN_BOOTSTRAP_PUBKEY_PRIMARY }}
+      PPVPN_BOOTSTRAP_PUBKEY_NEXT: ${{ vars.PPVPN_BOOTSTRAP_PUBKEY_NEXT }}
+      PPVPN_BOOTSTRAP_MIN_REVISION: ${{ vars.PPVPN_BOOTSTRAP_MIN_REVISION }}
     defaults:
       run:
         shell: bash
@@ -1051,6 +1054,9 @@ jobs:
       # The backend the app is built for (#517); fork pull_request runs fall
       # back to the RFC 6761 test origin while release.yml stays strict.
       PPVPN_API_BASE_DEFAULT: ${{ vars.PPVPN_API_BASE || 'https://api.example.test' }}
+      PPVPN_BOOTSTRAP_PUBKEY_PRIMARY: ${{ vars.PPVPN_BOOTSTRAP_PUBKEY_PRIMARY }}
+      PPVPN_BOOTSTRAP_PUBKEY_NEXT: ${{ vars.PPVPN_BOOTSTRAP_PUBKEY_NEXT }}
+      PPVPN_BOOTSTRAP_MIN_REVISION: ${{ vars.PPVPN_BOOTSTRAP_MIN_REVISION }}
     defaults:
       run:
         shell: bash
@@ -1209,6 +1215,9 @@ jobs:
       # The backend the app is built for (#517); fork pull_request runs fall
       # back to the RFC 6761 test origin while release.yml stays strict.
       PPVPN_API_BASE_DEFAULT: ${{ vars.PPVPN_API_BASE || 'https://api.example.test' }}
+      PPVPN_BOOTSTRAP_PUBKEY_PRIMARY: ${{ vars.PPVPN_BOOTSTRAP_PUBKEY_PRIMARY }}
+      PPVPN_BOOTSTRAP_PUBKEY_NEXT: ${{ vars.PPVPN_BOOTSTRAP_PUBKEY_NEXT }}
+      PPVPN_BOOTSTRAP_MIN_REVISION: ${{ vars.PPVPN_BOOTSTRAP_MIN_REVISION }}
     defaults:
       run:
         shell: bash

@@ -17,6 +17,7 @@ import 'package:flutter_svg/flutter_svg.dart';
 import '../app_state.dart';
 import '../links.dart';
 import '../pages/sign_in.dart' show SignInError, signInError;
+import '../pages/bootstrap_code.dart';
 import '../pages/diagnostics.dart';
 import '../pages/settings.dart' show PhoneVersionSettings;
 import '../src/rust/api.dart' as rust;
@@ -350,7 +351,16 @@ class _Panel extends StatelessWidget {
             onPress: app.signIn,
           ),
           const SizedBox(height: 8),
-          const Center(child: DiagnosticsButton()),
+          Wrap(
+            alignment: WrapAlignment.center,
+            spacing: 8,
+            runSpacing: 4,
+            children: [
+              const DiagnosticsButton(),
+              if (error == SignInError.network)
+                const BootstrapCodeButton(key: ValueKey('phone-signin-bootstrap-btn')),
+            ],
+          ),
         ],
       );
     }
