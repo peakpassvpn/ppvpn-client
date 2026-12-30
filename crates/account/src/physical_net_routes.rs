@@ -180,30 +180,28 @@ pub(super) fn detect_snapshot() -> PhysicalNetSnapshot {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn linux_up_interfaces() -> Vec<String> {
-    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
-    // SAFETY: `getifaddrs` populates `head`, freed below.
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return Vec::new();
-    }
     let mut out = Vec::new();
-    let mut cur = head;
-    while !cur.is_null() {
-        // SAFETY: valid entry owned by `head`.
-        let ifa = unsafe { &*cur };
-        cur = ifa.ifa_next;
-        if ifa.ifa_flags & libc::IFF_UP as u32 == 0 {
-            continue;
+    if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
+        for entry in entries.flatten() {
+            let Ok(flags_text) = std::fs::read_to_string(entry.path().join("flags")) else {
+                continue;
+            };
+            let hex = flags_text.trim().trim_start_matches("0x");
+            if u32::from_str_radix(hex, 16).is_ok_and(|f| f & (libc::IFF_UP as u32) != 0) {
+                if let Some(name) = entry.file_name().to_str() {
+                    out.push(name.to_owned());
+                }
+            }
         }
-        // SAFETY: `ifa_name` is NUL-terminated.
-        let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }
-            .to_string_lossy()
-            .into_owned();
-        if !out.contains(&name) {
-            out.push(name);
+        return out;
+    }
+    if let Ok(ifaces) = getifaddrs::getifaddrs() {
+        for iface in ifaces {
+            if iface.flags.contains(getifaddrs::InterfaceFlags::UP) && !out.contains(&iface.name) {
+                out.push(iface.name);
+            }
         }
     }
-    // SAFETY: frees the list returned by `getifaddrs`.
-    unsafe { libc::freeifaddrs(head) };
     out
 }
 
