@@ -14,6 +14,7 @@ pub(crate) const CLIENT_SETTINGS_FILE: &str = "client-settings.json";
 pub(crate) const BOOTSTRAP_OVERRIDE_FILE: &str =
     ppvpn_account::bootstrap_code::BOOTSTRAP_OVERRIDE_FILE;
 /// Enhanced-mode connection state.
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
 pub(crate) const ENHANCED_STATE_FILE: &str = "enhanced-connection.json";
 /// Cached route dispatch plan per `(api_base, team_id)` ([`crate::route_dispatch_cache`]).
 pub(crate) const ENTRY_ROUTE_CACHE_FILE: &str = "entry-route-cache.json";

@@ -221,7 +221,9 @@ then selects both the native flavor and Dart's `PPVPN_ANDROID_CHANNEL`:
 
 `ANDROID_DISTRIBUTION` can explicitly be `play` or `apk`; AAB builds require
 `play`. Both use application ID `com.peakpassvpn.ppvpn`, minimum API 26 and
-arm64-v8a/x86_64. `PPVPN_BUILD_NUMBER` is the versionCode, with local zero
+`ANDROID_ABIS` (`arm64-v8a,x86_64` by default for CI emulators and Play App
+Bundles; `release.yml`'s `android-apk` website release sets `ANDROID_ABIS=arm64-v8a`).
+`PPVPN_BUILD_NUMBER` is the versionCode, with local zero
 mapped to 1. `scripts/android-distribution.py` generates the flavors and
 embeds `<PPVPN_UPDATE_SITE>/android/<PPVPN_RELEASE_CHANNEL>/latest.json`
 only in `apk`; without both values its updater is unavailable.

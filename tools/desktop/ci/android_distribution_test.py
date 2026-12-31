@@ -87,15 +87,18 @@ flutter() {
             flutter.chmod(0o755)
             log = root / "flutter-call.json"
             env = {**os.environ, "PATH": f"{bins}:{os.environ['PATH']}", "FLUTTER_CALL": str(log)}
-            for key in ("ANDROID_FORMAT", "ANDROID_DISTRIBUTION"):
+            for key in ("ANDROID_FORMAT", "ANDROID_DISTRIBUTION", "ANDROID_ABIS"):
                 env.pop(key, None)
-            cases = [({}, "apk", "apk"), ({"ANDROID_FORMAT": "aab"}, "appbundle", "play"),
-                     ({"ANDROID_DISTRIBUTION": "play"}, "apk", "play"),
-                     ({"ANDROID_DISTRIBUTION": "apk"}, "apk", "apk"),
-                     ({"ANDROID_FORMAT": "aab", "ANDROID_DISTRIBUTION": "apk"}, None, None),
-                     ({"ANDROID_FORMAT": "other"}, None, None),
-                     ({"ANDROID_DISTRIBUTION": "other"}, None, None)]
-            for options, target, flavor in cases:
+            cases = [({}, "apk", "apk", "android-arm64,android-x64"),
+                     ({"ANDROID_ABIS": "arm64-v8a"}, "apk", "apk", "android-arm64"),
+                     ({"ANDROID_FORMAT": "aab"}, "appbundle", "play", "android-arm64,android-x64"),
+                     ({"ANDROID_DISTRIBUTION": "play"}, "apk", "play", "android-arm64,android-x64"),
+                     ({"ANDROID_DISTRIBUTION": "apk"}, "apk", "apk", "android-arm64,android-x64"),
+                     ({"ANDROID_FORMAT": "aab", "ANDROID_DISTRIBUTION": "apk"}, None, None, None),
+                     ({"ANDROID_FORMAT": "other"}, None, None, None),
+                     ({"ANDROID_DISTRIBUTION": "other"}, None, None, None),
+                     ({"ANDROID_ABIS": "armeabi-v7a"}, None, None, None)]
+            for options, target, flavor, platforms in cases:
                 with self.subTest(options=options):
                     log.unlink(missing_ok=True)
                     expected = (f"build/app/outputs/bundle/{flavor}Release/app-{flavor}-release.aab"
@@ -116,8 +119,10 @@ flutter() {
                         self.assertEqual(result.stdout.strip(), expected)
                         args = json.loads(log.read_text())
                         self.assertEqual(args[:2], ["build", target])
+                        self.assertEqual(args[args.index("--target-platform") + 1], platforms)
                         self.assertEqual(args[args.index("--flavor") + 1], flavor)
                         self.assertIn(f"--dart-define=PPVPN_ANDROID_CHANNEL={flavor}", args)
+                        self.assertIn("--split-debug-info=build/debug-info/android", args)
                         self.assertEqual(args[args.index("--build-number") + 1], "1")
             smoke = (ROOT / "apps/flutter/e2e/android_smoke.sh").read_text()
             start = smoke.index("leg() {")

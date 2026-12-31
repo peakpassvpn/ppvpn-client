@@ -24,6 +24,9 @@
 #   ANDROID_FORMAT       android: apk (the default; arm64 and x86_64, for a
 #                        phone or the emulator) or aab (the App Bundle for
 #                        Google Play: release.yml)
+#   ANDROID_ABIS         android: comma-separated ABIs to build and package,
+#                        arm64-v8a and/or x86_64 (default: arm64-v8a,x86_64;
+#                        release.yml's website APK sets arm64-v8a)
 #   ANDROID_DISTRIBUTION  play | apk (default: play for aab, apk for apk).
 #                        Both keep the same application ID. Only apk contains
 #                        the website updater and install permission.
@@ -348,19 +351,40 @@ fi
 
 target_dir=$("$root/tools/desktop/cargo-target-dir.sh")
 if [ "$os" = android ]; then
-  # The bridge for the APK's two ABIs (arm64 phones, x86_64 emulators),
+  # The bridge for the selected Android ABIs (arm64 phones, x86_64 emulators),
   # linked by the NDK's clang for API 26, in jniLibs.
   ndk=${ANDROID_NDK_HOME:?ANDROID_NDK_HOME must name the Android NDK}
   bin=$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin
-  for pair in arm64-v8a:aarch64-linux-android x86_64:x86_64-linux-android; do
+  IFS=',' read -r -a android_abis <<<"${ANDROID_ABIS:-arm64-v8a,x86_64}"
+  [ "${#android_abis[@]}" -gt 0 ] || { echo "ANDROID_ABIS must not be empty" >&2; exit 1; }
+  pairs=()
+  for abi in "${android_abis[@]}"; do
+    case $abi in
+      arm64-v8a) pairs+=("arm64-v8a:aarch64-linux-android") ;;
+      x86_64) pairs+=("x86_64:x86_64-linux-android") ;;
+      *) echo "unsupported Android ABI in ANDROID_ABIS: '$abi'" >&2; exit 1 ;;
+    esac
+  done
+  for stale in arm64-v8a x86_64; do
+    keep_abi=0
+    for abi in "${android_abis[@]}"; do [ "$abi" = "$stale" ] && keep_abi=1; done
+    if [ "$keep_abi" -eq 0 ] && [ -d "android/app/src/main/jniLibs/$stale" ]; then
+      if [[ -n ${PPVPN_TUNNEL_ANDROID:-} && $PPVPN_TUNNEL_ANDROID/$stale -ef android/app/src/main/jniLibs/$stale ]]; then
+        echo "prebuilt host and generated jniLibs must be separate ($stale)" >&2
+        exit 1
+      fi
+      rm -rf "android/app/src/main/jniLibs/$stale"
+    fi
+  done
+  for pair in "${pairs[@]}"; do
     abi=${pair%%:*}
     triple=${pair#*:}
     upper=$(echo "$triple" | tr 'a-z-' 'A-Z_')
     (cd "$root" && env "CARGO_TARGET_${upper}_LINKER=$bin/${triple}26-clang" \
       "CC_${triple//-/_}=$bin/${triple}26-clang" "AR_${triple//-/_}=$bin/llvm-ar" \
       "BINDGEN_EXTRA_CLANG_ARGS_${triple//-/_}=--target=${triple}26" \
-      cargo build --release --locked -p ppvpn-flutter --target "$triple")
-    so=$target_dir/$triple/release/libppvpn_flutter.so
+      cargo build --profile mobile --locked -p ppvpn-flutter --target "$triple")
+    so=$target_dir/$triple/mobile/libppvpn_flutter.so
     mkdir -p "android/app/src/main/jniLibs/$abi"
     jni=android/app/src/main/jniLibs/$abi
     if [[ -n ${PPVPN_TUNNEL_ANDROID:-} && $PPVPN_TUNNEL_ANDROID/$abi -ef $jni ]]; then
@@ -370,7 +394,7 @@ if [ "$os" = android ]; then
     # Older builds staged every *.so from the prebuilt host. Gradle also
     # packages those leftovers, so rebuild the generated ABI's library set.
     rm -f "$jni"/*.so
-    cp "$so" "$jni/"
+    "$bin/llvm-strip" --strip-unneeded -o "$jni/libppvpn_flutter.so" "$so"
     dynamic=$("$bin/llvm-readelf" -d "$so")
     if [[ $dynamic == *libc++_shared.so* ]]; then
       cp "$ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/$triple/libc++_shared.so" "$jni/"
@@ -382,9 +406,9 @@ if [ "$os" = android ]; then
   tunnel=${PPVPN_TUNNEL_ANDROID:-}
   if [ -z "$tunnel" ]; then
     tunnel=$app/build/tunnel-android
-    "$root/crates/tunnel-host/scripts/build-android.sh" "$tunnel" arm64-v8a x86_64
+    "$root/crates/tunnel-host/scripts/build-android.sh" "$tunnel" "${android_abis[@]}"
   fi
-  for abi in arm64-v8a x86_64; do
+  for abi in "${android_abis[@]}"; do
     test -f "$tunnel/$abi/libppvpn_tunnel.so" || { echo "no $tunnel/$abi/libppvpn_tunnel.so" >&2; exit 1; }
     # A prebuilt host directory can contain unrelated or obsolete libraries.
     jni=android/app/src/main/jniLibs/$abi
@@ -407,7 +431,7 @@ elif [ "$os" = ios ]; then
   esac
   touch rust/src/lib.rs
   mkdir -p build
-  if ! (cd "$root" && IPHONEOS_DEPLOYMENT_TARGET=15.0 cargo rustc --color never --release --locked -p ppvpn-flutter --lib \
+  if ! (cd "$root" && IPHONEOS_DEPLOYMENT_TARGET=15.0 cargo rustc --color never --profile mobile --locked -p ppvpn-flutter --lib \
       --target "$triple" --crate-type staticlib -- --print native-static-libs) 2>build/ios-rustc.log; then
     cat build/ios-rustc.log >&2
     exit 1
@@ -416,7 +440,7 @@ elif [ "$os" = ios ]; then
   [ -n "$native" ] || { cat build/ios-rustc.log >&2; echo "rustc printed no native-static-libs" >&2; exit 1; }
   echo "native-static-libs: $native"
   mkdir -p ios/rust
-  cp "$target_dir/$triple/release/libppvpn_flutter.a" ios/rust/
+  cp "$target_dir/$triple/mobile/libppvpn_flutter.a" ios/rust/
   python3 scripts/check-ios-staticlib.py ios/rust/libppvpn_flutter.a runner/ios/Runner/Bridge.exports
   NATIVE="$native" python3 - <<'PY'
 import json, os
@@ -505,10 +529,10 @@ elif [ "$os" = macos ] && [ -n "${MACOS_ARCHS:-}" ]; then
       x86_64) triple=x86_64-apple-darwin ;;
       *) echo "unsupported arch in MACOS_ARCHS: $arch" >&2; exit 1 ;;
     esac
-    (cd "$root" && cargo build --release --locked -p ppvpn-flutter --target "$triple")
-    slices+=("$target_dir/$triple/release/libppvpn_flutter.dylib")
+    (cd "$root" && cargo build --profile mobile --locked -p ppvpn-flutter --target "$triple")
+    slices+=("$target_dir/$triple/mobile/libppvpn_flutter.dylib")
   done
-  lib="$target_dir/universal-apple-darwin/release"
+  lib="$target_dir/universal-apple-darwin/mobile"
   mkdir -p "$lib"
   if [ ${#slices[@]} = 1 ]; then
     cp "${slices[0]}" "$lib/libppvpn_flutter.dylib"
@@ -522,7 +546,7 @@ else
   # building for the host. Use this invocation's artifact, never a guess.
   lib=$(
     cd "$root"
-    cargo build --release --locked --message-format=json-render-diagnostics \
+    cargo build --profile mobile --locked --message-format=json-render-diagnostics \
       -p ppvpn-flutter | "$python" -c '
 import json, sys
 from pathlib import Path
@@ -546,11 +570,23 @@ if [ "$os" = android ]; then
   if [ "${ANDROID_FORMAT:-apk}" = aab ] && [ "$distribution" != play ]; then
     echo "App Bundles for Play must use ANDROID_DISTRIBUTION=play" >&2; exit 1
   fi
-  android_args=(--flavor "$distribution" --dart-define="PPVPN_ANDROID_CHANNEL=$distribution")
+  IFS=',' read -r -a android_abis <<<"${ANDROID_ABIS:-arm64-v8a,x86_64}"
+  [ "${#android_abis[@]}" -gt 0 ] || { echo "ANDROID_ABIS must not be empty" >&2; exit 1; }
+  target_platforms=()
+  for abi in "${android_abis[@]}"; do
+    case $abi in
+      arm64-v8a) target_platforms+=(android-arm64) ;;
+      x86_64) target_platforms+=(android-x64) ;;
+      *) echo "unsupported Android ABI in ANDROID_ABIS: '$abi'" >&2; exit 1 ;;
+    esac
+  done
+  target_platform_arg=$(IFS=','; echo "${target_platforms[*]}")
+  android_args=(--flavor "$distribution" --dart-define="PPVPN_ANDROID_CHANNEL=$distribution"
+    --split-debug-info="build/debug-info/$os")
   case ${ANDROID_FORMAT:-apk} in
-    apk) flutter build apk --release --target-platform android-arm64,android-x64 \
+    apk) flutter build apk --release --target-platform "$target_platform_arg" \
       "${android_args[@]}" --build-name "$version" --build-number "$version_code" ;;
-    aab) flutter build appbundle --release --target-platform android-arm64,android-x64 \
+    aab) flutter build appbundle --release --target-platform "$target_platform_arg" \
       "${android_args[@]}" --build-name "$version" --build-number "$version_code" ;;
     *) echo "ANDROID_FORMAT must be apk or aab, got '$ANDROID_FORMAT'" >&2; exit 1 ;;
   esac
@@ -563,12 +599,16 @@ elif [ "$os" = ios ]; then
     # Do not let an earlier export satisfy this build's checks.
     rm -f build/ios/ipa/*.ipa
     flutter build ipa --release --export-options-plist="$IOS_EXPORT_OPTIONS" \
+      --split-debug-info="build/debug-info/$os" \
       --build-name "$version" --build-number "$build"
   else
-    flutter build ios --release --no-codesign --build-name "$version" --build-number "$build"
+    flutter build ios --release --no-codesign \
+      --split-debug-info="build/debug-info/$os" \
+      --build-name "$version" --build-number "$build"
   fi
 else
-  flutter build "$os" --release --build-name "$version" --build-number "$build"
+  flutter build "$os" --release --split-debug-info="build/debug-info/$os" \
+    --build-name "$version" --build-number "$build"
 fi
 
 case $os in
@@ -583,12 +623,20 @@ case $os in
       inner='' dexes='classes*.dex'
     fi
     test -f "$bundle"
-    # Both libraries for both ABIs, in the package.
+    # Both libraries for both ABIs (or the selected ANDROID_ABIS), in the package.
     listing=$(unzip -l "$bundle")
-    for abi in arm64-v8a x86_64; do
+    IFS=',' read -r -a android_abis <<<"${ANDROID_ABIS:-arm64-v8a,x86_64}"
+    for abi in "${android_abis[@]}"; do
       for so in libppvpn_flutter.so libppvpn_tunnel.so; do
         grep -qF "${inner}lib/$abi/$so" <<<"$listing" || { echo "$bundle lacks ${inner}lib/$abi/$so" >&2; exit 1; }
       done
+    done
+    for candidate in arm64-v8a x86_64; do
+      keep_abi=0
+      for abi in "${android_abis[@]}"; do [ "$abi" = "$candidate" ] && keep_abi=1; done
+      if [ "$keep_abi" -eq 0 ] && grep -qF "${inner}lib/$candidate/" <<<"$listing"; then
+        echo "$bundle unexpectedly contains excluded ABI $candidate" >&2; exit 1
+      fi
     done
     # AABs use JAR signatures; APKs on minSdk26 can be v2/v3-only.
     if [ -n "${ANDROID_KEYSTORE_FILE:-}" ]; then
@@ -670,6 +718,7 @@ case $os in
       [ "$got" = "${kv#*=}" ] || { echo "${kv%%=*} is '$got', not '${kv#*=}'" >&2; exit 1; }
     done
     cp "$lib/libppvpn_flutter.dylib" "$bundle/Contents/Frameworks/"
+    strip -x "$bundle/Contents/Frameworks/libppvpn_flutter.dylib"
     codesign --force --deep --sign - "$bundle" ;;
 esac
 echo "bundle=$app/$bundle" >> "${GITHUB_OUTPUT:-/dev/stdout}"

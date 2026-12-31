@@ -21,8 +21,8 @@ class MacOSDeployment(unittest.TestCase):
             stub.write_text(
                 '#!/bin/bash\n'
                 'printf "%s %s\\n" "${!#}" "${MACOSX_DEPLOYMENT_TARGET:-unset}"\n'
-                'mkdir -p "$target_dir/${!#}/release"\n'
-                'touch "$target_dir/${!#}/release/libppvpn_flutter.dylib"\n'
+                'mkdir -p "$target_dir/${!#}/mobile"\n'
+                'touch "$target_dir/${!#}/mobile/libppvpn_flutter.dylib"\n'
             )
             stub.chmod(0o755)
             for arch, triple, inherited in (

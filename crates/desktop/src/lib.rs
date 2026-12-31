@@ -26,19 +26,26 @@ mod auto_route_gate;
 mod auto_route_profile;
 mod bootstrap;
 mod bootstrap_relay;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod compat;
 mod connection;
 mod core_ipc;
 mod cores;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod detect;
 mod device;
 mod engine;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod enhanced;
 mod errors;
 mod ingress;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod killswitch;
 mod logging;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+mod mobile_stubs;
 mod monitor;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod net_observer;
 mod notifications;
 mod push_shown;
@@ -47,8 +54,10 @@ mod route_dispatch;
 mod route_dispatch_cache;
 mod routing;
 mod saved_profile;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod service;
 mod session;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub mod silent_update;
 
 /// The log file's subscriber before a [`Client`] exists (the app's install
@@ -58,7 +67,10 @@ pub fn install_logging(log_dir: &str, app_version: &str) {
 }
 mod standard;
 mod storage;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod sysproxy;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub(crate) use mobile_stubs::{compat, detect, enhanced, killswitch, service, sysproxy};
 #[cfg(test)]
 mod test_backend;
 #[cfg(test)]
@@ -691,12 +703,8 @@ impl Client {
             launcher,
             sysproxy::platform_writer(),
         );
-        if !cores::PHONE {
-            net_observer::spawn_desktop_wake_observer(
-                Arc::downgrade(&client),
-                client.runtime.handle(),
-            );
-        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        net_observer::spawn_desktop_wake_observer(Arc::downgrade(&client), client.runtime.handle());
         client
     }
 

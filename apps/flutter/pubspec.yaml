@@ -57,3 +57,23 @@ flutter:
           weight: 500
         - asset: assets/fonts/JetBrainsMono-SemiBold.ttf
           weight: 600
+
+# Tray support is desktop-only: skip compiling and bundling cnativeapi on
+# Android and iOS, and keep only the tray/menu/application modules on desktop
+# while excluding spurious screen-capture stems from image/window's closure.
+hooks:
+  user_defines:
+    cnativeapi:
+      skip_platforms:
+        - android
+        - ios
+      include_modules:
+        - application
+        - canvas_view
+        - tray_manager
+      exclude_modules:
+        - capture_source
+        - screen_capture
+        - screen_capture_common
+        - screen_capturer
+        - screen_recorder

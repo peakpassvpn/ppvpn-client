@@ -142,6 +142,7 @@ pub(crate) struct CoreStatus {
     pub selected_endpoint_label: Option<String>,
     pub previous_endpoint_key: Option<String>,
     /// The unauthenticated loopback endpoint for the OS system proxy.
+    #[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
     pub system_proxy: Option<SystemProxyStatus>,
     /// `rule_sets` (core 0.5.0+), in profile order; empty when the profile
     /// declares none or the core does not report them.
@@ -156,6 +157,7 @@ pub(crate) struct CoreStatus {
     /// restored. Either way traffic may bypass the TUN. `ok`, `unguarded`
     /// (the guard did not start; nothing to gain from a restart) and absent
     /// are all false.
+    #[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
     pub tun_routing_broken: bool,
     /// `replaced_routes` (macOS TUN): another VPN's routes the TUN replaced
     /// for now; they are put back when the TUN stops. Empty when none.
@@ -293,6 +295,7 @@ fn url_authority(raw: &str) -> Option<String> {
 }
 
 /// `SystemProxyStatus` of `set-system-proxy` / `get-status`.
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SystemProxyStatus {
     /// `false` on a core without the capability (the TUN core).
@@ -303,6 +306,7 @@ pub(crate) struct SystemProxyStatus {
     pub port: Option<u16>,
 }
 
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
 impl SystemProxyStatus {
     fn parse(value: &Value) -> Self {
         let flag = |key: &str| value.get(key).and_then(Value::as_bool).unwrap_or(false);
@@ -334,6 +338,7 @@ impl SystemProxyStatus {
 }
 
 /// Turns the core's loopback system-proxy endpoint on or off (idempotent).
+#[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
 pub(crate) async fn set_system_proxy(
     core: &dyn CoreTransport,
     enabled: bool,
@@ -379,6 +384,7 @@ pub(crate) fn parse_status(data: &Value) -> CoreStatus {
         selected_endpoint_key: status
             .get("selected_ingress")
             .and_then(|ingress| opt_string(ingress, "endpoint_key")),
+        #[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
         system_proxy: status.get("system_proxy").map(SystemProxyStatus::parse),
         selected_endpoint_label: status
             .get("selected_ingress")
@@ -397,6 +403,7 @@ pub(crate) fn parse_status(data: &Value) -> CoreStatus {
             .get("nodes")
             .and_then(Value::as_array)
             .map(|nodes| nodes.iter().filter_map(parse_node_ingresses).collect()),
+        #[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
         tun_routing_broken: opt_string(status, "tun_routing").as_deref() == Some("broken")
             || status
                 .get("reasons")
@@ -611,6 +618,7 @@ impl CoreTraffic {
     }
 
     /// Both directions together.
+    #[cfg(any(test, not(any(target_os = "android", target_os = "ios"))))]
     pub(crate) fn total(&self) -> u64 {
         self.upload_bytes.saturating_add(self.download_bytes)
     }
