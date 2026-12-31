@@ -62,8 +62,8 @@
 
 `apps/flutter/scripts/ci-build.sh` 用 `ANDROID_DISTRIBUTION=play|apk` 同时选择原生 flavor 和 Dart 的
 `PPVPN_ANDROID_CHANNEL`。`ANDROID_FORMAT=aab` 默认用 `play`，`apk` 默认用 `apk`；AAB 不接受 `apk` flavor。
-两个 flavor 保持同一个应用 ID `com.peakpassvpn.ppvpn`。Play 包不带官网更新安装器，商店上传仍由 `android`
-任务使用上传密钥完成（[移动端接入](mobile.md)）；官网 APK 由单独的 `android-apk` 任务构建。
+两个 flavor 保持同一个应用 ID `com.peakpassvpn.ppvpn`。Play 包（`aab`）包含 `arm64-v8a,x86_64` 并交由 Google Play 按设备下发，不带官网更新安装器，商店上传仍由 `android`
+任务使用上传密钥完成（[移动端接入](mobile.md)）；官网 APK 由单独的 `android-apk` 任务以 `ANDROID_ABIS=arm64-v8a` 构建单架构真机安装包（CI 模拟器测试保持默认双架构）。
 
 官网 APK 的签名证书必须与 Play App Signing 的**应用签名证书**及已有安装一致；Play **上传密钥**不能默认代替它。
 只有能提供匹配的 APK 签名密钥时才启用。以下设置与 Play 上传用的 `ANDROID_UPLOAD_*` secrets 分开：

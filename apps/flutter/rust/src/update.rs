@@ -106,6 +106,7 @@ pub(crate) fn version() -> &'static str {
 }
 
 /// `<version>.<build>`, as the native builds number theirs.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(crate) fn build_version() -> String {
     let build = baked(option_env!("PPVPN_BUILD_NUMBER")).unwrap_or("0");
     format!("{}.{build}", version())

@@ -282,6 +282,7 @@ impl Client {
             }
             std::mem::replace(&mut parts.enhanced, state.clone())
         };
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if preflight.is_none()
             && is_failure(&state)
             && (!is_failure(&previous) || previous.reason != state.reason)
@@ -381,6 +382,7 @@ impl Client {
 
     /// Names the app competing for the path, at the moment enhanced mode
     /// failed.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn spawn_competitor_detection(&self) {
         let weak = self.this.clone();
         self.runtime.spawn(async move {

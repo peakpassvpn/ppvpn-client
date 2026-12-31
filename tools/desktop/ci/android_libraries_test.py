@@ -63,7 +63,7 @@ done""")
         for triple in ABIS.values():
             for path, text in [
                 (self.tools / "sysroot/usr/lib" / triple / RUNTIME, version),
-                (self.root / "target" / triple / "release/libppvpn_flutter.so", bridge),
+                (self.root / "target" / triple / "mobile/libppvpn_flutter.so", bridge),
                 (self.root / "target" / triple / "mobile/libppvpn_tunnel.so", host),
             ]:
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -124,3 +124,12 @@ done""")
             self.assertEqual((self.jni / abi / RUNTIME).read_text(), "current")
             self.assertEqual((self.jni / abi / "libppvpn_flutter.so").read_text(), RUNTIME)
             self.assertEqual((self.host / abi / RUNTIME).read_text(), "leftover")
+
+    def test_single_abi_selection_removes_stale_other_abi_directory(self):
+        self.build("first", "", "")
+        self.assertTrue((self.jni / "x86_64/libppvpn_flutter.so").exists())
+        self.env["ANDROID_ABIS"] = "arm64-v8a"
+        self.build("second", RUNTIME, "")
+        self.assertFalse((self.jni / "x86_64").exists())
+        self.assertEqual({p.name for p in (self.jni / "arm64-v8a").glob("*.so")},
+                         {"libppvpn_flutter.so", "libppvpn_tunnel.so", RUNTIME})

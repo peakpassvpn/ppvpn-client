@@ -91,7 +91,7 @@ $code" "$@"
                               env={**self.env, "os": platform, "MACOS_ARCHS": "", **env}, capture_output=True)
 
     def test_macos_flutter_bridge(self):
-        self.outputs("aarch64-apple-darwin/release/libppvpn_flutter.dylib")
+        self.outputs("aarch64-apple-darwin/mobile/libppvpn_flutter.dylib")
         result = self.bridge("macos", MACOS_ARCHS="arm64")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, b"current")
@@ -99,11 +99,11 @@ $code" "$@"
     def test_host_bridge_follows_only_the_artifact_reported_by_cargo(self):
         for platform, name in (("windows", "ppvpn_flutter.dll"), ("macos", "libppvpn_flutter.dylib")):
             with self.subTest(platform=platform):
-                old = self.target / "release" / name
+                old = self.target / "mobile" / name
                 old.parent.mkdir(parents=True, exist_ok=True)
                 old.write_text("old")
-                self.outputs(f"native-triple/release/{name}")
-                current = self.target / "native-triple/release" / name
+                self.outputs(f"native-triple/mobile/{name}")
+                current = self.target / "native-triple/mobile" / name
                 artifact = json.dumps({"reason": "compiler-artifact", "target": {"name": "ppvpn_flutter"},
                                        "filenames": [str(current), str(current.with_suffix(".rlib"))]})
                 done = json.dumps({"reason": "build-finished", "success": True})

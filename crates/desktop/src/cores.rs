@@ -312,6 +312,7 @@ impl Client {
     /// Invoked when desktop wall-clock drift detects a system sleep/wake jump
     /// without a default-route change: grants `Enhanced` its post-wake settle
     /// window and triggers a fresh `route-dispatch` check.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub(crate) fn on_desktop_system_wake(&self) {
         self.bootstrap_relay.invalidate();
         self.auth.api().notify_network_changed();

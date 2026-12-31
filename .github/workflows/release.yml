@@ -954,15 +954,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
         with:
           toolchain: 1.98.1
-          targets: aarch64-linux-android,x86_64-linux-android
+          targets: aarch64-linux-android
       - uses: ./.github/actions/prebuilt-boringssl
         with:
-          targets: x86_64-unknown-linux-gnu aarch64-linux-android x86_64-linux-android
+          targets: x86_64-unknown-linux-gnu aarch64-linux-android
       - uses: ./.github/actions/flutter-toolchain
       - uses: ./.github/actions/cargo-home
       - name: No test-only features
         run: |
-          for target in aarch64-linux-android x86_64-linux-android; do
+          for target in aarch64-linux-android; do
             tools/release-features-check.sh --target "$target" -p ppvpn-flutter
             tools/release-features-check.sh --target "$target" -p ppvpn-tunnel-host
           done
@@ -992,6 +992,7 @@ jobs:
           FLUTTER_TARGET: android
           ANDROID_FORMAT: apk
           ANDROID_DISTRIBUTION: apk
+          ANDROID_ABIS: arm64-v8a
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_APK_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_APK_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_APK_KEY_PASSWORD }}

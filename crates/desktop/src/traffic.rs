@@ -8,10 +8,81 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use crate::core_ipc;
-use crate::enhanced::TrafficMeter;
+use crate::core_ipc::{self, CoreTraffic};
 use crate::session::ClientRef;
 use crate::{Client, TrafficSample, BLOCK_NOTICE_COOLDOWN};
+
+/// Turns cumulative counters into rates (bytes per second).
+#[derive(Debug, Default)]
+pub(crate) struct TrafficMeter {
+    last: Option<(CoreTraffic, Instant)>,
+    rate: (u64, u64),
+}
+
+impl TrafficMeter {
+    pub(crate) fn sample_core(&mut self, traffic: CoreTraffic, now: Instant) -> TrafficSample {
+        let rates = match self.last {
+            Some((last, at))
+                if traffic.upload_bytes >= last.upload_bytes
+                    && traffic.download_bytes >= last.download_bytes =>
+            {
+                if traffic.measured_at.is_some() && traffic.measured_at == last.measured_at {
+                    // Independent one-second timers can read the same cached
+                    // counters twice. Keep the rate without advancing the
+                    // baseline; a genuinely stalled source eventually reads 0.
+                    let rate = if now.duration_since(at) <= Duration::from_secs(3) {
+                        self.rate
+                    } else {
+                        (0, 0)
+                    };
+                    return TrafficSample {
+                        up_bps: rate.0,
+                        down_bps: rate.1,
+                        up_total: traffic.upload_bytes,
+                        down_total: traffic.download_bytes,
+                    };
+                }
+                let elapsed = match (traffic.measured_at, last.measured_at) {
+                    (Some(current), Some(previous)) => current.duration_since(previous).ok(),
+                    _ => now.checked_duration_since(at),
+                };
+                match elapsed.filter(|d| !d.is_zero()) {
+                    Some(elapsed) => {
+                        let seconds = elapsed.as_secs_f64();
+                        (
+                            ((traffic.upload_bytes - last.upload_bytes) as f64 / seconds).round()
+                                as u64,
+                            ((traffic.download_bytes - last.download_bytes) as f64 / seconds)
+                                .round() as u64,
+                        )
+                    }
+                    None => (0, 0),
+                }
+            }
+            _ => (0, 0),
+        };
+        self.last = Some((traffic, now));
+        self.rate = rates;
+        TrafficSample {
+            up_bps: rates.0,
+            down_bps: rates.1,
+            up_total: traffic.upload_bytes,
+            down_total: traffic.download_bytes,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sample(&mut self, up: u64, down: u64, now: Instant) -> TrafficSample {
+        self.sample_core(
+            CoreTraffic {
+                upload_bytes: up,
+                download_bytes: down,
+                measured_at: None,
+            },
+            now,
+        )
+    }
+}
 
 const TRAFFIC_INTERVAL: Duration = if cfg!(test) {
     Duration::from_millis(50)
