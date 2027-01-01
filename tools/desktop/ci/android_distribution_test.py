@@ -70,11 +70,37 @@ flutter() {
                     self.assertNotEqual(result.returncode, 0, result.stdout)
                     self.assertEqual(gradle.read_text(), source, "Refused configuration changed the runner")
             gradle.write_text(template)
+            base_gen_env = {k: v for k, v in os.environ.items() if k != "ANDROID_ABIS"}
+            for bad_abis in ("armeabi-v7a", "arm64-v8a,", ",x86_64", "arm64-v8a, x86_64"):
+                with self.subTest(bad_abis=bad_abis):
+                    gradle.write_text(template)
+                    result = subprocess.run([sys.executable, str(generator), str(gradle)],
+                                            env={**base_gen_env,
+                                                 "PPVPN_UPDATE_SITE": "https://updates.example.test",
+                                                 "PPVPN_RELEASE_CHANNEL": "stable",
+                                                 "ANDROID_ABIS": bad_abis},
+                                            text=True, capture_output=True)
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertEqual(gradle.read_text(), template, "Refused ANDROID_ABIS changed the runner")
+            gradle.write_text(template)
             result = subprocess.run([sys.executable, str(generator), str(gradle)],
-                                    env={**os.environ, "PPVPN_UPDATE_SITE": "https://updates.example.test:8443/prefix/",
+                                    env={**base_gen_env,
+                                         "PPVPN_UPDATE_SITE": "https://updates.example.test:8443/prefix/",
+                                         "PPVPN_RELEASE_CHANNEL": "stable",
+                                         "ANDROID_ABIS": "arm64-v8a"},
+                                    text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("abiFilters.clear()", gradle.read_text())
+            self.assertIn('abiFilters.addAll(listOf("arm64-v8a"))', gradle.read_text())
+            gradle.write_text(template)
+            result = subprocess.run([sys.executable, str(generator), str(gradle)],
+                                    env={**base_gen_env,
+                                         "PPVPN_UPDATE_SITE": "https://updates.example.test:8443/prefix/",
                                          "PPVPN_RELEASE_CHANNEL": "stable"},
                                     text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("abiFilters.clear()", gradle.read_text())
+            self.assertIn('abiFilters.addAll(listOf("arm64-v8a", "x86_64"))', gradle.read_text())
             fields = [line.split('PPVPN_UPDATE_FEED", ')[1].removesuffix(")")
                       for line in gradle.read_text().splitlines() if "PPVPN_UPDATE_FEED" in line]
             self.assertEqual([json.loads(json.loads(field)) for field in fields],

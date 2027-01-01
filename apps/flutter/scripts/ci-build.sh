@@ -631,7 +631,7 @@ case $os in
         grep -qF "${inner}lib/$abi/$so" <<<"$listing" || { echo "$bundle lacks ${inner}lib/$abi/$so" >&2; exit 1; }
       done
     done
-    for candidate in arm64-v8a x86_64; do
+    for candidate in arm64-v8a armeabi-v7a x86 x86_64; do
       keep_abi=0
       for abi in "${android_abis[@]}"; do [ "$abi" = "$candidate" ] && keep_abi=1; done
       if [ "$keep_abi" -eq 0 ] && grep -qF "${inner}lib/$candidate/" <<<"$listing"; then

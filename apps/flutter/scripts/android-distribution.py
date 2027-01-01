@@ -7,7 +7,20 @@ import sys
 from urllib.parse import urlsplit
 
 
-def configure(path, site, channel):
+SUPPORTED_ABIS = ("arm64-v8a", "x86_64")
+
+
+def parse_abis(raw):
+    spec = raw or "arm64-v8a,x86_64"
+    parts = spec.split(",")
+    for abi in parts:
+        if abi not in SUPPORTED_ABIS:
+            raise ValueError(f"unsupported Android ABI in ANDROID_ABIS: {abi!r}")
+    return tuple(dict.fromkeys(parts))
+
+
+def configure(path, site, channel, abis=None):
+    abi_literals = ", ".join(json.dumps(abi) for abi in parse_abis(abis))
     feed = ""
     if site and channel:
         parsed = urlsplit(site)
@@ -26,7 +39,16 @@ def configure(path, site, channel):
     # The outer string is Kotlin, its contents the Java literal Gradle puts
     # in BuildConfig. Escape Kotlin interpolation as well as JSON quoting.
     literal = json.dumps(json.dumps(feed)).replace("$", "\\$")
-    flavors = '''    buildFeatures { buildConfig = true }
+    # FlutterPlugin sets defaultConfig.ndk.abiFilters to PLATFORM_ABI_LIST
+    # (armeabi-v7a, arm64-v8a, x86_64) when applied; override it here so AGP
+    # filters transitive AAR native libraries to the exact ANDROID_ABIS set.
+    flavors = '''    defaultConfig {
+        ndk {
+            abiFilters.clear()
+            abiFilters.addAll(listOf(ABI_FILTERS))
+        }
+    }
+    buildFeatures { buildConfig = true }
     flavorDimensions += "distribution"
     productFlavors {
         create("play") {
@@ -38,11 +60,12 @@ def configure(path, site, channel):
             buildConfigField("String", "PPVPN_UPDATE_FEED", FEED)
         }
     }
-'''.replace("FEED)", literal + ")")
+'''.replace("ABI_FILTERS", abi_literals).replace("FEED)", literal + ")")
     path.write_text(text.replace(marker, flavors + marker) + '\n'
                     + 'dependencies { implementation("androidx.core:core:1.17.0") }\n')
 
 
 if __name__ == "__main__":
     configure(Path(sys.argv[1]), os.environ.get("PPVPN_UPDATE_SITE", ""),
-              os.environ.get("PPVPN_RELEASE_CHANNEL", ""))
+              os.environ.get("PPVPN_RELEASE_CHANNEL", ""),
+              os.environ.get("ANDROID_ABIS"))
