@@ -50,6 +50,7 @@ class AppState with WidgetsBindingObserver {
   AppState(rust.UiSnapshot initial, {bool? useSystemVpn})
     : fixed = false,
       _useSystemVpn = useSystemVpn ?? mobile,
+      _lastDesktopMode = initial.connectionMode,
       snapshot = ValueNotifier(initial) {
     _listenForAccountChanges();
     _refreshNodes(initial);
@@ -83,6 +84,7 @@ class AppState with WidgetsBindingObserver {
   AppState.fixed(rust.UiSnapshot initial, {bool? useSystemVpn})
     : fixed = true,
       _useSystemVpn = useSystemVpn ?? mobile,
+      _lastDesktopMode = initial.connectionMode,
       snapshot = ValueNotifier(initial) {
     _stopped = true;
     _listenForAccountChanges();
@@ -93,6 +95,11 @@ class AppState with WidgetsBindingObserver {
 
   /// Native VPN actions; injectable so their ordering can be tested on a host.
   final bool _useSystemVpn;
+
+  /// Last-selected desktop connection mode (persisted in Rust's
+  /// `client-settings.json`, defaulting to Enhanced Mode on first use).
+  rust.UiConnectionMode _lastDesktopMode;
+  rust.UiConnectionMode get preferredDesktopMode => _lastDesktopMode;
 
   final ValueNotifier<rust.UiSnapshot> snapshot;
   final ValueNotifier<List<rust.UiNode>> nodes = ValueNotifier(const []);
@@ -175,6 +182,10 @@ class AppState with WidgetsBindingObserver {
       final before = previous;
       final next = snapshot.value;
       previous = next;
+      if (next.connectionMode != before.connectionMode ||
+          next.phase != rust.UiPhase.off) {
+        _lastDesktopMode = next.connectionMode;
+      }
       if (_accountChanged(before, next) || before.teamId != next.teamId) {
         blockNotice.value = null;
       }
@@ -547,6 +558,7 @@ class AppState with WidgetsBindingObserver {
   /// "use the system proxy"). From the other mode while it is not off, the
   /// client reconnects in [mode] itself; otherwise connect follows.
   Future<void> connectIn(rust.UiConnectionMode mode) => _run(() async {
+    _lastDesktopMode = mode;
     final before = snapshot.value;
     await rust.setConnectionMode(mode: mode);
     if (before.connectionMode == mode || before.phase == rust.UiPhase.off)

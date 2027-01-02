@@ -76,6 +76,7 @@ pub(crate) fn is_enhanced_error(info: &ClientErrorInfo) -> bool {
 pub(crate) fn build_cores(
     config: &ClientConfig,
     api_origin: crate::bootstrap::ApiOriginCell,
+    api_client: Arc<crate::api::Api>,
     platform: Arc<dyn PlatformHooks>,
     service: Arc<dyn ServiceApi>,
     launcher: Arc<dyn CoreLauncher>,
@@ -162,6 +163,9 @@ pub(crate) fn build_cores(
             if let Some(client) = ClientRef::upgrade(&weak_compat) {
                 client.on_compat_state(state);
             }
+        }),
+        Arc::new(move |endpoint| {
+            api_client.set_self_proxy_endpoint(endpoint);
         }),
     );
     (standard, enhanced, compat)
@@ -2698,6 +2702,115 @@ mod tests {
         client.on_route_dispatch_profile_recovered();
         let ok_wait = block_on(client.refresh_route_dispatch_once(session, false)).unwrap();
         assert_eq!(ok_wait, Duration::from_secs(300));
+
+        client.shutdown();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn route_dispatch_revalidates_unexpired_cache_on_fresh_connect_and_manual_reconnect() {
+        let stale_overseas = r#"{
+            "schema_version": 1,
+            "generated_at": "2027-01-02T12:00:00Z",
+            "carrier": "overseas",
+            "period": "normal",
+            "ttl_seconds": 1800,
+            "policy": {
+                "min_dwell_seconds": 90,
+                "recovery_hysteresis_seconds": 240,
+                "handshake_timeout_ms": 3000,
+                "stall_window_seconds": 15,
+                "stall_min_bps": 65536
+            },
+            "instances": []
+        }"#;
+        let fresh_domestic = r#"{
+            "schema_version": 1,
+            "generated_at": "2027-01-02T12:05:00Z",
+            "carrier": "ct",
+            "period": "normal",
+            "ttl_seconds": 1800,
+            "policy": {
+                "min_dwell_seconds": 90,
+                "recovery_hysteresis_seconds": 240,
+                "handshake_timeout_ms": 3000,
+                "stall_window_seconds": 15,
+                "stall_min_bps": 65536
+            },
+            "instances": []
+        }"#;
+        let (client, _, _, data_dir) = signed_in_client_then(vec![
+            ("200 OK", stale_overseas.into()),
+            ("200 OK", fresh_domestic.into()),
+        ]);
+        wait_for(&client, is_ready);
+        let session = client.current_session().unwrap();
+        let api_base = client.active_api_base();
+        let team_id = client.snapshot().team.unwrap().id;
+
+        // 1. First connection (`Off -> Connecting -> On`) fetches and caches the 1800s plan.
+        assert!(!client.has_pending_route_dispatch_force_refresh());
+        client.on_enhanced_state(crate::EnhancedState {
+            phase: crate::ConnectionPhase::Connecting,
+            ..Default::default()
+        });
+        assert!(client.has_pending_route_dispatch_force_refresh());
+        client.on_enhanced_state(crate::EnhancedState {
+            phase: crate::ConnectionPhase::On,
+            ..Default::default()
+        });
+        let wait1 = block_on(client.refresh_route_dispatch_once(session, false)).unwrap();
+        assert_eq!(wait1, Duration::from_secs(1800));
+        assert_eq!(
+            crate::route_dispatch_cache::load(&data_dir, &api_base, &team_id)
+                .unwrap()
+                .dispatch
+                .carrier,
+            "overseas"
+        );
+
+        // 2. While remaining active (`On -> Reconnecting -> On`), the unexpired 1800s
+        //    cache is reused without issuing another HTTP request.
+        client.on_enhanced_state(crate::EnhancedState {
+            phase: crate::ConnectionPhase::Reconnecting,
+            ..Default::default()
+        });
+        client.on_enhanced_state(crate::EnhancedState {
+            phase: crate::ConnectionPhase::On,
+            ..Default::default()
+        });
+        assert!(!client.has_pending_route_dispatch_force_refresh());
+        let wait_cached = block_on(client.refresh_route_dispatch_once(session, false)).unwrap();
+        assert!(wait_cached > Duration::from_secs(1790));
+        assert_eq!(
+            crate::route_dispatch_cache::load(&data_dir, &api_base, &team_id)
+                .unwrap()
+                .dispatch
+                .carrier,
+            "overseas"
+        );
+
+        // 3. Disconnect (`On -> Off`) and manually reconnect (`Off -> Connecting`):
+        //    immediately queues a background force-refresh bypassing the stale 1800s TTL.
+        client.on_enhanced_state(crate::EnhancedState {
+            phase: crate::ConnectionPhase::Off,
+            ..Default::default()
+        });
+        assert!(!client.has_pending_route_dispatch_force_refresh());
+        client.on_compat_state(crate::compat::CompatState {
+            phase: crate::ConnectionPhase::Connecting,
+            ..Default::default()
+        });
+        assert!(client.has_pending_route_dispatch_force_refresh());
+        let wait2 = block_on(client.refresh_route_dispatch_once(session, false)).unwrap();
+        assert_eq!(wait2, Duration::from_secs(1800));
+        assert_eq!(
+            crate::route_dispatch_cache::load(&data_dir, &api_base, &team_id)
+                .unwrap()
+                .dispatch
+                .carrier,
+            "ct"
+        );
 
         client.shutdown();
         let _ = std::fs::remove_dir_all(data_dir);

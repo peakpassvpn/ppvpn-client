@@ -471,20 +471,23 @@ pub(crate) struct TestTlsDnsOverride {
     pub root_certs_der: Vec<Vec<u8>>,
     pub host_addrs: Vec<(String, std::net::SocketAddr)>,
     pub disable_doh: bool,
+    pub sysproxy_url: Option<Url>,
 }
 
 /// Consistent immutable snapshot of an [`Api`]'s active control-plane and
 /// telemetry origins plus their HTTP/recovery transports. Swapped atomically on
 /// runtime emergency bootstrap override updates without restarting the process.
 pub(crate) struct ApiOrigins {
-    /// Through the OS proxy ([`crate::sysproxy`]), read at each request,
-    /// excluding our own loopback system-proxy listener when compatible mode is on.
+    /// Through any foreign OS system proxy ([`crate::sysproxy`]), read at each
+    /// request and excluding our own loopback system-proxy listener when
+    /// compatible mode is on; used only as a fallback after direct and Tier 1 fail.
     http: reqwest::Client,
-    /// No proxy: when the OS proxy cannot be reached, and always for write-only telemetry.
+    /// Primary direct transport (`no_proxy`), and always for write-only telemetry.
     direct: reqwest::Client,
     /// Streaming HTTP clients without a global request timeout (for SSE).
     stream_http: reqwest::Client,
     stream_direct: reqwest::Client,
+    test_sysproxy: Option<Url>,
     dns_recovery: Option<Arc<crate::service_dns::RecoveryDns>>,
     pub(crate) api_recovery: Arc<crate::recovery::RecoveryOrigin>,
     telemetry_recovery: Option<Arc<crate::recovery::RecoveryOrigin>>,
@@ -659,12 +662,18 @@ impl Api {
                 None => builder,
             }
         };
-        // The OS proxy, as the native apps' HTTP stacks used it (#476),
-        // skipping our own loopback proxy endpoint when compatible mode is on.
+        // Foreign OS proxy fallback (#476, #1106), skipping our own loopback
+        // proxy endpoint when compatible mode is on.
+        let test_sysproxy = test_tls_dns.and_then(|ov| ov.sysproxy_url.clone());
         let own_http = self_proxy.clone();
+        let test_http_proxy = test_sysproxy.clone();
         let http = builder(Some(Duration::from_secs(20)))
             .proxy(reqwest::Proxy::custom(move |url| {
-                crate::sysproxy::for_url_excluding(url, Some(&own_http))
+                crate::sysproxy::for_url_with_override(
+                    url,
+                    Some(&own_http),
+                    test_http_proxy.as_ref(),
+                )
             }))
             .build()
             .unwrap_or_default();
@@ -673,9 +682,14 @@ impl Api {
             .build()
             .unwrap_or_default();
         let own_stream = self_proxy.clone();
+        let test_stream_proxy = test_sysproxy.clone();
         let stream_http = builder(None)
             .proxy(reqwest::Proxy::custom(move |url| {
-                crate::sysproxy::for_url_excluding(url, Some(&own_stream))
+                crate::sysproxy::for_url_with_override(
+                    url,
+                    Some(&own_stream),
+                    test_stream_proxy.as_ref(),
+                )
             }))
             .build()
             .unwrap_or_default();
@@ -723,6 +737,7 @@ impl Api {
             direct,
             stream_http,
             stream_direct,
+            test_sysproxy,
             dns_recovery,
             api_recovery,
             telemetry_recovery,
@@ -982,15 +997,17 @@ impl Api {
         Some(buffered)
     }
 
-    /// Sends through the OS proxy (falling back direct if the proxy refuses
-    /// connect), escalating through automatic DoH/ECH (Tier 1) and the
-    /// out-of-band bootstrap relay (Tier 2) on eligible transport failures.
+    /// Sends directly first (`no_proxy`), escalating on eligible transport
+    /// failures through automatic physical-path DoH/ECH (Tier 1), any configured
+    /// foreign OS system proxy (excluding our own loopback proxy), and the
+    /// out-of-band bootstrap relay (Tier 2).
     async fn send_on(
         &self,
         origins: &ApiOrigins,
         request: reqwest::RequestBuilder,
     ) -> Result<HttpResponse, ApiError> {
         self.send_with(
+            origins,
             &origins.http,
             &origins.direct,
             &origins.api_recovery,
@@ -1009,6 +1026,7 @@ impl Api {
         request: reqwest::RequestBuilder,
     ) -> Result<HttpResponse, ApiError> {
         self.send_with(
+            origins,
             &origins.direct,
             &origins.direct,
             origin,
@@ -1020,10 +1038,19 @@ impl Api {
         .await
     }
 
+    fn foreign_sysproxy_for(&self, origins: &ApiOrigins, url: &Url) -> Option<Url> {
+        crate::sysproxy::for_url_with_override(
+            url,
+            Some(&self.self_proxy),
+            origins.test_sysproxy.as_ref(),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn send_with(
         &self,
-        http: &reqwest::Client,
+        origins: &ApiOrigins,
+        sysproxy_http: &reqwest::Client,
         direct: &reqwest::Client,
         origin: &Arc<crate::recovery::RecoveryOrigin>,
         request: reqwest::RequestBuilder,
@@ -1031,22 +1058,78 @@ impl Api {
         is_sse: bool,
         allow_sysproxy_fallback: bool,
     ) -> Result<HttpResponse, ApiError> {
+        use crate::recovery::{PreRelayOutcome, RecoveryError, RecoveryTier};
+
         let built = request.build().map_err(ApiError::Transport)?;
         let buffered = self.buffer_request(&built, timeout, is_sse);
+        let buf_is_idempotent = buffered
+            .as_ref()
+            .is_some_and(crate::recovery::BufferedRequest::is_idempotent)
+            || is_sse
+            || matches!(
+                *built.method(),
+                reqwest::Method::GET | reqwest::Method::HEAD
+            );
         let recovery_on = origin.is_enabled() || origin.has_relay();
         let start_gen = origin.generation();
 
         if recovery_on {
             if let Some(ref buf) = buffered {
                 let active_tier = origin.current_tier();
-                if active_tier != crate::recovery::RecoveryTier::Direct {
-                    return origin
-                        .execute_elevated(buf, active_tier, start_gen)
+                if active_tier != RecoveryTier::Direct {
+                    let sysproxy_clone =
+                        allow_sysproxy_fallback.then(|| built.try_clone()).flatten();
+                    return match origin
+                        .try_elevated_before_sysproxy(buf, active_tier, start_gen)
                         .await
-                        .map(HttpResponse::Recovered)
-                        .map_err(|err| ApiError::RecoveryTransport(err.into_message()));
+                    {
+                        PreRelayOutcome::Recovered(resp) => Ok(HttpResponse::Recovered(resp)),
+                        PreRelayOutcome::Abort(err) => {
+                            Err(ApiError::RecoveryTransport(err.into_message()))
+                        }
+                        PreRelayOutcome::Continue {
+                            mut error,
+                            try_relay,
+                        } => {
+                            if let Some(req) = sysproxy_clone {
+                                if let Some(proxy) = self.foreign_sysproxy_for(origins, req.url()) {
+                                    tracing::info!(
+                                        proxy = %proxy.host_str().unwrap_or_default(),
+                                        port = proxy.port_or_known_default().unwrap_or_default(),
+                                        "API: elevated recovery failed, trying foreign OS proxy fallback"
+                                    );
+                                    match sysproxy_http.execute(req).await {
+                                        Ok(response) => {
+                                            origin.note_direct_success(start_gen);
+                                            return Ok(HttpResponse::Reqwest(response));
+                                        }
+                                        Err(proxy_err) => {
+                                            if !(proxy_err.is_connect() || buf_is_idempotent) {
+                                                return Err(ApiError::Transport(proxy_err));
+                                            }
+                                            error =
+                                                RecoveryError::PreWrite(error_chain(&proxy_err));
+                                        }
+                                    }
+                                }
+                            }
+                            origin
+                                .finish_with_relay_or_fail(buf, start_gen, error, try_relay)
+                                .await
+                                .map(HttpResponse::Recovered)
+                                .map_err(|err| ApiError::RecoveryTransport(err.into_message()))
+                        }
+                    };
                 }
                 if origin.in_cooldown() {
+                    if allow_sysproxy_fallback
+                        && self.foreign_sysproxy_for(origins, built.url()).is_some()
+                    {
+                        if let Ok(response) = sysproxy_http.execute(built).await {
+                            origin.note_direct_success(start_gen);
+                            return Ok(HttpResponse::Reqwest(response));
+                        }
+                    }
                     return Err(ApiError::RecoveryTransport(
                         "control-plane recovery cooling down".into(),
                     ));
@@ -1054,49 +1137,82 @@ impl Api {
             }
         }
 
-        let fallback = allow_sysproxy_fallback
-            .then(|| {
-                crate::sysproxy::for_url_excluding(built.url(), Some(&self.self_proxy))
-                    .and_then(|proxy| Some((proxy, built.try_clone()?)))
-            })
-            .flatten();
-        let direct_result = match http.execute(built).await {
-            Err(error) if error.is_connect() => match fallback {
-                Some((proxy, request)) => {
-                    tracing::warn!(
-                        proxy = %proxy.host_str().unwrap_or_default(),
-                        port = proxy.port_or_known_default().unwrap_or_default(),
-                        error = %error_chain(&error),
-                        "API: the system proxy is unreachable, going direct"
-                    );
-                    direct.execute(request).await
-                }
-                None => Err(error),
-            },
-            result => result,
-        };
-        match direct_result {
+        let sysproxy_clone = allow_sysproxy_fallback.then(|| built.try_clone()).flatten();
+        match direct.execute(built).await {
             Ok(response) => {
                 origin.note_direct_success(start_gen);
                 Ok(HttpResponse::Reqwest(response))
             }
-            Err(error) => {
+            Err(direct_error) => {
+                let can_replay = direct_error.is_connect() || buf_is_idempotent;
+                if !can_replay {
+                    return Err(ApiError::Transport(direct_error));
+                }
+
                 if recovery_on {
                     if let Some(ref buf) = buffered {
-                        // Only errors before HTTP bytes left (connect/DNS/TLS) may
-                        // replay non-idempotent requests.
-                        let pre_write = error.is_connect();
-                        if pre_write || buf.is_idempotent() {
-                            let detail = error_chain(&error);
-                            return origin
-                                .recover_after_direct_failure(buf, start_gen, detail)
-                                .await
-                                .map(HttpResponse::Recovered)
-                                .map_err(|err| ApiError::RecoveryTransport(err.into_message()));
+                        let detail = error_chain(&direct_error);
+                        let (mut prior_error, try_relay) = match origin
+                            .try_tier1_after_direct_failure(buf, start_gen, detail)
+                            .await
+                        {
+                            PreRelayOutcome::Recovered(resp) => {
+                                return Ok(HttpResponse::Recovered(resp));
+                            }
+                            PreRelayOutcome::Abort(err) => {
+                                return Err(ApiError::RecoveryTransport(err.into_message()));
+                            }
+                            PreRelayOutcome::Continue { error, try_relay } => (error, try_relay),
+                        };
+
+                        if let Some(req) = sysproxy_clone {
+                            if let Some(proxy) = self.foreign_sysproxy_for(origins, req.url()) {
+                                tracing::info!(
+                                    proxy = %proxy.host_str().unwrap_or_default(),
+                                    port = proxy.port_or_known_default().unwrap_or_default(),
+                                    "API: direct and Tier 1 unreachable, trying foreign OS proxy fallback"
+                                );
+                                match sysproxy_http.execute(req).await {
+                                    Ok(response) => {
+                                        origin.note_direct_success(start_gen);
+                                        return Ok(HttpResponse::Reqwest(response));
+                                    }
+                                    Err(proxy_err) => {
+                                        if !(proxy_err.is_connect() || buf_is_idempotent) {
+                                            return Err(ApiError::Transport(proxy_err));
+                                        }
+                                        prior_error =
+                                            RecoveryError::PreWrite(error_chain(&proxy_err));
+                                    }
+                                }
+                            }
                         }
+
+                        return origin
+                            .finish_with_relay_or_fail(buf, start_gen, prior_error, try_relay)
+                            .await
+                            .map(HttpResponse::Recovered)
+                            .map_err(|err| ApiError::RecoveryTransport(err.into_message()));
                     }
                 }
-                Err(ApiError::Transport(error))
+
+                if let Some(req) = sysproxy_clone {
+                    if let Some(proxy) = self.foreign_sysproxy_for(origins, req.url()) {
+                        tracing::info!(
+                            proxy = %proxy.host_str().unwrap_or_default(),
+                            port = proxy.port_or_known_default().unwrap_or_default(),
+                            error = %error_chain(&direct_error),
+                            "API: direct path unreachable, trying foreign OS proxy fallback"
+                        );
+                        return sysproxy_http
+                            .execute(req)
+                            .await
+                            .map(HttpResponse::Reqwest)
+                            .map_err(ApiError::Transport);
+                    }
+                }
+
+                Err(ApiError::Transport(direct_error))
             }
         }
     }
@@ -1228,6 +1344,7 @@ impl Api {
         let response = tokio::time::timeout(
             header_timeout,
             self.send_with(
+                &origins,
                 &origins.stream_http,
                 &origins.stream_direct,
                 &origins.api_recovery,

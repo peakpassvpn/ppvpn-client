@@ -272,15 +272,20 @@ impl Client {
 
     pub(crate) fn on_enhanced_state(&self, state: EnhancedState) {
         let preflight = state.competitors.first().cloned();
-        let previous = {
+        let (previous, was_client_active, is_client_active) = {
             let mut parts = self.parts();
+            let was_active = is_active_connection_phase(parts.enhanced.phase)
+                || is_active_connection_phase(parts.compat.phase);
             if preflight.is_some() {
                 // The pre-connect check already looked.
                 parts.enhanced_competitor = preflight.clone();
             } else if !is_failure(&state) {
                 parts.enhanced_competitor = None;
             }
-            std::mem::replace(&mut parts.enhanced, state.clone())
+            let prev = std::mem::replace(&mut parts.enhanced, state.clone());
+            let now_active = is_active_connection_phase(parts.enhanced.phase)
+                || is_active_connection_phase(parts.compat.phase);
+            (prev, was_active, now_active)
         };
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if preflight.is_none()
@@ -337,16 +342,21 @@ impl Client {
         if prev_active != next_active {
             self.wake_profile_refresh();
         }
-        if !prev_active && next_active {
-            self.wake_route_dispatch_if_active();
+        if !was_client_active && is_client_active {
+            self.request_route_dispatch_force_refresh();
         }
     }
 
     pub(crate) fn on_compat_state(&self, state: CompatState) {
-        self.auth
-            .api()
-            .set_self_proxy_endpoint(self.compat.active_endpoint());
-        let previous = std::mem::replace(&mut self.parts().compat, state.clone());
+        let (previous, was_client_active, is_client_active) = {
+            let mut parts = self.parts();
+            let was_active = is_active_connection_phase(parts.enhanced.phase)
+                || is_active_connection_phase(parts.compat.phase);
+            let prev = std::mem::replace(&mut parts.compat, state.clone());
+            let now_active = is_active_connection_phase(parts.enhanced.phase)
+                || is_active_connection_phase(parts.compat.phase);
+            (prev, was_active, now_active)
+        };
         if previous.phase != state.phase {
             if state.phase == ConnectionPhase::Error {
                 tracing::warn!(
@@ -375,8 +385,8 @@ impl Client {
         if prev_active != next_active {
             self.wake_profile_refresh();
         }
-        if !prev_active && next_active {
-            self.wake_route_dispatch_if_active();
+        if !was_client_active && is_client_active {
+            self.request_route_dispatch_force_refresh();
         }
     }
 

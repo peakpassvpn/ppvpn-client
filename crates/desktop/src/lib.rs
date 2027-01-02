@@ -1018,7 +1018,7 @@ impl Client {
             api_client.physical_policy(),
         ));
         api_client.set_control_plane_relay(Some(bootstrap_relay.clone()));
-        let auth = auth::client_auth(api_client, platform.clone());
+        let auth = auth::client_auth(api_client.clone(), platform.clone());
         let snapshot = ClientSnapshot {
             selected_node_id: session::load_selection(&config.data_dir),
             // Phones have one mode, the system VPN, folded as enhanced.
@@ -1044,6 +1044,7 @@ impl Client {
             let (standard, enhanced, compat) = cores::build_cores(
                 &config,
                 api_origin.clone(),
+                api_client.clone(),
                 platform.clone(),
                 service,
                 launcher,

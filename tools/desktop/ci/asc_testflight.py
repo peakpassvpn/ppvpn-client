@@ -300,6 +300,23 @@ def attach_external_groups(get_token, build_id, groups):
     )
 
 
+def is_another_build_in_review_error(err):
+    if err.status != 422:
+        return False
+    detail = err.detail or ""
+    try:
+        doc = json.loads(detail)
+    except (ValueError, TypeError):
+        doc = None
+    if isinstance(doc, dict):
+        for item in doc.get("errors") or []:
+            if isinstance(item, dict):
+                code = str(item.get("code") or "")
+                if code.startswith("ENTITY_UNPROCESSABLE.ANOTHER_BUILD_IN_REVIEW"):
+                    return True
+    return "ENTITY_UNPROCESSABLE.ANOTHER_BUILD_IN_REVIEW" in detail
+
+
 def ensure_beta_review(get_token, build_id, initial_state=None):
     state = initial_state or fetch_external_build_state(get_token, build_id)
     if state == "MISSING_EXPORT_COMPLIANCE":
@@ -322,6 +339,14 @@ def ensure_beta_review(get_token, build_id, initial_state=None):
             refreshed = fetch_external_build_state(get_token, build_id)
             if refreshed in REVIEW_DONE_OR_PENDING:
                 return refreshed, False
+        if is_another_build_in_review_error(err):
+            refreshed = fetch_external_build_state(get_token, build_id) or state
+            print(
+                f"build {build_id}: another build in the same version train is already in Beta App Review "
+                f"(HTTP 422 ENTITY_UNPROCESSABLE.ANOTHER_BUILD_IN_REVIEW); skipping duplicate review submission",
+                flush=True,
+            )
+            return refreshed, False
         raise SystemExit(str(err)) from None
     return fetch_external_build_state(get_token, build_id) or "WAITING_FOR_BETA_REVIEW", True
 

@@ -42,18 +42,34 @@ impl SelfProxyEndpoint {
     }
 }
 
-/// The proxy the OS settings name for `url`, excluding `self_proxy` when set.
-pub(crate) fn for_url_excluding(url: &Url, self_proxy: Option<&SelfProxyEndpoint>) -> Option<Url> {
+/// The proxy the OS settings name for `url` (or `override_proxy` in tests),
+/// excluding loopback destinations and `self_proxy` when set.
+pub(crate) fn for_url_with_override(
+    url: &Url,
+    self_proxy: Option<&SelfProxyEndpoint>,
+    override_proxy: Option<&Url>,
+) -> Option<Url> {
     if is_loopback(url) {
         return None;
     }
-    let uri: http::Uri = url.as_str().parse().ok()?;
-    let intercept = matcher().intercept(&uri)?;
-    let proxy = Url::parse(&intercept.uri().to_string()).ok()?;
+    let proxy = match override_proxy {
+        Some(proxy) => proxy.clone(),
+        None => {
+            let uri: http::Uri = url.as_str().parse().ok()?;
+            let intercept = matcher().intercept(&uri)?;
+            Url::parse(&intercept.uri().to_string()).ok()?
+        }
+    };
     if self_proxy.is_some_and(|own| own.matches(&proxy)) {
         return None;
     }
     Some(proxy)
+}
+
+/// The proxy the OS settings name for `url`, excluding `self_proxy` when set.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn for_url_excluding(url: &Url, self_proxy: Option<&SelfProxyEndpoint>) -> Option<Url> {
+    for_url_with_override(url, self_proxy, None)
 }
 
 fn is_loopback_host(host: &str) -> bool {

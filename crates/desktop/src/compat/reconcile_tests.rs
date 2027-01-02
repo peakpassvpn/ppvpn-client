@@ -63,6 +63,10 @@ impl CoreTransport for GatedCore {
 struct Writer {
     fake: FakeWriter,
     fail_query: AtomicBool,
+    fail_apply: AtomicBool,
+    registered_endpoint: Arc<Mutex<Option<(String, u16)>>>,
+    seen_on_apply: Mutex<Vec<Option<(String, u16)>>>,
+    seen_on_restore: Mutex<Vec<Option<(String, u16)>>>,
 }
 
 impl SystemProxyWriter for Writer {
@@ -70,9 +74,20 @@ impl SystemProxyWriter for Writer {
         self.fake.snapshot()
     }
     fn apply(&self, host: &str, port: u16) -> Result<(), String> {
+        self.seen_on_apply
+            .lock()
+            .unwrap()
+            .push(self.registered_endpoint.lock().unwrap().clone());
+        if self.fail_apply.load(Ordering::Relaxed) {
+            return Err("simulated OS proxy write failure".into());
+        }
         self.fake.apply(host, port)
     }
     fn restore(&self, saved: &Value) -> Result<(), String> {
+        self.seen_on_restore
+            .lock()
+            .unwrap()
+            .push(self.registered_endpoint.lock().unwrap().clone());
         self.fake.restore(saved)
     }
     fn current_proxies(&self) -> Result<Vec<(String, u16)>, String> {
@@ -87,6 +102,7 @@ impl SystemProxyWriter for Writer {
 struct Fixture {
     compat: Compat,
     writer: Arc<Writer>,
+    registered: Arc<Mutex<Option<(String, u16)>>>,
     core: Arc<FakeCore>,
     gate: Arc<GatedCore>,
     port: Arc<AtomicU16>,
@@ -128,7 +144,11 @@ impl Fixture {
             .apply_profile(br#"{"revision":"r1"}"#, "r1")
             .await
             .unwrap();
-        let writer = Arc::new(Writer::default());
+        let registered = Arc::new(Mutex::new(None));
+        let writer = Arc::new(Writer {
+            registered_endpoint: registered.clone(),
+            ..Writer::default()
+        });
         let dir = PathBuf::from(crate::test_backend::temp_dir("ppvpn-compat-reconcile"));
         let config = ClientConfig {
             api_base: "https://api.example.com".into(),
@@ -137,11 +157,21 @@ impl Fixture {
             platform: "test".into(),
             app_version: "test".into(),
         };
-        let compat = Compat::new(&config, writer.clone(), standard, Arc::new(|_| {}));
+        let reg_sink = registered.clone();
+        let compat = Compat::new(
+            &config,
+            writer.clone(),
+            standard,
+            Arc::new(|_| {}),
+            Arc::new(move |endpoint| {
+                *reg_sink.lock().unwrap() = endpoint;
+            }),
+        );
         compat.connect().await.unwrap();
         Self {
             compat,
             writer,
+            registered,
             core,
             gate,
             port,
@@ -318,4 +348,83 @@ async fn takeover_while_checking_core_status_prevents_migration() {
 #[tokio::test]
 async fn takeover_while_enabling_the_replacement_prevents_migration() {
     takeover_during_core_call("/v1/set-system-proxy").await;
+}
+
+#[tokio::test]
+async fn self_proxy_endpoint_is_pre_registered_before_apply_and_cleared_after_restore() {
+    let fixture = Fixture::new().await;
+    // 1. At the exact moment `SystemProxyWriter::apply` ran during initial connect,
+    //    `registered` already equalled the new `(host, port)`.
+    assert_eq!(
+        *fixture.writer.seen_on_apply.lock().unwrap(),
+        vec![Some(("127.0.0.1".into(), 7891))]
+    );
+    assert_eq!(
+        *fixture.registered.lock().unwrap(),
+        Some(("127.0.0.1".into(), 7891))
+    );
+
+    // 2. When core restarts on port 7892 and `apply` fails, `registered` is
+    //    already 7892 when `apply` runs, and rolls back to 7891 on failure.
+    fixture.restart_at(7892);
+    fixture.writer.fail_apply.store(true, Ordering::Relaxed);
+    fixture.compat.reconcile().await;
+    assert_eq!(
+        *fixture.writer.seen_on_apply.lock().unwrap(),
+        vec![
+            Some(("127.0.0.1".into(), 7891)),
+            Some(("127.0.0.1".into(), 7892)),
+        ]
+    );
+    assert_eq!(
+        *fixture.registered.lock().unwrap(),
+        Some(("127.0.0.1".into(), 7891))
+    );
+
+    // 3. Reconnect and migrate cleanly to port 7893: `registered` is 7893 when `apply` runs.
+    fixture.writer.fail_apply.store(false, Ordering::Relaxed);
+    fixture.compat.disconnect().await.unwrap();
+    // While `restore` ran during disconnect, `registered` was STILL held (not cleared early),
+    // and cleared to `None` only after `restore` finished.
+    assert_eq!(
+        *fixture.writer.seen_on_restore.lock().unwrap(),
+        vec![Some(("127.0.0.1".into(), 7891))]
+    );
+    assert_eq!(*fixture.registered.lock().unwrap(), None);
+
+    fixture.restart_at(7893);
+    fixture.compat.connect().await.unwrap();
+    assert_eq!(
+        fixture
+            .writer
+            .seen_on_apply
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .flatten(),
+        Some(("127.0.0.1".into(), 7893))
+    );
+
+    // 4. Failed initial connect (`bring_up` -> `apply_os` error) clears `registered` back to `None`.
+    fixture.compat.disconnect().await.unwrap();
+    assert_eq!(*fixture.registered.lock().unwrap(), None);
+    fixture.restart_at(7894);
+    fixture.writer.fail_apply.store(true, Ordering::Relaxed);
+    assert!(fixture.compat.connect().await.is_err());
+    assert_eq!(
+        fixture
+            .writer
+            .seen_on_apply
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .flatten(),
+        Some(("127.0.0.1".into(), 7894))
+    );
+    assert_eq!(*fixture.registered.lock().unwrap(), None);
+
+    fixture.writer.fail_apply.store(false, Ordering::Relaxed);
+    fixture.finish().await;
 }

@@ -58,6 +58,7 @@ class FakeAscState:
         self.attached_groups = {}  # build_id -> list of group IDs
         self.review_submissions = []
         self.conflict_on_review = False
+        self.unprocessable_review_code = None
         self.requests = []
         self._poll_count = 0
 
@@ -206,6 +207,16 @@ class FakeAscHandler(http.server.BaseHTTPRequestHandler):
                 b["externalBuildState"] = "IN_BETA_REVIEW"
                 self.send_json(409, {"errors": [{"code": "ENTITY_ERROR.RELATIONSHIP.INVALID"}]})
                 return
+            if state.unprocessable_review_code:
+                self.send_json(422, {
+                    "errors": [{
+                        "status": "422",
+                        "code": state.unprocessable_review_code,
+                        "title": "Cannot submit build for Beta App Review",
+                        "detail": "Another build is already in review.",
+                    }],
+                })
+                return
             state.review_submissions.append(build_id)
             b["externalBuildState"] = "WAITING_FOR_BETA_REVIEW"
             self.send_json(201, {"data": {"id": "sub-1", "type": "betaAppReviewSubmissions"}})
@@ -341,6 +352,41 @@ class AscTestFlightTest(unittest.TestCase):
         ])
         self.assertFalse(result2["submitted"])
         self.assertEqual(result2["state"], "IN_BETA_REVIEW")
+
+    def test_idempotent_when_another_same_train_build_is_in_review_422(self):
+        self.state.unprocessable_review_code = "ENTITY_UNPROCESSABLE.ANOTHER_BUILD_IN_REVIEW"
+        result = self.invoke([
+            "--bundle-id", "com.peakpassvpn.ppvpn",
+            "--version", "0.8.6",
+            "--build", "570",
+            "--groups", "Closed Beta, grp-ext-2",
+        ])
+        self.assertEqual(result["build_id"], "bld-570")
+        self.assertFalse(result["submitted"])
+        self.assertEqual(result["state"], "READY_FOR_BETA_SUBMISSION")
+        self.assertEqual(self.state.attached_groups["bld-570"], ["grp-ext-1", "grp-ext-2"])
+        self.assertEqual(self.state.review_submissions, [])
+
+        # Prefix sub-codes under ENTITY_UNPROCESSABLE.ANOTHER_BUILD_IN_REVIEW also succeed idempotently.
+        self.state.unprocessable_review_code = "ENTITY_UNPROCESSABLE.ANOTHER_BUILD_IN_REVIEW.SAME_TRAIN"
+        result2 = self.invoke([
+            "--bundle-id", "com.peakpassvpn.ppvpn",
+            "--version", "0.8.6",
+            "--build", "570",
+            "--groups", "grp-ext-1",
+        ])
+        self.assertFalse(result2["submitted"])
+
+        # Unrelated 422 errors still fail the distribution run.
+        self.state.unprocessable_review_code = "ENTITY_UNPROCESSABLE.INVALID_METADATA"
+        with self.assertRaises(SystemExit) as err:
+            self.invoke([
+                "--bundle-id", "com.peakpassvpn.ppvpn",
+                "--version", "0.8.6",
+                "--build", "570",
+                "--groups", "grp-ext-1",
+            ])
+        self.assertIn("422", str(err.exception))
 
     def test_rejects_internal_group_missing_compliance_and_failed_builds(self):
         with self.assertRaises(SystemExit) as internal_err:

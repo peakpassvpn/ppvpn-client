@@ -350,6 +350,8 @@ const _zh = <String, String>{
   // The phone layout (#448 step 5), not in the handoff.
   'connectBtn': '连接',
   'disconnectBtn': '断开连接',
+  'orbConnectEnhanced': '连接（增强模式）',
+  'orbConnectCompat': '连接（系统代理）',
   'me': '我的',
   'connection': '连接',
   'support': '支持',
@@ -707,6 +709,8 @@ const _en = <String, String>{
   // The phone layout (#448 step 5), not in the handoff.
   'connectBtn': 'Connect',
   'disconnectBtn': 'Disconnect',
+  'orbConnectEnhanced': 'Connect (Enhanced Mode)',
+  'orbConnectCompat': 'Connect (System Proxy)',
   'me': 'Me',
   'connection': 'Connection',
   'support': 'Support',
