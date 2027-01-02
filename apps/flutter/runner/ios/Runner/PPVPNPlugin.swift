@@ -468,8 +468,11 @@ final class PPVPNPush: NSObject, UNUserNotificationCenterDelegate {
     withCompletionHandler completionHandler: @escaping () -> Void
   ) {
     if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
-      let info = response.notification.request.content.userInfo
-      DispatchQueue.main.async { self.inbox.receiveTap(info) }
+      let identifier = response.notification.request.identifier
+      if !PushInbox.isLocalBlockNotice(identifier: identifier) {
+        let info = response.notification.request.content.userInfo
+        DispatchQueue.main.async { self.inbox.receiveTap(info, identifier: identifier) }
+      }
     }
     completionHandler()
   }

@@ -119,8 +119,8 @@ struct Inner {
     route_failover: Mutex<crate::route_failover::RouteFailoverTracker>,
     /// Profile-driven domain block notice matcher and 10m per-domain cooldown.
     block_notices: Mutex<crate::block_notices::BlockNoticeTracker>,
-    /// Lazily enables runtime `routes()` and `dns_exchanges()` subscriptions
-    /// when a profile declares non-empty `routing.block_notices`.
+    /// Lazily enables runtime `routes()` subscription when a profile declares
+    /// non-empty `routing.block_notices` (DNS exchanges stay debug-only).
     want_route_events: std::sync::atomic::AtomicBool,
     watch_routes_notify: Arc<tokio::sync::Notify>,
 }

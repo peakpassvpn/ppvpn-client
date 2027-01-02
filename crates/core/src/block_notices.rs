@@ -1,12 +1,11 @@
 //! Profile-driven domain block notices (`routing.block_notices`, #1090).
 //!
-//! When the applied profile rejects a connection (`Routed` with
-//! `action == "reject"`) or rejects a client DNS query via a TUN-mirrored rule
-//! (`DnsExchange` with `source == "rule"`, `rcode == 5` / `REFUSED`, and
-//! `!for_instance`), this tracker matches the target hostname against
+//! When the applied profile rejects an actual connection (`Routed` with
+//! `action == "reject"`), this tracker matches the target hostname against
 //! `routing.block_notices` (exact domain or subdomain suffix, longest suffix
 //! first) and emits at most one [`BlockNoticeEvent`] per matched rule `domain`
-//! per [`BLOCK_NOTICE_COOLDOWN`] (10 minutes).
+//! per [`BLOCK_NOTICE_COOLDOWN`] (10 minutes). Passive DNS queries never
+//! trigger notices.
 //!
 //! Zero domains are hardcoded in the client: all rules, localized titles,
 //! explanations, and optional `https://` help URLs come exclusively from
@@ -20,17 +19,14 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::profile::{normalize_domain, BlockNotice};
-use crate::runtime::{DnsExchange, Routed};
+use crate::runtime::Routed;
 
 /// Per-rule-`domain` cooldown suppressing repeated user notices caused by
-/// parallel browser DNS queries, subresources, or retries.
+/// parallel browser subresources or retries.
 pub const BLOCK_NOTICE_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 
 /// Maximum undrained notices buffered in memory for `/v1/drain-block-notices`.
 const MAX_PENDING_BLOCK_NOTICES: usize = 16;
-
-/// DNS response code for rule-rejected queries (`RCODE = 5`, `REFUSED`).
-const DNS_RCODE_REFUSED: u16 = 5;
 
 /// One user-facing domain block notice emitted when a rejected request matches
 /// an entry in `routing.block_notices`.
@@ -210,27 +206,6 @@ impl BlockNoticeTracker {
         None
     }
 
-    pub(crate) fn on_dns_exchange(
-        &mut self,
-        exchange: &DnsExchange,
-        now_inst: Instant,
-        now_utc: DateTime<Utc>,
-    ) -> Option<BlockNoticeEvent> {
-        if self.rules.is_empty()
-            || exchange.for_instance
-            || exchange.source != "rule"
-            || (exchange.rcode != Some(DNS_RCODE_REFUSED)
-                && !exchange
-                    .rcode_name
-                    .as_deref()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("REFUSED")))
-        {
-            return None;
-        }
-        let host = extract_candidate_domain(&exchange.name)?;
-        self.match_and_record(&host, now_inst, now_utc)
-    }
-
     pub(crate) fn drain(&mut self) -> Vec<BlockNoticeEvent> {
         self.pending.drain(..).collect()
     }
@@ -347,27 +322,8 @@ mod tests {
         }
     }
 
-    fn refused_dns(name: &str, for_instance: bool) -> DnsExchange {
-        DnsExchange {
-            name: name.into(),
-            qtype: "A".into(),
-            qtype_code: 1,
-            server: None,
-            source: "rule".into(),
-            attempt: None,
-            rcode: Some(5),
-            rcode_name: Some("REFUSED".into()),
-            error: None,
-            answers: Vec::new(),
-            answers_total: 0,
-            ttl: None,
-            duration_ms: Some(0),
-            for_instance,
-        }
-    }
-
     #[test]
-    fn matches_exact_and_subdomain_across_dns_and_routed_with_ten_minute_cooldown() {
+    fn matches_exact_and_subdomains_on_rejected_routes_with_ten_minute_cooldown() {
         let mut tracker = BlockNoticeTracker::default();
         assert!(tracker.configure(&[sample_notice(
             "Example.COM.",
@@ -389,32 +345,31 @@ mod tests {
         allowed.action = "outbound".into();
         assert!(tracker.on_routed(&allowed, t0, utc0).is_none());
 
-        // Engine-internal DNS (`for_instance = true`) must not trigger user notices.
-        assert!(tracker
-            .on_dns_exchange(&refused_dns("api.example.com.", true), t0, utc0)
-            .is_none());
-
-        // Client TUN DNS rule rejection (`REFUSED`) triggers once for `sub.example.com.`.
+        // Rejected connection to subdomain `sub.example.com` triggers once (via sniffed/mapped domain).
         let first = tracker
-            .on_dns_exchange(&refused_dns("sub.example.com.", false), t0, utc0)
-            .expect("first subdomain DNS rejection should emit notice");
+            .on_routed(
+                &rejected_route(Some("sub.example.com."), "203.0.113.10:443"),
+                t0,
+                utc0,
+            )
+            .expect("first subdomain rejected connection should emit notice");
         assert_eq!(first.domain, "example.com");
         assert_eq!(
             first.help_url.as_deref(),
             Some("https://www.example.test/guides/domain-policy")
         );
 
-        // Concurrent AAAA/HTTPS queries and direct rejected sockets within 10 minutes are suppressed.
+        // Root domain and deeper subdomains within 10 minutes are suppressed by per-rule cooldown.
         assert!(tracker
-            .on_dns_exchange(
-                &refused_dns("example.com", false),
+            .on_routed(
+                &rejected_route(Some("example.com"), "example.com:443"),
                 t0 + Duration::from_secs(2),
                 utc0,
             )
             .is_none());
         assert!(tracker
             .on_routed(
-                &rejected_route(Some("deep.sub.example.com"), "deep.sub.example.com:443"),
+                &rejected_route(Some("a.b.example.com"), "a.b.example.com:443"),
                 t0 + Duration::from_secs(599),
                 utc0,
             )
@@ -422,10 +377,10 @@ mod tests {
         assert_eq!(tracker.drain().len(), 1);
         assert!(tracker.drain().is_empty());
 
-        // After 10 minutes, a new rejected connection emits again.
+        // After 10 minutes, a rejected connection to the root domain emits again.
         let second = tracker
             .on_routed(
-                &rejected_route(None, "www.example.com:443"),
+                &rejected_route(None, "example.com:443"),
                 t0 + BLOCK_NOTICE_COOLDOWN,
                 utc0,
             )

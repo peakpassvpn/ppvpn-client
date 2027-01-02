@@ -3,6 +3,12 @@
 import Foundation
 
 final class MacPushInbox {
+  static let localBlockNoticePrefix = "ppvpn-block-"
+
+  static func isLocalBlockNotice(identifier: String) -> Bool {
+    identifier.hasPrefix(localBlockNoticePrefix)
+  }
+
   private var token: String?
   private var pending: [String: String]?
   private var deliver: ((String, [String: String]) -> Void)?
@@ -21,7 +27,8 @@ final class MacPushInbox {
     deliver?("token", ["token": token])
   }
 
-  func receiveTap(_ info: [AnyHashable: Any]) {
+  func receiveTap(_ info: [AnyHashable: Any], identifier: String = "") {
+    guard !Self.isLocalBlockNotice(identifier: identifier) else { return }
     receiveTapPayload(Self.tapPayload(info))
   }
 

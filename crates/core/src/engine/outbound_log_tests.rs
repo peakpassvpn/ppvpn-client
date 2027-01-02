@@ -51,6 +51,7 @@ fn translation() -> Translation {
         members: Default::default(),
         direct_ipv6_hand_off: false,
         rule_ids: Vec::new(),
+        transport_reject_rules: Default::default(),
         dns_members: Default::default(),
         dns_local_listener: false,
         check_interval: Default::default(),

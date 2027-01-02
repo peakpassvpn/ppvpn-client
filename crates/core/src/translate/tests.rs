@@ -934,6 +934,7 @@ fn debug_leaves_credentials_out() {
         members: Default::default(),
         direct_ipv6_hand_off: false,
         rule_ids: Vec::new(),
+        transport_reject_rules: Default::default(),
         dns_members: Default::default(),
         dns_local_listener: false,
         check_interval: Default::default(),
@@ -1554,6 +1555,8 @@ fn tun_rejects_udp_443_before_tcp_carried_proxy_rules_and_final() {
         );
         assert_eq!(t.rule_ids[media_route_idx - 1], "media-proxy");
         assert_eq!(t.rule_ids[media_route_idx], "media-proxy");
+        assert!(t.transport_reject_rules.contains(&(media_route_idx - 1)));
+        assert!(!t.transport_reject_rules.contains(&media_route_idx));
 
         // 3. TCP-only and non-443 UDP (VoIP/WebRTC/gaming) proxy rules get no
         //    UDP/443 reject rule.
@@ -1741,4 +1744,128 @@ fn non_tun_and_pure_shadowsocks_do_not_reject_udp_443() {
             "method": "default",
         })
     );
+}
+
+#[test]
+fn block_notice_reject_rules_skip_dns_mirror_while_other_rejects_stay_mirrored() {
+    use crate::profile::{BlockNotice, RoutingRule, RuleSet};
+
+    let mut profile = routing();
+    profile.routing.rule_sets.push(RuleSet {
+        id: "rs-ads".into(),
+        url: "https://rules.example.com/rs-ads.srs".into(),
+        sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+        update_interval_seconds: 86400,
+    });
+    profile.routing.rules.push(RoutingRule {
+        id: "domain-blacklist-reject".into(),
+        matcher: RoutingMatch {
+            domain_suffixes: vec!["checker.example".into()],
+            ..RoutingMatch::default()
+        },
+        action: RoutingAction {
+            kind: "reject".into(),
+            target: String::new(),
+            node_id: String::new(),
+        },
+        baseline: false,
+    });
+    profile.routing.rules.push(RoutingRule {
+        id: "parent-notice-reject".into(),
+        matcher: RoutingMatch {
+            domain_suffixes: vec!["broad.example".into()],
+            ..RoutingMatch::default()
+        },
+        action: RoutingAction {
+            kind: "reject".into(),
+            target: String::new(),
+            node_id: String::new(),
+        },
+        baseline: false,
+    });
+    profile.routing.rules.push(RoutingRule {
+        id: "ads-reject".into(),
+        matcher: RoutingMatch {
+            rule_set_ids: vec!["rs-ads".into()],
+            ..RoutingMatch::default()
+        },
+        action: RoutingAction {
+            kind: "reject".into(),
+            target: String::new(),
+            node_id: String::new(),
+        },
+        baseline: false,
+    });
+    profile.routing.block_notices = vec![
+        BlockNotice {
+            domain: "Checker.Example.".into(),
+            title: BTreeMap::from([("en".into(), "Policy notice".into())]),
+            message: BTreeMap::from([("en".into(), "Blocked by active profile.".into())]),
+            help_url: None,
+        },
+        BlockNotice {
+            domain: "sub.broad.example".into(),
+            title: BTreeMap::from([("en".into(), "Subdomain notice".into())]),
+            message: BTreeMap::from([("en".into(), "Subdomain blocked.".into())]),
+            help_url: None,
+        },
+    ];
+
+    // Sail config check passes (rule_set files are checked on disk by sail::embed::check,
+    // matching `every_fixture_passes_sail_check`).
+    let without_local_srs = translate(&profile, &tun_options()).unwrap();
+    check(&without_local_srs.json).unwrap();
+
+    let mut options = tun_options();
+    options.rule_sets.insert(
+        "rs-ads".into(),
+        RuleSetFile {
+            path: "/nonexistent/rs-ads.srs".into(),
+            mirror_dns: true,
+        },
+    );
+
+    let translated = translate(&profile, &options).unwrap();
+    let cfg = value(&translated);
+    let route_rules = cfg["route"]["rules"].as_array().unwrap();
+    let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
+
+    // Connection-time route.rules still deterministically rejects notice domains and subdomains.
+    assert!(route_rules.contains(&json!({
+        "domain": ["checker.example"],
+        "domain_suffix": [".checker.example"],
+        "action": "reject",
+        "method": "default"
+    })));
+    assert!(route_rules.contains(&json!({
+        "domain": ["broad.example"],
+        "domain_suffix": [".broad.example"],
+        "action": "reject",
+        "method": "default"
+    })));
+
+    // Notice-bearing reject rules are NOT mirrored into dns.rules (no passive DNS REFUSED).
+    assert!(
+        !dns_rules
+            .iter()
+            .any(|r| r["domain"] == json!(["checker.example"])),
+        "notice-bearing reject rule must not be mirrored into dns.rules: {dns_rules:?}"
+    );
+    assert!(
+        !dns_rules
+            .iter()
+            .any(|r| r["domain"] == json!(["broad.example"])),
+        "parent suffix overlapping a block_notices subdomain must not be mirrored into dns.rules: {dns_rules:?}"
+    );
+
+    // Non-notice reject rules (blocked.example and rs-ads rule set) stay mirrored at DNS layer.
+    assert!(dns_rules.contains(&json!({
+        "domain": ["blocked.example"],
+        "domain_suffix": [".blocked.example"],
+        "action": "reject"
+    })));
+    assert!(dns_rules.contains(&json!({
+        "rule_set": ["rule-set-rs-ads"],
+        "action": "reject"
+    })));
 }

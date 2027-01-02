@@ -386,6 +386,21 @@ impl FakeRuntime {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn send_routed(&self, routed: Routed) {
+        let _ = self.routes_seen.0.try_send(routed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn send_dns_exchange(&self, exchange: DnsExchange) {
+        let _ = self.dns_seen.0.try_send(exchange);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dns_exchanges_taken(&self) -> bool {
+        self.dns_seen.1.lock().unwrap().is_none()
+    }
+
     fn record(&self, call: Call) {
         self.calls.lock().unwrap().push(call);
     }

@@ -391,7 +391,7 @@ pub enum EventItem { Event { event: Event }, Lagged { kind: EventKind, dropped: 
 | `KernelSwitched`、`KernelDrained` | 是 | 热切换；Rust 版不发 `KernelDrained`（没有旧内核排空，第 4.1 节） |
 | `NetworkChanged` | 是 | 默认网卡变化，来自 Sail 的网络事件：`InterfaceChanged`（换了默认网卡）、`Moved`（同一张网卡换了网络，例如唤醒后；只换接入点、地址不变的漫游不算；从 Sail 0.19 起，只是多出一个地址，例如 Wi-Fi 连上后拿到新的 IPv6 /64，也不算）、`Restored`（断网后恢复）。`Offline` 不发这个事件，而是进入 `Degraded{NoDefaultInterface}` |
 | `TunRoutingBroken`、`TunRoutingRestored` | 是 | Go 版只在 Linux 上有。Rust 版 `TunRoutingBroken` 在 Linux、macOS 和 Windows 上都有：Linux 上是补不回（随后 `Fatal`），macOS、Windows 上是别的程序改动了路由（随后 `Degraded`，`error` 是“<类别> changed by another program”，`missing` 以 TUN 名开头）；`TunRoutingRestored` 只在 Linux 上有（只有那里补回路由）。同时会反映在 `StateChanged` 里。宿主不按事件名决定怎么处理，而按随后的状态（`Fatal` 还是 `Degraded`）。 |
-| `DomainBlocked` | 新增 | `{ domain, title, message, help_url? }`：连接被 `reject` 规则拒绝或 TUN 模式下域名查询被 `dns.rules` `reject`（`REFUSED`）拒绝，且目标域名（精确或子域后缀）命中 `routing.block_notices` 时发出；同一规则 `domain` 10 分钟内最多触发一次。宿主也可通过 `drain_block_notices()`（`/v1/drain-block-notices`）拉取。 |
+| `DomainBlocked` | 新增 | `{ domain, title, message, help_url? }`：实际连接被 `reject` 路由规则拒绝且目标域名（精确或子域后缀）命中 `routing.block_notices` 时发出（被动 DNS 预解析不触发）；同一规则 `domain` 10 分钟内最多触发一次。宿主也可通过 `drain_block_notices()`（`/v1/drain-block-notices`）拉取。 |
 
 ## 7. 错误
 

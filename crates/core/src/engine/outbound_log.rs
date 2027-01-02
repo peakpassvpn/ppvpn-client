@@ -290,25 +290,11 @@ pub(super) fn dns_line(t: Option<&Translation>, e: &DnsExchange) {
 }
 
 impl Inner {
-    /// One of sail's DNS exchanges (from the watcher).
+    /// One of sail's DNS exchanges (from the watcher, at debug only).
     pub(super) fn on_dns_exchange(&self, exchange: &DnsExchange) {
         if self.config.log.level == crate::config::LogLevel::Debug {
             let live = self.live();
             dns_line(live.applied.as_ref().map(|a| &a.translation), exchange);
-        }
-        let matched = self
-            .block_notices
-            .lock()
-            .expect("block_notices")
-            .on_dns_exchange(exchange, Instant::now(), chrono::Utc::now());
-        if let Some(notice) = matched {
-            self.publish(crate::event::Event::DomainBlocked {
-                at: notice.at,
-                domain: notice.domain,
-                title: notice.title,
-                message: notice.message,
-                help_url: notice.help_url,
-            });
         }
     }
 
@@ -317,6 +303,18 @@ impl Inner {
         if self.config.log.level == crate::config::LogLevel::Debug {
             let live = self.live();
             connection_line(live.applied.as_ref().map(|a| &a.translation), routed);
+        }
+        if routed.action != "reject" {
+            return;
+        }
+        let is_transport_reject = routed.rule.is_some_and(|idx| {
+            self.live()
+                .applied
+                .as_ref()
+                .is_some_and(|a| a.translation.transport_reject_rules.contains(&idx))
+        });
+        if is_transport_reject {
+            return;
         }
         let matched = self.block_notices.lock().expect("block_notices").on_routed(
             routed,
