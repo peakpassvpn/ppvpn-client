@@ -144,8 +144,11 @@ final class MacPush: NSObject, UNUserNotificationCenterDelegate {
     withCompletionHandler completionHandler: @escaping () -> Void
   ) {
     if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
-      let payload = MacPushInbox.tapPayload(response.notification.request.content.userInfo)
-      DispatchQueue.main.async { self.inbox.receiveTapPayload(payload) }
+      let identifier = response.notification.request.identifier
+      if !MacPushInbox.isLocalBlockNotice(identifier: identifier) {
+        let payload = MacPushInbox.tapPayload(response.notification.request.content.userInfo)
+        DispatchQueue.main.async { self.inbox.receiveTapPayload(payload) }
+      }
     }
     completionHandler()
   }

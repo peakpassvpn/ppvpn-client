@@ -177,6 +177,14 @@ class MacPushTest(unittest.TestCase):
             main.write_text('''import Foundation
 let inbox = MacPushInbox()
 var events: [(String, [String: String])] = []
+precondition(MacPushInbox.isLocalBlockNotice(identifier: "ppvpn-block-example.com"))
+precondition(!MacPushInbox.isLocalBlockNotice(identifier: "apns-delivery-1"))
+let coldCheck = MacPushInbox()
+coldCheck.receiveTap([:], identifier: "ppvpn-block-cold.example")
+var coldEvents: [(String, [String: String])] = []
+coldCheck.start { coldEvents.append(($0, $1)) }
+precondition(coldEvents.isEmpty)
+
 inbox.receiveToken("0123abcd")
 inbox.receiveToken("4567ef00")
 inbox.receiveTap([
@@ -200,6 +208,9 @@ precondition(events.suffix(2).allSatisfy {
 })
 inbox.receiveTap(["body": "untrusted", "deep_link": "https://ignored.test", "account_id": "u1"])
 precondition(events.last!.0 == "opened" && events.last!.1.isEmpty)
+let countBeforeBlockTap = events.count
+inbox.receiveTap(["message_id": 99], identifier: "ppvpn-block-example.com")
+precondition(events.count == countBeforeBlockTap)
 events.removeAll()
 inbox.start { events.append(($0, $1)) }
 precondition(events.count == 1 && events[0].1 == ["token": "89ab0011"])
@@ -215,6 +226,7 @@ print("macOS native mailbox: cold launch, rotation, delivery_id filtering and ta
         # Flutter declares the optional AppKit method but does not implement
         # it. Swift typechecking alone did not catch this launch crash.
         self.assertNotIn("super.applicationDidFinishLaunching", source)
+        self.assertIn("MacPushInbox.isLocalBlockNotice(identifier: identifier)", source)
         script = (FLUTTER / "scripts/ci-build.sh").read_text()
         self.assertIn("cat runner/macos/PushInbox.swift >> macos/Runner/AppDelegate.swift", script)
 

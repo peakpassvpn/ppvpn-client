@@ -1,26 +1,20 @@
-// Profile-driven domain block notice banner and localization (#1090).
+// Profile-driven domain block notice localization and desktop OS local
+// notification delivery (#1090, #1107).
 //
-// Displays a non-modal dismissible explanation banner when a rejected domain
-// matches `routing.block_notices`, selecting `zh-CN`, `zh-Hant`, or `en` copy
-// according to the active client UI language (falling back to `en` and any
-// non-empty entry). Renders an optional "Learn more" action strictly for valid
-// `https://` help links permitted by the distribution's link policy.
+// Selects `zh-CN`, `zh-Hant`, or `en` copy according to the active client UI
+// language (falling back to `en` and any non-empty entry) and posts a quiet
+// OS local notification on macOS and Windows whenever a rejected connection
+// matches `routing.block_notices`.
 
-import 'dart:async';
 import 'dart:io';
-import 'dart:ui' show PlatformDispatcher;
+import 'dart:ui' show Locale, PlatformDispatcher;
 
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter/services.dart';
-import 'package:flutter/widgets.dart';
 
-import 'app_state.dart';
-import 'icons.dart';
-import 'links.dart';
 import 'settings.dart';
 import 'src/rust/api.dart' as rust;
 import 'strings.dart';
-import 'theme.dart';
-import 'widgets.dart';
 
 const _pushChannel = MethodChannel('com.peakpassvpn.ppvpn/push');
 
@@ -72,18 +66,31 @@ BlockNoticeCopy resolveBlockNoticeCopy(
   );
 }
 
-/// Posts a background desktop OS notification when the window is hidden or
-/// minimized while a domain block notice triggers.
-Future<void> postDesktopBackgroundBlockNotice(rust.UiBlockNotice notice) async {
+/// Posts a desktop OS local notification on macOS or Windows whenever a domain
+/// block notice triggers (whether the desktop window is visible or hidden).
+Future<void> postDesktopBlockNotice(
+  rust.UiBlockNotice notice, {
+  MethodChannel? channel,
+  bool? isWindowsOverride,
+  bool? isMacOSOverride,
+  void Function({
+    required String domain,
+    required String title,
+    required String body,
+  })? windowsToast,
+}) async {
   final copy = resolveBlockNoticeCopy(
     notice,
     setting: Settings.language.value,
     systemLocale: PlatformDispatcher.instance.locale,
   );
   if (copy.title.isEmpty && copy.message.isEmpty) return;
-  if (Platform.isWindows) {
+  final isWindows = isWindowsOverride ?? Platform.isWindows;
+  final isMacOS = isMacOSOverride ?? Platform.isMacOS;
+  if (isWindows) {
     try {
-      rust.showWindowsToast(
+      final showToast = windowsToast ?? rust.showWindowsToast;
+      showToast(
         domain: notice.domain,
         title: copy.title,
         body: copy.message,
@@ -93,9 +100,9 @@ Future<void> postDesktopBackgroundBlockNotice(rust.UiBlockNotice notice) async {
     }
     return;
   }
-  if (Platform.isMacOS) {
+  if (isMacOS) {
     try {
-      await _pushChannel.invokeMethod<void>('showLocalNotice', {
+      await (channel ?? _pushChannel).invokeMethod<void>('showLocalNotice', {
         'domain': notice.domain,
         'title': copy.title,
         'body': copy.message,
@@ -106,113 +113,4 @@ Future<void> postDesktopBackgroundBlockNotice(rust.UiBlockNotice notice) async {
       debugPrint('showLocalNotice: $error');
     }
   }
-}
-
-class BlockNoticeBanner extends StatelessWidget {
-  const BlockNoticeBanner({
-    super.key,
-    required this.app,
-    this.padding = EdgeInsets.zero,
-    this.onOpenHelpUrl,
-  });
-
-  final AppState app;
-  final EdgeInsetsGeometry padding;
-  final Future<bool> Function(String url)? onOpenHelpUrl;
-
-  @override
-  Widget build(BuildContext context) => ValueListenableBuilder(
-    valueListenable: app.blockNotice,
-    builder: (context, notice, _) => ValueListenableBuilder(
-      valueListenable: Settings.language,
-      builder: (context, language, _) {
-        if (notice == null) return const Reveal(child: null);
-        final locale = Localizations.maybeLocaleOf(context) ??
-            PlatformDispatcher.instance.locale;
-        final copy = resolveBlockNoticeCopy(
-          notice,
-          setting: language,
-          systemLocale: locale,
-        );
-        if (copy.title.isEmpty && copy.message.isEmpty) {
-          return const Reveal(child: null);
-        }
-        final rawHelp = notice.helpUrl?.trim();
-        final helpUrl = rawHelp != null &&
-                rawHelp.isNotEmpty &&
-                canOpenBlockNoticeHelpUrl(rawHelp)
-            ? rawHelp
-            : null;
-        final t = Tokens.of(context);
-        final s = S.current;
-        return Reveal(
-          id: '${notice.domain}:${notice.atRfc3339}',
-          child: Padding(
-            padding: padding,
-            child: Semantics(
-              liveRegion: true,
-              child: Container(
-                key: const ValueKey('block-notice-banner'),
-                padding: const EdgeInsetsDirectional.fromSTEB(14, 10, 8, 10),
-                decoration: BoxDecoration(
-                  color: t.warnSoft,
-                  borderRadius: BorderRadius.circular(Tokens.cardRadius),
-                  border: Border.all(color: t.hair),
-                ),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.only(top: 2),
-                      child: Icon(AppIcons.info, size: 16, color: t.warn),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (copy.title.isNotEmpty)
-                            Text(copy.title, style: t.sectionTitle),
-                          if (copy.title.isNotEmpty && copy.message.isNotEmpty)
-                            const SizedBox(height: 3),
-                          if (copy.message.isNotEmpty)
-                            Text(
-                              copy.message,
-                              style: t.body.copyWith(color: t.t2),
-                            ),
-                          if (helpUrl != null) ...[
-                            const SizedBox(height: 8),
-                            Button(
-                              key: const ValueKey('block-notice-learn-more'),
-                              kind: ButtonKind.secondary,
-                              label: copy.learnMoreLabel,
-                              icon: AppIcons.arrowUpRight,
-                              onPress: () {
-                                final opener =
-                                    onOpenHelpUrl ?? openBlockNoticeHelpUrl;
-                                unawaited(opener(helpUrl));
-                              },
-                            ),
-                          ],
-                        ],
-                      ),
-                    ),
-                    const SizedBox(width: 4),
-                    Button(
-                      key: const ValueKey('block-notice-dismiss'),
-                      kind: ButtonKind.icon,
-                      icon: AppIcons.x,
-                      semanticsLabel: s('close'),
-                      onPress: app.dismissBlockNotice,
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        );
-      },
-    ),
-  );
 }

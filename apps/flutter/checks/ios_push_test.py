@@ -40,6 +40,7 @@ class IOSPushTest(unittest.TestCase):
             self.assertLess(code.index("func didInitializeImplicitFlutterEngine"), code.index("PPVPNPlugin.register(with:"))
             self.assertIn('engineBridge.pluginRegistry.registrar(forPlugin: "PPVPNPlugin")!', code)
             self.assertIn("final class PushInbox", code)
+            self.assertIn("PushInbox.isLocalBlockNotice(identifier: identifier)", code)
             self.assertEqual(code.count("import UserNotifications"), 1)
 
     def test_changed_template_fails_without_writing_partial_runner(self):
@@ -65,6 +66,16 @@ class IOSPushTest(unittest.TestCase):
             main.write_text('''import Foundation
 let inbox = PushInbox()
 var events: [(String, [String: String])] = []
+precondition(PushInbox.isLocalBlockNotice(identifier: "ppvpn-block-example.com"))
+precondition(!PushInbox.isLocalBlockNotice(identifier: "apns-delivery-1"))
+// Cold-start tap on a local domain-block notification must never queue an "opened" inbox event.
+inbox.receiveTap([:], identifier: "ppvpn-block-cold.example")
+let coldCheck = PushInbox()
+coldCheck.receiveTap([:], identifier: "ppvpn-block-cold.example")
+var coldEvents: [(String, [String: String])] = []
+coldCheck.start { coldEvents.append(($0, $1)) }
+precondition(coldEvents.isEmpty)
+
 inbox.receiveToken("0123abcd")
 inbox.receiveTap([
   "extra": [
@@ -85,6 +96,9 @@ inbox.receiveTap(["delivery_id": "push:88"])
 precondition(events.last!.1 == ["delivery_id": "push:88"])
 inbox.receiveTap(["body": "untrusted", "deep_link": "https://ignored.test", "account_id": "u1"])
 precondition(events.last!.0 == "opened" && events.last!.1.isEmpty)
+let countBeforeBlockTap = events.count
+inbox.receiveTap(["message_id": 99], identifier: "ppvpn-block-example.com")
+precondition(events.count == countBeforeBlockTap)
 
 let devData = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
 let prodData = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[2]))

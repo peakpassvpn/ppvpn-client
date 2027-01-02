@@ -914,17 +914,17 @@ pub(super) fn spawn_watcher(inner: &Arc<Inner>) -> Option<JoinHandle<()>> {
     let mut failures = inner.runtime.dial_failures();
     let mut conn_records = inner.runtime.connection_records();
     let mut systems = inner.runtime.system_changes();
-    // Routed connections and DNS exchanges are subscribed at debug or lazily
-    // once a profile configures non-empty `routing.block_notices`, keeping
-    // zero allocation overhead when neither is active.
+    // Routed connections are subscribed at debug or lazily once a profile
+    // configures non-empty `routing.block_notices`; DNS exchanges are only
+    // subscribed at debug, keeping zero overhead on DNS traffic otherwise.
     let debug = inner.config.log.level == crate::config::LogLevel::Debug;
-    let want_now = debug
+    let want_routes_now = debug
         || inner
             .want_route_events
             .load(std::sync::atomic::Ordering::SeqCst);
-    let mut routes = want_now.then(|| inner.runtime.routes());
-    let mut exchanges = want_now.then(|| inner.runtime.dns_exchanges());
-    let mut route_streams_taken = want_now;
+    let mut routes = want_routes_now.then(|| inner.runtime.routes());
+    let mut exchanges = debug.then(|| inner.runtime.dns_exchanges());
+    let mut route_streams_taken = want_routes_now;
     let route_notify = inner.watch_routes_notify.clone();
     let weak: Weak<Inner> = Arc::downgrade(inner);
     Some(handle.spawn(async move {
@@ -949,7 +949,6 @@ pub(super) fn spawn_watcher(inner: &Arc<Inner>) -> Option<JoinHandle<()>> {
                             .load(std::sync::atomic::Ordering::SeqCst)
                     {
                         routes = Some(inner.runtime.routes());
-                        exchanges = Some(inner.runtime.dns_exchanges());
                         route_streams_taken = true;
                     }
                 },

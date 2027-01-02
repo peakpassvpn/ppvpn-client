@@ -838,3 +838,118 @@ async fn soft_route_failover_sampling_tracks_explicit_policy() {
     engine.start().await.unwrap();
     assert_eq!(fake.record_interval(), Some(Duration::from_secs(5)));
 }
+
+#[tokio::test]
+async fn block_notices_emit_only_on_rejected_connections_without_subscribing_dns() {
+    use crate::runtime::{DnsExchange, Routed};
+
+    let (engine, fake) = engine();
+    let mut doc: serde_json::Value = serde_json::from_slice(&profile(R1)).unwrap();
+    doc["routing"]["block_notices"] = serde_json::json!([
+        {
+            "domain": "checker.example",
+            "title": { "en": "Policy notice" },
+            "message": { "en": "Blocked by active profile." }
+        }
+    ]);
+    let mut rx = engine.subscribe(&[EventKind::DomainBlocked]);
+
+    engine
+        .apply(ApplyRequest::new(serde_json::to_vec(&doc).unwrap()))
+        .await
+        .unwrap();
+    engine.start().await.unwrap();
+    tokio::task::yield_now().await;
+
+    assert!(
+        !fake.dns_exchanges_taken(),
+        "Info-level engine must not subscribe DNS exchanges for block_notices"
+    );
+
+    // Passive DNS REFUSED must never emit DomainBlocked.
+    fake.send_dns_exchange(DnsExchange {
+        name: "sub.checker.example".into(),
+        qtype: "A".into(),
+        qtype_code: 1,
+        server: None,
+        source: "rule".into(),
+        attempt: None,
+        rcode: Some(5),
+        rcode_name: Some("REFUSED".into()),
+        error: None,
+        answers: Vec::new(),
+        answers_total: 0,
+        ttl: None,
+        duration_ms: Some(0),
+        for_instance: false,
+    });
+    tokio::task::yield_now().await;
+    assert!(drain(&mut rx).is_empty());
+    assert!(engine.drain_block_notices().is_empty());
+
+    // Synthetic transport-capability UDP/QUIC rejects on allowed proxy rules
+    // must never trigger policy block notices for pass-through subdomains.
+    let (transport_reject_idx, policy_rule_idx) = {
+        let live = engine.inner.live();
+        let t = &live.applied.as_ref().expect("applied").translation;
+        let transport_idx = *t
+            .transport_reject_rules
+            .iter()
+            .next()
+            .expect("TUN profile has synthetic transport reject rule");
+        let policy_idx = (0..t.rule_ids.len())
+            .find(|i| !t.transport_reject_rules.contains(i))
+            .expect("non-transport rule index");
+        (transport_idx, policy_idx)
+    };
+    fake.send_routed(Routed {
+        id: Some(0),
+        network: "udp".into(),
+        inbound: "tun".into(),
+        source: "10.60.159.89:50999".into(),
+        destination: "203.0.113.10:443".into(),
+        domain: Some("allow.checker.example".into()),
+        domain_source: Some("sniff".into()),
+        protocol: Some("quic".into()),
+        rule: Some(transport_reject_idx),
+        action: "reject".into(),
+        chain: Vec::new(),
+        request_destination: Some("203.0.113.10:443".into()),
+        target: None,
+        error: None,
+        connect_ms: None,
+    });
+    tokio::task::yield_now().await;
+    assert!(drain(&mut rx).is_empty());
+    assert!(engine.drain_block_notices().is_empty());
+
+    // Actual policy-rejected connection emits DomainBlocked once per cooldown window.
+    fake.send_routed(Routed {
+        id: Some(1),
+        network: "tcp".into(),
+        inbound: "tun".into(),
+        source: "10.60.159.89:51000".into(),
+        destination: "203.0.113.10:443".into(),
+        domain: Some("sub.checker.example".into()),
+        domain_source: Some("sniff".into()),
+        protocol: Some("tls".into()),
+        rule: Some(policy_rule_idx),
+        action: "reject".into(),
+        chain: Vec::new(),
+        request_destination: Some("203.0.113.10:443".into()),
+        target: None,
+        error: None,
+        connect_ms: None,
+    });
+    let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("DomainBlocked event")
+        .expect("channel open");
+    match event {
+        crate::event::EventItem::Event {
+            event: Event::DomainBlocked { domain, .. },
+        } => assert_eq!(domain, "checker.example"),
+        other => panic!("unexpected event: {other:?}"),
+    }
+    assert_eq!(engine.drain_block_notices().len(), 1);
+}

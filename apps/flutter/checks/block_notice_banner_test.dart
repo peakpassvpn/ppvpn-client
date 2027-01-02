@@ -1,29 +1,13 @@
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:ppvpn_flutter/app_state.dart';
 import 'package:ppvpn_flutter/block_notice_banner.dart';
 import 'package:ppvpn_flutter/main.dart';
+import 'package:ppvpn_flutter/phone/phone.dart';
+import 'package:ppvpn_flutter/sample.dart';
 import 'package:ppvpn_flutter/settings.dart';
+import 'package:ppvpn_flutter/shell.dart';
 import 'package:ppvpn_flutter/src/rust/api.dart' as rust;
-
-rust.UiSnapshot _connectedSnapshot({
-  rust.UiPhase phase = rust.UiPhase.connected,
-  String? teamId = 'team-1',
-}) => rust.UiSnapshot(
-  auth: rust.UiAuth.signedIn,
-  teamId: teamId,
-  profile: rust.UiProfile.ready,
-  profilePrevious: false,
-  phase: phase,
-  standardReady: true,
-  unread: 0,
-  routingMode: rust.UiRoutingMode.rules,
-  serviceInstalled: true,
-  connectionMode: rust.UiConnectionMode.compatible,
-  canTakeOver: false,
-  suggestCompatible: false,
-  apiUnreachable: false,
-);
 
 rust.UiBlockNotice _sampleNotice({String? helpUrl}) => rust.UiBlockNotice(
   domain: 'example.com',
@@ -38,10 +22,12 @@ rust.UiBlockNotice _sampleNotice({String? helpUrl}) => rust.UiBlockNotice(
 );
 
 void main() {
-  TestWidgetsFlutterBinding.ensureInitialized();
+  final binding = TestWidgetsFlutterBinding.ensureInitialized();
+  const pushChannel = MethodChannel('com.peakpassvpn.ppvpn/push');
 
   tearDown(() {
     Settings.language.value = rust.UiLanguage.system;
+    binding.defaultBinaryMessenger.setMockMethodCallHandler(pushChannel, null);
   });
 
   test('resolveBlockNoticeCopy selects zh-CN, zh-Hant, and en with fallback', () {
@@ -97,55 +83,96 @@ void main() {
     expect(fallback.message, 'English only message');
   });
 
-  testWidgets('banner renders localized notice, opens https help_url, and clears on dismiss or disconnect', (
+  test('postDesktopBlockNotice posts OS local notifications on macOS and Windows', () async {
+    Settings.language.value = rust.UiLanguage.chinese;
+    final macCalls = <MethodCall>[];
+    binding.defaultBinaryMessenger.setMockMethodCallHandler(pushChannel, (call) async {
+      macCalls.add(call);
+      return null;
+    });
+
+    await postDesktopBlockNotice(
+      _sampleNotice(),
+      channel: pushChannel,
+      isWindowsOverride: false,
+      isMacOSOverride: true,
+    );
+    expect(macCalls.length, 1);
+    expect(macCalls.single.method, 'showLocalNotice');
+    expect(macCalls.single.arguments, {
+      'domain': 'example.com',
+      'title': '已拦截策略限制域名',
+      'body': '该域名已被当前配置文件拦截。',
+    });
+
+    Settings.language.value = rust.UiLanguage.english;
+    final winCalls = <(String, String, String)>[];
+    await postDesktopBlockNotice(
+      _sampleNotice(),
+      isWindowsOverride: true,
+      isMacOSOverride: false,
+      windowsToast: ({required domain, required title, required body}) {
+        winCalls.add((domain, title, body));
+      },
+    );
+    expect(winCalls, [
+      (
+        'example.com',
+        'Domain blocked by policy',
+        'This domain was blocked by the active profile.',
+      ),
+    ]);
+
+    // Empty title + message never posts an empty OS notification.
+    macCalls.clear();
+    await postDesktopBlockNotice(
+      const rust.UiBlockNotice(
+        domain: 'empty.example',
+        atRfc3339: '2026-12-29T06:00:00Z',
+        titleZhCn: ' ',
+        titleZhHant: '',
+        titleEn: '',
+        messageZhCn: '',
+        messageZhHant: '',
+        messageEn: '',
+      ),
+      channel: pushChannel,
+      isWindowsOverride: false,
+      isMacOSOverride: true,
+    );
+    expect(macCalls, isEmpty);
+  });
+
+  testWidgets('desktop Shell and mobile PhoneShell never render a persistent Overview block banner', (
     tester,
   ) async {
     Settings.language.value = rust.UiLanguage.chinese;
-    final app = AppState.fixed(_connectedSnapshot());
-    String? openedUrl;
-
-    await tester.pumpWidget(
-      PrototypeApp(
-        notice: Center(
-          child: BlockNoticeBanner(
-            app: app,
-            onOpenHelpUrl: (url) async {
-              openedUrl = url;
-              return true;
-            },
-          ),
-        ),
-      ),
-    );
-    expect(find.byKey(const ValueKey('block-notice-banner')), findsNothing);
-
+    final app = sampleState();
     app.blockNotice.value = _sampleNotice(
       helpUrl: 'https://www.example.test/guides/domain-policy',
     );
-    await tester.pumpAndSettle();
 
-    expect(find.byKey(const ValueKey('block-notice-banner')), findsOneWidget);
-    expect(find.text('已拦截策略限制域名'), findsOneWidget);
-    expect(find.text('该域名已被当前配置文件拦截。'), findsOneWidget);
-    expect(find.byKey(const ValueKey('block-notice-learn-more')), findsOneWidget);
+    tester.view.physicalSize = const Size(980, 680);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
 
-    await tester.tap(find.byKey(const ValueKey('block-notice-learn-more')));
-    await tester.pump();
-    expect(openedUrl, 'https://www.example.test/guides/domain-policy');
-
-    // Dismissing hides the banner.
-    await tester.tap(find.byKey(const ValueKey('block-notice-dismiss')));
-    await tester.pumpAndSettle();
+    await tester.pumpWidget(PrototypeApp(notice: Shell(app: app)));
+    await tester.pump(const Duration(milliseconds: 400));
     expect(find.byKey(const ValueKey('block-notice-banner')), findsNothing);
+    expect(find.text('已拦截策略限制域名'), findsNothing);
 
-    // Non-https help_url hides the Learn more button; disconnecting clears the notice.
-    app.blockNotice.value = _sampleNotice(helpUrl: 'http://insecure.example.test/help');
-    await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('block-notice-banner')), findsOneWidget);
-    expect(find.byKey(const ValueKey('block-notice-learn-more')), findsNothing);
-
-    app.snapshot.value = _connectedSnapshot(phase: rust.UiPhase.off);
-    await tester.pumpAndSettle();
+    tester.view.physicalSize = const Size(390, 844);
+    await tester.pumpWidget(PrototypeApp(notice: PhoneShell(app: app)));
+    await tester.pump(const Duration(milliseconds: 400));
     expect(find.byKey(const ValueKey('block-notice-banner')), findsNothing);
+    expect(find.text('已拦截策略限制域名'), findsNothing);
+
+    tester.view.physicalSize = const Size(900, 1100);
+    await tester.pumpWidget(PrototypeApp(notice: PhoneShell(app: app)));
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.byKey(const ValueKey('block-notice-banner')), findsNothing);
+    expect(find.text('已拦截策略限制域名'), findsNothing);
+
+    await tester.pumpWidget(const SizedBox());
   });
 }

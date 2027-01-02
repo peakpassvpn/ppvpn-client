@@ -127,6 +127,8 @@ class AppState with WidgetsBindingObserver {
 
   bool _desktopForeground = true;
 
+  bool get desktopForeground => _desktopForeground;
+
   void setDesktopForeground(bool foreground) {
     _desktopForeground = foreground;
   }
@@ -423,8 +425,8 @@ class AppState with WidgetsBindingObserver {
           _pendingSignOuts == 0 &&
           snapshot.value.auth == rust.UiAuth.signedIn) {
         blockNotice.value = latestNotice;
-        if (!mobile && !_desktopForeground) {
-          unawaited(postDesktopBackgroundBlockNotice(latestNotice));
+        if (!mobile) {
+          unawaited(postDesktopBlockNotice(latestNotice));
         }
       }
     }

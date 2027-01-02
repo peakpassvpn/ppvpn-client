@@ -204,6 +204,10 @@ pub(crate) struct Translation {
     /// the engine's own (`tun`, `local-proxy`, `final`). sail names a
     /// connection's rule by this index.
     pub rule_ids: Vec<String>,
+    /// Indices of synthetic transport-capability `reject` rules in
+    /// `route.rules` (D4 `udp_off` and TUN `UDP/443` QUIC fallback) so protocol
+    /// fallbacks on allowed proxy rules never trigger policy block notices.
+    pub transport_reject_rules: HashSet<usize>,
     /// A sequential DNS server's member tag → the server it is a member of
     /// and the resolver it asks: sail names the member that answered.
     pub dns_members: BTreeMap<String, (String, String)>,
@@ -224,6 +228,7 @@ impl std::fmt::Debug for Translation {
             .field("members", &self.members)
             .field("direct_ipv6_hand_off", &self.direct_ipv6_hand_off)
             .field("rule_ids", &self.rule_ids)
+            .field("transport_reject_rules", &self.transport_reject_rules)
             .field("dns_members", &self.dns_members)
             .field("dns_local_listener", &self.dns_local_listener)
             .field("check_interval", &self.check_interval)
@@ -245,6 +250,7 @@ pub(crate) fn translate(profile: &Profile, options: &Options) -> Result<Translat
             members: BTreeMap::new(),
             direct_ipv6_hand_off: false,
             rule_ids: Vec::new(),
+            transport_reject_rules: HashSet::new(),
             dns_members: BTreeMap::new(),
             dns_local_listener: false,
         },
@@ -540,7 +546,8 @@ struct Builder {
     /// direct's own resolver (the IPv6 hand-off).
     direct_resolver: Option<Value>,
     auto_detect_interface: bool,
-    /// Rules made for D4 or TUN UDP/443 rejection: never mirrored into DNS.
+    /// Rules made for D4, TUN UDP/443 rejection, or notice-bearing `reject`
+    /// rules: never mirrored into DNS.
     no_dns_mirror: HashSet<usize>,
     /// Node tags whose node carries no UDP.
     udp_off: HashSet<String>,
@@ -689,6 +696,12 @@ impl Builder {
         routing: &crate::profile::Routing,
         files: &HashMap<String, RuleSetFile>,
     ) -> Result<Option<String>, Error> {
+        let block_notice_domains: Vec<String> = routing
+            .block_notices
+            .iter()
+            .filter(|item| has_non_empty_locale(&item.title) || has_non_empty_locale(&item.message))
+            .filter_map(|item| normalize_domain(&item.domain))
+            .collect();
         let mut used = HashSet::new();
         for rule in &routing.rules {
             let tags: Vec<String> = rule
@@ -719,6 +732,12 @@ impl Builder {
                 let target = target.to_owned();
                 self.reject_udp_before(&matcher, &target);
                 self.reject_tun_quic_before(&matcher, &target);
+            }
+            if rule.action.kind == "reject"
+                && !block_notice_domains.is_empty()
+                && rule_matches_block_notice(&rule.matcher, &block_notice_domains)
+            {
+                self.no_dns_mirror.insert(self.rules.len());
             }
             self.rules.push(Value::Object(out));
             // Its D4 UDP and TUN QUIC rejections included.
@@ -814,7 +833,9 @@ impl Builder {
         rule.insert("network".into(), json!(["udp"]));
         rule.insert("action".into(), "reject".into());
         rule.insert("method".into(), "default".into());
-        self.no_dns_mirror.insert(self.rules.len());
+        let idx = self.rules.len();
+        self.no_dns_mirror.insert(idx);
+        self.translation.transport_reject_rules.insert(idx);
         self.rules.push(Value::Object(rule));
     }
 
@@ -846,7 +867,9 @@ impl Builder {
         rule.insert("port".into(), json!([443]));
         rule.insert("action".into(), "reject".into());
         rule.insert("method".into(), "default".into());
-        self.no_dns_mirror.insert(self.rules.len());
+        let idx = self.rules.len();
+        self.no_dns_mirror.insert(idx);
+        self.translation.transport_reject_rules.insert(idx);
         self.rules.push(Value::Object(rule));
     }
 
@@ -923,6 +946,34 @@ fn has_address_match(m: &RoutingMatch) -> bool {
         || !m.domain_suffixes.is_empty()
         || !m.ip_cidrs.is_empty()
         || m.ip_is_private
+}
+
+fn has_non_empty_locale(map: &BTreeMap<String, String>) -> bool {
+    map.iter()
+        .any(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty())
+}
+
+fn domain_or_subdomain(host: &str, base: &str) -> bool {
+    host == base
+        || (host.len() > base.len()
+            && host.ends_with(base)
+            && host.as_bytes()[host.len() - base.len() - 1] == b'.')
+}
+
+fn domains_overlap(a: &str, b: &str) -> bool {
+    domain_or_subdomain(a, b) || domain_or_subdomain(b, a)
+}
+
+fn rule_matches_block_notice(m: &RoutingMatch, notice_domains: &[String]) -> bool {
+    m.domains
+        .iter()
+        .chain(&m.domain_suffixes)
+        .filter_map(|raw| normalize_domain(raw))
+        .any(|candidate| {
+            notice_domains
+                .iter()
+                .any(|notice| domains_overlap(&candidate, notice))
+        })
 }
 
 /// The matchers of a profile rule. A suffix matches the domain itself too
