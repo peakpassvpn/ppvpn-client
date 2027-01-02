@@ -1396,3 +1396,349 @@ fn tun_bypass_hosts_route_control_and_telemetry_domains_direct_in_global_mode() 
         "loopback authority must not emit extra ip_cidr bypass"
     );
 }
+
+#[test]
+fn tun_rejects_udp_443_before_tcp_carried_proxy_rules_and_final() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+
+    use crate::profile::{Credentials, RoutingRule, SailCredentials};
+
+    for protocol in ["sail", "anytls", "vless"] {
+        let mut profile = contract();
+        // Make NODE_2 UDP-capable on the tested TCP-carried protocol.
+        profile.nodes[1].capabilities.udp = true;
+        profile.nodes[1].ingresses[0].capabilities.udp = true;
+        profile.nodes[1].ingresses[0].protocol = protocol.into();
+        profile.nodes[1].ingresses[0].credentials = match protocol {
+            "sail" => Credentials {
+                sail: Some(SailCredentials {
+                    token: URL_SAFE_NO_PAD.encode([0x55u8; 32]),
+                }),
+                ..Credentials::default()
+            },
+            "anytls" => profile.nodes[1].ingresses[0].credentials.clone(),
+            "vless" => profile.nodes[0].ingresses[0].credentials.clone(),
+            _ => unreachable!(),
+        };
+        if protocol == "vless" {
+            profile.nodes[1].ingresses[0].tls = profile.nodes[0].ingresses[0].tls.clone();
+        }
+        profile.routing.rule_sets.push(crate::profile::RuleSet {
+            id: "cn-site".into(),
+            url: "https://rules.example.com/cn-site.srs".into(),
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000".into(),
+            update_interval_seconds: 0,
+        });
+        profile.routing.rules = vec![
+            RoutingRule {
+                id: "cn-direct".into(),
+                matcher: RoutingMatch {
+                    rule_set_ids: vec!["cn-site".into()],
+                    ..RoutingMatch::default()
+                },
+                action: RoutingAction {
+                    kind: "direct".into(),
+                    ..RoutingAction::default()
+                },
+                baseline: false,
+            },
+            RoutingRule {
+                id: "media-proxy".into(),
+                matcher: RoutingMatch {
+                    domain_suffixes: vec!["media.example".into()],
+                    ..RoutingMatch::default()
+                },
+                action: RoutingAction {
+                    kind: "proxy".into(),
+                    target: "node".into(),
+                    node_id: NODE_2.into(),
+                },
+                baseline: false,
+            },
+            RoutingRule {
+                id: "tcp-only-proxy".into(),
+                matcher: RoutingMatch {
+                    domain_suffixes: vec!["tcp.example".into()],
+                    protocols: vec!["tcp".into()],
+                    ..RoutingMatch::default()
+                },
+                action: RoutingAction {
+                    kind: "proxy".into(),
+                    target: "selected".into(),
+                    node_id: String::new(),
+                },
+                baseline: false,
+            },
+            RoutingRule {
+                id: "voip-udp-proxy".into(),
+                matcher: RoutingMatch {
+                    protocols: vec!["udp".into()],
+                    ports: vec![3478],
+                    port_ranges: vec!["10000-20000".into()],
+                    ..RoutingMatch::default()
+                },
+                action: RoutingAction {
+                    kind: "proxy".into(),
+                    target: "selected".into(),
+                    node_id: String::new(),
+                },
+                baseline: false,
+            },
+            RoutingRule {
+                id: "wide-range-proxy".into(),
+                matcher: RoutingMatch {
+                    domain_suffixes: vec!["range.example".into()],
+                    port_ranges: vec!["400-500".into()],
+                    ..RoutingMatch::default()
+                },
+                action: RoutingAction {
+                    kind: "proxy".into(),
+                    target: "selected".into(),
+                    node_id: String::new(),
+                },
+                baseline: false,
+            },
+        ];
+
+        let srs_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("src/rulesets/testdata/domains.srs")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let mut options = tun_options();
+        options.rule_sets.insert(
+            "cn-site".into(),
+            RuleSetFile {
+                path: srs_path,
+                mirror_dns: true,
+            },
+        );
+        let t = translate(&profile, &options).unwrap();
+        check(&t.json).unwrap_or_else(|e| panic!("{protocol}: {e:?}\n{}", t.json));
+        let cfg = value(&t);
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        assert_eq!(t.rule_ids.len(), rules.len());
+
+        // 1. Direct rule ahead of proxy rules stays direct with no UDP/443 reject.
+        let cn_idx = rules
+            .iter()
+            .position(|r| r["rule_set"] == json!(["rule-set-cn-site"]))
+            .expect("cn-direct rule");
+        assert_eq!(rules[cn_idx]["outbound"], DIRECT_TAG);
+        assert_ne!(rules[cn_idx - 1]["action"], "reject");
+
+        // 2. Proxy rule targeting the TCP-carried node gets a narrow TUN UDP/443
+        //    reject immediately ahead of it, sharing its rule_id.
+        let media_route_idx = rules
+            .iter()
+            .position(|r| {
+                r["domain_suffix"] == json!([".media.example"])
+                    && r["action"] == "route"
+                    && r["outbound"] == node_tag(NODE_2)
+            })
+            .expect("media-proxy route");
+        assert!(cn_idx < media_route_idx - 1);
+        assert_eq!(
+            rules[media_route_idx - 1],
+            json!({
+                "inbound": [TUN_INBOUND_TAG],
+                "domain": ["media.example"],
+                "domain_suffix": [".media.example"],
+                "network": ["udp"],
+                "port": [443],
+                "action": "reject",
+                "method": "default",
+            }),
+            "{protocol}"
+        );
+        assert_eq!(t.rule_ids[media_route_idx - 1], "media-proxy");
+        assert_eq!(t.rule_ids[media_route_idx], "media-proxy");
+
+        // 3. TCP-only and non-443 UDP (VoIP/WebRTC/gaming) proxy rules get no
+        //    UDP/443 reject rule.
+        assert_eq!(
+            rules
+                .iter()
+                .filter(|r| r["domain_suffix"] == json!([".tcp.example"]))
+                .count(),
+            1
+        );
+        assert_eq!(
+            rules.iter().filter(|r| r["port"] == json!([3478])).count(),
+            1
+        );
+
+        // 4. A port_range covering 443 emits a narrow `port: [443]` reject
+        //    without `port_range`, keeping non-443 ports in 400..=500 proxied.
+        let range_route_idx = rules
+            .iter()
+            .position(|r| {
+                r["domain_suffix"] == json!([".range.example"])
+                    && r["action"] == "route"
+                    && r["port_range"] == json!(["400:500"])
+            })
+            .expect("wide-range-proxy route");
+        assert_eq!(
+            rules[range_route_idx - 1],
+            json!({
+                "inbound": [TUN_INBOUND_TAG],
+                "domain": ["range.example"],
+                "domain_suffix": [".range.example"],
+                "network": ["udp"],
+                "port": [443],
+                "action": "reject",
+                "method": "default",
+            }),
+            "{protocol}"
+        );
+
+        // 5. Before `route.final = "selected"`, TUN UDP/443 is rejected while
+        //    all non-443 UDP falls through to `selected`.
+        assert_eq!(
+            rules.last().unwrap(),
+            &json!({
+                "inbound": [TUN_INBOUND_TAG],
+                "network": ["udp"],
+                "port": [443],
+                "action": "reject",
+                "method": "default",
+            }),
+            "{protocol}"
+        );
+        assert_eq!(cfg["route"]["final"], SELECTED_TAG);
+
+        // 6. None of the TUN UDP/443 reject rules is mirrored into DNS rules
+        //    (media.example and range.example resolve normally via dns-remote,
+        //    never DNS REFUSED).
+        let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
+        assert!(
+            dns_rules.iter().all(|r| r["action"] != "reject"),
+            "{protocol}: unexpected DNS reject in {dns_rules:?}"
+        );
+        for suffix in [".media.example", ".range.example"] {
+            assert!(
+                dns_rules.iter().any(|r| {
+                    r["domain_suffix"] == json!([suffix])
+                        && r["action"] == "route"
+                        && r["server"] == tun::DNS_REMOTE_TAG
+                }),
+                "{protocol}: missing dns-remote mirror for {suffix}"
+            );
+        }
+    }
+}
+
+#[test]
+fn non_tun_and_pure_shadowsocks_do_not_reject_udp_443() {
+    // 1. StandardCore (no TUN, local-proxy + system-proxy): zero UDP/443 rejects.
+    let non_tun = Options {
+        local_proxy: Some(local_proxy()),
+        system_proxy_port: Some(7891),
+        ..Options::default()
+    };
+    let t = translate(&contract(), &non_tun).unwrap();
+    check(&t.json).unwrap();
+    let cfg = value(&t);
+    let rules = cfg["route"]["rules"].as_array().unwrap();
+    assert!(
+        rules.iter().all(|r| r["port"] != json!([443])),
+        "non-TUN must emit no UDP/443 reject rules: {rules:?}"
+    );
+
+    // 2. TUN + local-proxy + system-proxy together: every UDP/443 reject rule
+    //    is strictly scoped to `inbound: ["tun"]`.
+    let tun_and_proxies = Options {
+        tun: Some(desktop_tun(LocalDns::System)),
+        local_proxy: Some(local_proxy()),
+        system_proxy_port: Some(7891),
+        ..Options::default()
+    };
+    let t = translate(&contract(), &tun_and_proxies).unwrap();
+    check(&t.json).unwrap();
+    let cfg = value(&t);
+    let quic_rejects: Vec<&Value> = cfg["route"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["action"] == "reject" && r["port"] == json!([443]))
+        .collect();
+    assert!(!quic_rejects.is_empty());
+    assert!(
+        quic_rejects
+            .iter()
+            .all(|r| r["inbound"] == json!([TUN_INBOUND_TAG])),
+        "every UDP/443 reject must scope inbound to tun: {quic_rejects:?}"
+    );
+
+    // 3. Pure native-datagram (`shadowsocks`) UDP nodes in TUN mode emit zero
+    //    UDP/443 reject rules (routing() has shadowsocks `node-a` with udp=true
+    //    and anytls `node-b` with udp=false, already handled by D4 `udp_off`).
+    let t = translate(&routing(), &tun_options()).unwrap();
+    check(&t.json).unwrap();
+    let cfg = value(&t);
+    let rules = cfg["route"]["rules"].as_array().unwrap();
+    assert!(
+        rules.iter().all(|r| r["port"] != json!([443])),
+        "pure shadowsocks UDP profile must not reject UDP/443: {rules:?}"
+    );
+
+    // 4. In a mixed profile (pure shadowsocks UDP node + VLESS UDP node), a
+    //    fixed rule targeting the pure shadowsocks node does NOT reject UDP/443,
+    //    while `selected` (which can switch across nodes at runtime) does.
+    let mut mixed = routing();
+    mixed.nodes[1] = contract().nodes[0].clone();
+    mixed.nodes[1].id = "node-b".into();
+    let t = translate(
+        &mixed,
+        &Options {
+            tun: Some(mobile_tun(false)),
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    check(&t.json).unwrap();
+    let cfg = value(&t);
+    let mut mixed_ss_rule = mixed.clone();
+    mixed_ss_rule.routing.rules = vec![crate::profile::RoutingRule {
+        id: "ss-fixed".into(),
+        matcher: RoutingMatch {
+            domain_suffixes: vec!["quic-native.example".into()],
+            ..RoutingMatch::default()
+        },
+        action: RoutingAction {
+            kind: "proxy".into(),
+            target: "node".into(),
+            node_id: "node-a".into(),
+        },
+        baseline: false,
+    }];
+    let t_ss = translate(
+        &mixed_ss_rule,
+        &Options {
+            tun: Some(mobile_tun(false)),
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    check(&t_ss.json).unwrap();
+    let ss_rules = value(&t_ss)["route"]["rules"].as_array().unwrap().clone();
+    assert_eq!(
+        ss_rules
+            .iter()
+            .filter(|r| r["domain_suffix"] == json!([".quic-native.example"]))
+            .count(),
+        1,
+        "fixed rule to pure shadowsocks node must not get a UDP/443 pre-reject"
+    );
+    assert_eq!(
+        cfg["route"]["rules"].as_array().unwrap().last().unwrap(),
+        &json!({
+            "inbound": [TUN_INBOUND_TAG],
+            "network": ["udp"],
+            "port": [443],
+            "action": "reject",
+            "method": "default",
+        })
+    );
+}

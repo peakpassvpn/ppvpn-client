@@ -376,8 +376,9 @@ impl Engine {
     }
 
     /// The system goes to sleep (4.7): sail's timed checks and updates
-    /// wait until `wake`. Nothing while not running. A `wake` that does not
-    /// come within a minute awake is done by the instance itself.
+    /// wait until `wake`. Nothing while not running. On desktop platforms, a
+    /// `wake` that does not come within three minutes awake is done by the
+    /// instance itself; in-process mobile hosts deliver `wake` directly.
     pub async fn sleep(&self) {
         self.inner.host_sleep();
     }

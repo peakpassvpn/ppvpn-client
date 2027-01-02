@@ -35,8 +35,21 @@ enum LogKind { client, core }
 enum LogDay { today, yesterday }
 
 /// Privileged service rotating logs (`crates/service/src/logfile.rs`):
-/// `/Library/Logs/PPVPN` on macOS, `%ProgramData%\PPVPN\logs` on Windows.
-enum ServiceLogKind { enhancedCore, service }
+/// `/Library/Logs/PPVPN` on macOS, `%ProgramData%\PPVPN\logs` on Windows;
+/// mobile packet-tunnel logs (`crates/tunnel-host/src/log.rs`):
+/// `<app_dir>/tunnel-state/logs` on iOS and Android.
+enum ServiceLogKind { enhancedCore, service, tunnelCore, tunnelHost }
+
+bool get _isMobilePlatform =>
+    Platform.isIOS ||
+    Platform.isAndroid ||
+    defaultTargetPlatform == TargetPlatform.iOS ||
+    defaultTargetPlatform == TargetPlatform.android;
+
+List<ServiceLogKind> availableServiceLogKinds({bool? mobile}) =>
+    (mobile ?? _isMobilePlatform)
+    ? const [ServiceLogKind.tunnelCore, ServiceLogKind.tunnelHost]
+    : const [ServiceLogKind.enhancedCore, ServiceLogKind.service];
 
 /// crates/desktop's daily file, e.g. `ppvpn-client.2026-10-21.log`, dated
 /// in UTC.
@@ -46,19 +59,31 @@ String logFileName(LogKind kind, LogDay day, DateTime nowUtc) {
   return 'ppvpn-${kind.name}.${date.year}-${two(date.month)}-${two(date.day)}.log';
 }
 
-/// crates/service's size-rotated log file (`ppvpn-core.log`, `ppvpn-service.log`).
+/// crates/service's (`ppvpn-core.log`, `ppvpn-service.log`) or
+/// crates/tunnel-host's (`ppvpn-core.log`, `tunnel-host.log`) size-rotated log file.
 String serviceLogFileName(ServiceLogKind kind) => switch (kind) {
-  ServiceLogKind.enhancedCore => 'ppvpn-core.log',
+  ServiceLogKind.enhancedCore || ServiceLogKind.tunnelCore => 'ppvpn-core.log',
   ServiceLogKind.service => 'ppvpn-service.log',
+  ServiceLogKind.tunnelHost => 'tunnel-host.log',
 };
 
 String serviceLogStringKey(ServiceLogKind kind) => switch (kind) {
   ServiceLogKind.enhancedCore => 'enhancedCore',
   ServiceLogKind.service => 'serviceLog',
+  ServiceLogKind.tunnelCore => 'tunnelCore',
+  ServiceLogKind.tunnelHost => 'tunnelHost',
 };
 
-/// Default privileged service log directory on desktop platforms.
-String? defaultServiceLogDir() {
+/// Default privileged service log directory on desktop platforms, or the
+/// packet-tunnel log directory (`<app_dir>/tunnel-state/logs`) on iOS and
+/// Android derived from [clientLogDir] (`<app_dir>/logs`).
+String? defaultServiceLogDir({String? clientLogDir}) {
+  if (_isMobilePlatform) {
+    if (clientLogDir == null || clientLogDir.isEmpty) return null;
+    final appDir = Directory(clientLogDir).parent.path;
+    final sep = Platform.pathSeparator;
+    return '$appDir${sep}tunnel-state${sep}logs';
+  }
   if (Platform.isMacOS) return '/Library/Logs/PPVPN';
   if (Platform.isWindows) {
     final programData = Platform.environment['ProgramData'] ?? r'C:\ProgramData';
@@ -212,11 +237,12 @@ class _LogsPageState extends State<LogsPage> {
     if (samplePage != null) {
       // Screenshot mode: fixed lines, no file is read.
       _dir = widget.clientLogDirOverride ?? sampleLogDir;
-      _serviceDir = widget.serviceLogDirOverride ?? defaultServiceLogDir();
+      _serviceDir =
+          widget.serviceLogDirOverride ??
+          defaultServiceLogDir(clientLogDir: _dir);
       _lines.addAll(sampleLogLines);
       return;
     }
-    _serviceDir = widget.serviceLogDirOverride ?? defaultServiceLogDir();
     if (widget.clientLogDirOverride != null) {
       _dir = widget.clientLogDirOverride;
     } else {
@@ -224,9 +250,13 @@ class _LogsPageState extends State<LogsPage> {
         _dir = rust.logDir();
       } catch (error) {
         debugPrint('log_dir: $error');
+        _serviceDir = widget.serviceLogDirOverride ?? defaultServiceLogDir();
         return;
       }
     }
+    _serviceDir =
+        widget.serviceLogDirOverride ??
+        defaultServiceLogDir(clientLogDir: _dir);
     _timer = Timer.periodic(_pollEvery, (_) => unawaited(_poll()));
     unawaited(_poll());
   }
@@ -345,6 +375,7 @@ class _LogsPageState extends State<LogsPage> {
   /// file is not there (yet). Arguments go to the program as they are; no
   /// shell.
   Future<void> _reveal() async {
+    if (_isMobilePlatform) return;
     final dir = _activeDir;
     final path = _path;
     if (dir == null || path == null) return;
@@ -384,7 +415,7 @@ class _LogsPageState extends State<LogsPage> {
               onSelectService: _selectService,
               following: _following,
               onFollow: _follow,
-              onReveal: _activeDir == null ? null : _reveal,
+              onReveal: (!_isMobilePlatform && _activeDir != null) ? _reveal : null,
             ),
             Expanded(
               child: Padding(
@@ -480,7 +511,9 @@ class _Tools extends StatelessWidget {
         ? s('revealWin')
         : s('revealLinux');
     final canReveal =
-        Platform.isMacOS || Platform.isWindows || Platform.isLinux;
+        !_isMobilePlatform &&
+        (Platform.isMacOS || Platform.isWindows || Platform.isLinux);
+    final serviceKinds = availableServiceLogKinds();
     return Padding(
       padding: EdgeInsets.fromLTRB(inset, 8, inset, 12),
       child: LayoutBuilder(
@@ -505,7 +538,7 @@ class _Tools extends StatelessWidget {
               if (showServiceLogs)
                 FItemGroup(
                   children: [
-                    for (final sk in ServiceLogKind.values)
+                    for (final sk in serviceKinds)
                       FItem(
                         selected: serviceKind == sk,
                         title: Text(serviceLabel(sk)),
