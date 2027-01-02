@@ -38,12 +38,26 @@ const MAX_COOLDOWN: Duration = Duration::from_secs(30);
 /// Active transport tier for one control-plane origin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryTier {
-    /// Normal `reqwest` fast path (system DNS / OS proxy minus self-proxy).
+    /// Normal `reqwest` fast path (direct first; foreign OS proxy fallback when direct & Tier 1 fail).
     Direct = 0,
     /// IP-addressed DoH + ECH (or ECH GREASE) over physically bound sockets.
     DohEch = 1,
     /// Out-of-band proxy ingress relay with end-to-end WebPKI TLS.
     BootstrapRelay = 2,
+}
+
+/// Outcome of attempting physical-path recovery before falling back to a
+/// foreign OS system proxy and/or Tier 2 [`RecoveryTier::BootstrapRelay`].
+pub(crate) enum PreRelayOutcome {
+    /// Request succeeded on an elevated physical/relay tier.
+    Recovered(RecoveryResponse),
+    /// Eligible to try a foreign OS system proxy next, then Tier 2 (`try_relay`).
+    Continue {
+        error: RecoveryError,
+        try_relay: bool,
+    },
+    /// Request failed after bytes may have been written (or generation changed); do not replay.
+    Abort(RecoveryError),
 }
 
 /// Optional test hook overriding DoH lookup for deterministic L1/L2 tests.
@@ -54,6 +68,7 @@ struct RecoveryState {
     tier: RecoveryTier,
     promoted_at: Option<Instant>,
     cooldown_until: Option<Instant>,
+    cooldown_had_relay: bool,
     consecutive_failures: u32,
     generation: u64,
 }
@@ -64,6 +79,7 @@ impl Default for RecoveryState {
             tier: RecoveryTier::Direct,
             promoted_at: None,
             cooldown_until: None,
+            cooldown_had_relay: false,
             consecutive_failures: 0,
             generation: 0,
         }
@@ -90,6 +106,7 @@ impl RecoveryState {
         }
         self.consecutive_failures = 0;
         self.cooldown_until = None;
+        self.cooldown_had_relay = false;
         if tier == RecoveryTier::Direct {
             self.tier = RecoveryTier::Direct;
             self.promoted_at = None;
@@ -100,7 +117,7 @@ impl RecoveryState {
         }
     }
 
-    fn record_total_failure(&mut self, start_gen: u64, now: Instant) {
+    fn record_total_failure(&mut self, start_gen: u64, had_relay: bool, now: Instant) {
         if self.generation != start_gen {
             return;
         }
@@ -110,9 +127,15 @@ impl RecoveryState {
             .saturating_mul(1u32 << exp)
             .min(MAX_COOLDOWN);
         self.cooldown_until = Some(now + backoff);
+        self.cooldown_had_relay = had_relay;
     }
 
-    fn in_cooldown(&self, now: Instant) -> bool {
+    fn in_cooldown(&mut self, has_relay: bool, now: Instant) -> bool {
+        if self.cooldown_until.is_some() && !self.cooldown_had_relay && has_relay {
+            self.cooldown_until = None;
+            self.consecutive_failures = 0;
+            return false;
+        }
         self.cooldown_until.is_some_and(|until| now < until)
     }
 
@@ -121,6 +144,7 @@ impl RecoveryState {
         self.tier = RecoveryTier::Direct;
         self.promoted_at = None;
         self.cooldown_until = None;
+        self.cooldown_had_relay = false;
         self.consecutive_failures = 0;
     }
 }
@@ -270,25 +294,29 @@ impl RecoveryOrigin {
     }
 
     pub(crate) fn in_cooldown(&self) -> bool {
+        let has_relay = self.has_relay();
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .in_cooldown(Instant::now())
+            .in_cooldown(has_relay, Instant::now())
     }
 
     /// Sends `request` directly through the currently remembered recovery tier
-    /// (`DohEch` or `BootstrapRelay`), escalating across remaining tiers on
-    /// eligible failures.
-    pub(crate) async fn execute_elevated(
+    /// (`DohEch` or `BootstrapRelay`), returning [`PreRelayOutcome::Continue`]
+    /// on retryable failures so the caller can try a foreign OS system proxy
+    /// before escalating to Tier 2 [`RecoveryTier::BootstrapRelay`].
+    pub(crate) async fn try_elevated_before_sysproxy(
         &self,
         request: &BufferedRequest,
         initial_tier: RecoveryTier,
         start_gen: u64,
-    ) -> Result<RecoveryResponse, RecoveryError> {
+    ) -> PreRelayOutcome {
         let result = match initial_tier {
             RecoveryTier::DohEch => self.send_doh_ech(request).await,
             RecoveryTier::BootstrapRelay => self.send_relay(request).await,
-            RecoveryTier::Direct => unreachable!("execute_elevated requires elevated tier"),
+            RecoveryTier::Direct => {
+                unreachable!("try_elevated_before_sysproxy requires elevated tier")
+            }
         };
         match result {
             Ok(resp) => {
@@ -296,36 +324,74 @@ impl RecoveryOrigin {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .promote(initial_tier, start_gen, Instant::now());
-                Ok(resp)
+                PreRelayOutcome::Recovered(resp)
             }
-            Err(err) if !err.may_retry(request) => Err(err),
-            Err(first_err) => {
-                let fallback = match initial_tier {
-                    RecoveryTier::DohEch => RecoveryTier::BootstrapRelay,
-                    RecoveryTier::BootstrapRelay => RecoveryTier::DohEch,
-                    RecoveryTier::Direct => unreachable!(),
-                };
-                self.recover_from_direct_failure(request, start_gen, Some(fallback), first_err)
-                    .await
-            }
+            Err(err) if !err.may_retry(request) => PreRelayOutcome::Abort(err),
+            Err(first_err) => match initial_tier {
+                RecoveryTier::DohEch => PreRelayOutcome::Continue {
+                    error: first_err,
+                    try_relay: true,
+                },
+                RecoveryTier::BootstrapRelay => {
+                    // Relay failed before writing HTTP bytes: probe Tier 1 physical DoH/ECH
+                    // before falling back to any foreign OS system proxy.
+                    let _guard = self.flight.lock().await;
+                    if self.generation() != start_gen {
+                        return PreRelayOutcome::Abort(first_err);
+                    }
+                    if !self.is_enabled() {
+                        return PreRelayOutcome::Continue {
+                            error: first_err,
+                            try_relay: false,
+                        };
+                    }
+                    match self.send_doh_ech(request).await {
+                        Ok(resp) => {
+                            tracing::info!(
+                                host = %request.url.host_str().unwrap_or_default(),
+                                tier = ?RecoveryTier::DohEch,
+                                "control-plane recovery succeeded"
+                            );
+                            self.state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .promote(RecoveryTier::DohEch, start_gen, Instant::now());
+                            PreRelayOutcome::Recovered(resp)
+                        }
+                        Err(err) if !err.may_retry(request) => PreRelayOutcome::Abort(err),
+                        Err(err) => PreRelayOutcome::Continue {
+                            error: err,
+                            try_relay: false,
+                        },
+                    }
+                }
+                RecoveryTier::Direct => unreachable!(),
+            },
         }
     }
 
-    /// Single-flight recovery entry point invoked after a Tier 0 failure.
-    pub(crate) async fn recover_after_direct_failure(
+    /// Single-flight Tier 1 (`DohEch`) recovery step invoked after a Tier 0
+    /// (`Direct`) transport failure, before any foreign OS system proxy or
+    /// Tier 2 (`BootstrapRelay`) fallback.
+    pub(crate) async fn try_tier1_after_direct_failure(
         &self,
         request: &BufferedRequest,
         start_gen: u64,
         direct_error: String,
-    ) -> Result<RecoveryResponse, RecoveryError> {
+    ) -> PreRelayOutcome {
         let _guard = self.flight.lock().await;
         let now = Instant::now();
+        let has_relay = self.has_relay();
         let (active_tier, in_cooldown, cur_gen) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            (st.active_tier(now), st.in_cooldown(now), st.generation)
+            (
+                st.active_tier(now),
+                st.in_cooldown(has_relay, now),
+                st.generation,
+            )
         };
         if cur_gen != start_gen {
-            return Err(RecoveryError::PreWrite(direct_error));
+            return PreRelayOutcome::Abort(RecoveryError::PreWrite(direct_error));
         }
         // Coalesce concurrent failures onto the tier a sibling request just promoted.
         if active_tier != RecoveryTier::Direct {
@@ -335,66 +401,107 @@ impl RecoveryOrigin {
                 RecoveryTier::Direct => unreachable!(),
             };
             match res {
-                Ok(resp) => return Ok(resp),
-                Err(err) if !err.may_retry(request) => return Err(err),
+                Ok(resp) => return PreRelayOutcome::Recovered(resp),
+                Err(err) if !err.may_retry(request) => return PreRelayOutcome::Abort(err),
+                Err(err) if active_tier == RecoveryTier::DohEch => {
+                    return PreRelayOutcome::Continue {
+                        error: err,
+                        try_relay: true,
+                    };
+                }
                 Err(_) => {}
             }
         } else if in_cooldown {
-            return Err(RecoveryError::PreWrite(format!(
-                "control-plane recovery cooling down: {direct_error}"
-            )));
+            return PreRelayOutcome::Continue {
+                error: RecoveryError::PreWrite(format!(
+                    "control-plane recovery cooling down: {direct_error}"
+                )),
+                try_relay: false,
+            };
         }
-        self.recover_from_direct_failure(
-            request,
-            start_gen,
-            None,
-            RecoveryError::PreWrite(direct_error),
-        )
-        .await
+
+        if !self.is_enabled() {
+            return PreRelayOutcome::Continue {
+                error: RecoveryError::PreWrite(direct_error),
+                try_relay: true,
+            };
+        }
+
+        match self.send_doh_ech(request).await {
+            Ok(resp) => {
+                tracing::info!(
+                    host = %request.url.host_str().unwrap_or_default(),
+                    tier = ?RecoveryTier::DohEch,
+                    "control-plane recovery succeeded"
+                );
+                self.state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .promote(RecoveryTier::DohEch, start_gen, Instant::now());
+                PreRelayOutcome::Recovered(resp)
+            }
+            Err(err) => {
+                let retryable = err.may_retry(request);
+                tracing::warn!(
+                    host = %request.url.host_str().unwrap_or_default(),
+                    tier = ?RecoveryTier::DohEch,
+                    retryable,
+                    error = %err.clone().into_message(),
+                    "control-plane recovery tier failed"
+                );
+                if !retryable {
+                    PreRelayOutcome::Abort(err)
+                } else {
+                    PreRelayOutcome::Continue {
+                        error: err,
+                        try_relay: true,
+                    }
+                }
+            }
+        }
     }
 
-    async fn recover_from_direct_failure(
+    /// Final Tier 2 (`BootstrapRelay`) recovery step after Tier 0, Tier 1, and
+    /// any foreign OS system proxy fallback failed; records total-failure
+    /// cooldown backoff if all available tiers fail.
+    pub(crate) async fn finish_with_relay_or_fail(
         &self,
         request: &BufferedRequest,
         start_gen: u64,
-        only_tier: Option<RecoveryTier>,
         prior_error: RecoveryError,
+        try_relay: bool,
     ) -> Result<RecoveryResponse, RecoveryError> {
-        let order: &[RecoveryTier] = match only_tier {
-            Some(RecoveryTier::BootstrapRelay) => &[RecoveryTier::BootstrapRelay],
-            Some(RecoveryTier::DohEch) => &[RecoveryTier::DohEch],
-            _ => &[RecoveryTier::DohEch, RecoveryTier::BootstrapRelay],
+        let _guard = self.flight.lock().await;
+        let now = Instant::now();
+        let has_relay = self.has_relay();
+        let (in_cooldown, cur_gen) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (st.in_cooldown(has_relay, now), st.generation)
         };
+        if cur_gen != start_gen || in_cooldown {
+            return Err(prior_error);
+        }
+
         let mut last_error = prior_error;
-        for &tier in order {
-            let attempt = match tier {
-                RecoveryTier::DohEch => self.send_doh_ech(request).await,
-                RecoveryTier::BootstrapRelay => {
-                    if !self.has_relay() {
-                        continue;
-                    }
-                    self.send_relay(request).await
-                }
-                RecoveryTier::Direct => continue,
-            };
-            match attempt {
+        if try_relay && has_relay {
+            match self.send_relay(request).await {
                 Ok(resp) => {
                     tracing::info!(
                         host = %request.url.host_str().unwrap_or_default(),
-                        tier = ?tier,
+                        tier = ?RecoveryTier::BootstrapRelay,
                         "control-plane recovery succeeded"
                     );
                     self.state
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .promote(tier, start_gen, Instant::now());
+                        .promote(RecoveryTier::BootstrapRelay, start_gen, Instant::now());
                     return Ok(resp);
                 }
                 Err(err) => {
                     let retryable = err.may_retry(request);
                     tracing::warn!(
                         host = %request.url.host_str().unwrap_or_default(),
-                        tier = ?tier,
+                        tier = ?RecoveryTier::BootstrapRelay,
                         retryable,
                         error = %err.clone().into_message(),
                         "control-plane recovery tier failed"
@@ -406,10 +513,11 @@ impl RecoveryOrigin {
                 }
             }
         }
+
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .record_total_failure(start_gen, Instant::now());
+            .record_total_failure(start_gen, has_relay, Instant::now());
         Err(last_error)
     }
 
@@ -681,18 +789,21 @@ mod tests {
         st.promote(RecoveryTier::BootstrapRelay, g0, t0);
         st.reset_for_network_change();
         assert_eq!(st.active_tier(t0), RecoveryTier::Direct);
-        assert!(!st.in_cooldown(t0));
+        assert!(!st.in_cooldown(false, t0));
         st.promote(RecoveryTier::BootstrapRelay, g0, t0);
         assert_eq!(st.active_tier(t0), RecoveryTier::Direct);
 
         // Cooldown backs off exponentially and caps at MAX_COOLDOWN.
         let g1 = st.generation;
         for _ in 0..10 {
-            st.record_total_failure(g1, t0);
+            st.record_total_failure(g1, false, t0);
         }
-        assert!(st.in_cooldown(t0 + MAX_COOLDOWN - Duration::from_millis(1)));
-        assert!(!st.in_cooldown(t0 + MAX_COOLDOWN));
+        assert!(st.in_cooldown(false, t0 + MAX_COOLDOWN - Duration::from_millis(1)));
+        assert!(!st.in_cooldown(false, t0 + MAX_COOLDOWN));
+        // Becoming relay-capable clears a pre-relay cooldown immediately.
+        st.record_total_failure(g1, false, t0);
+        assert!(!st.in_cooldown(true, t0 + Duration::from_millis(10)));
         st.reset_for_network_change();
-        assert!(!st.in_cooldown(t0));
+        assert!(!st.in_cooldown(false, t0));
     }
 }

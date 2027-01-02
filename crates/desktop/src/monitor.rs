@@ -219,9 +219,6 @@ impl Client {
         self.set_replaced_routes(replaced_routes);
         // Compatible mode: re-enable the endpoint after a core restart.
         self.compat.reconcile().await;
-        self.auth
-            .api()
-            .set_self_proxy_endpoint(self.compat.active_endpoint());
     }
 }
 

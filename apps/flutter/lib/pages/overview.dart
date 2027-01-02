@@ -14,6 +14,7 @@ import 'dart:async';
 import 'package:flutter/widgets.dart';
 import 'package:flutter/foundation.dart';
 import 'package:forui/forui.dart';
+import 'package:material_ui/material_ui.dart' show Tooltip;
 
 import '../app_state.dart';
 import '../connection_failure.dart';
@@ -304,7 +305,7 @@ class _Hero extends StatelessWidget {
               children: [
                 Row(
                   children: [
-                    _Orb(snapshot: snapshot),
+                    _Orb(app: app, snapshot: snapshot),
                     const SizedBox(width: 16),
                     Expanded(
                       child: Column(
@@ -403,72 +404,249 @@ class _Hero extends StatelessWidget {
   }
 }
 
-class _Orb extends StatelessWidget {
-  const _Orb({required this.snapshot});
+/// Accessibility label and tooltip hint for the desktop status [_Orb].
+String desktopOrbLabel(AppState app, rust.UiSnapshot snapshot) {
+  final s = S.current;
+  final phase = snapshot.phase;
+  if (isBusy(phase) ||
+      snapshot.auth != rust.UiAuth.signedIn ||
+      LimitedAccess.of(snapshot) != null) {
+    return statusTitle(snapshot);
+  }
+  if (phase == rust.UiPhase.connected) return s('disconnectBtn');
+  if (enhancedActive(snapshot) && snapshot.killSwitchBlocked) {
+    return s('disconnectRestore');
+  }
+  final targetMode = app.preferredDesktopMode;
+  if (phase == rust.UiPhase.contended &&
+      snapshot.connectionMode == targetMode &&
+      snapshot.canTakeOver) {
+    return s('takeOver');
+  }
+  return s(
+    targetMode == rust.UiConnectionMode.enhanced
+        ? 'orbConnectEnhanced'
+        : 'orbConnectCompat',
+  );
+}
 
+class _Orb extends StatefulWidget {
+  const _Orb({required this.app, required this.snapshot});
+
+  final AppState app;
   final rust.UiSnapshot snapshot;
+
+  @override
+  State<_Orb> createState() => _OrbState();
+}
+
+class _OrbState extends State<_Orb> {
+  bool _hovered = false;
+  bool _focused = false;
+  bool _pressed = false;
+  Timer? _releaseTimer;
+  DateTime _pressedAt = DateTime.now();
+
+  bool get _enabled =>
+      widget.snapshot.auth == rust.UiAuth.signedIn &&
+      !isBusy(widget.snapshot.phase) &&
+      LimitedAccess.of(widget.snapshot) == null;
+
+  @override
+  void didUpdateWidget(_Orb oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!_enabled && (_pressed || _hovered || _focused)) {
+      _releaseTimer?.cancel();
+      _pressed = false;
+      _hovered = false;
+      _focused = false;
+    }
+  }
+
+  @override
+  void dispose() {
+    _releaseTimer?.cancel();
+    super.dispose();
+  }
+
+  void _down() {
+    _releaseTimer?.cancel();
+    _pressedAt = DateTime.now();
+    setState(() => _pressed = true);
+  }
+
+  void _up() {
+    if (!_pressed || !mounted) return;
+    final left = Pressable.minPress - DateTime.now().difference(_pressedAt);
+    if (left <= Duration.zero) {
+      setState(() => _pressed = false);
+    } else {
+      _releaseTimer?.cancel();
+      _releaseTimer = Timer(left, () {
+        if (mounted) setState(() => _pressed = false);
+      });
+    }
+  }
+
+  void _activate() {
+    if (!_enabled) return;
+    final snapshot = widget.snapshot;
+    final app = widget.app;
+    final phase = snapshot.phase;
+    if (phase == rust.UiPhase.connected ||
+        (enhancedActive(snapshot) && snapshot.killSwitchBlocked)) {
+      unawaited(app.disconnect());
+      return;
+    }
+    final targetMode = app.preferredDesktopMode;
+    if (targetMode == rust.UiConnectionMode.enhanced &&
+        !snapshot.serviceInstalled) {
+      unawaited(turnOnEnhanced(context, app));
+      return;
+    }
+    if (phase == rust.UiPhase.contended &&
+        snapshot.connectionMode == targetMode &&
+        snapshot.canTakeOver) {
+      unawaited(app.takeOver());
+      return;
+    }
+    if ((phase == rust.UiPhase.error || phase == rust.UiPhase.contended) &&
+        snapshot.connectionMode == targetMode) {
+      unawaited(app.retry());
+      return;
+    }
+    if (targetMode == rust.UiConnectionMode.enhanced) {
+      unawaited(turnOnEnhanced(context, app));
+    } else {
+      unawaited(app.connectIn(rust.UiConnectionMode.compatible));
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     final t = Tokens.of(context);
+    final snapshot = widget.snapshot;
     final phase = snapshot.phase;
     final connected = phase == rust.UiPhase.connected;
     final busy = isBusy(phase);
+    final enabled = _enabled;
+    final activeHover = enabled && (_hovered || _pressed);
+    final activePress = enabled && _pressed;
     final tone = statusColor(t, snapshot);
     final light = t.brightness == Brightness.light;
-    return SizedBox(
-      width: Tokens.orbSize,
-      height: Tokens.orbSize,
-      child: Stack(
-        alignment: Alignment.center,
-        children: [
-          AnimatedContainer(
-            duration: Tokens.motion(context, Tokens.motionBase),
-            curve: Tokens.motionCurve,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              gradient: connected && light ? Tokens.connectedOrb : null,
-              color: connected && light ? null : tone.withValues(alpha: 0.10),
-              border: connected && light
-                  ? null
-                  : Border.all(color: tone.withValues(alpha: 0.25)),
-              boxShadow: [
-                BoxShadow(color: tone.withValues(alpha: 0.12), spreadRadius: 6),
-                BoxShadow(
-                  color: tone.withValues(alpha: 0.06),
-                  spreadRadius: 13,
-                ),
-                if (connected && light)
+    final label = desktopOrbLabel(widget.app, snapshot);
+
+    final face = AnimatedScale(
+      scale: activePress ? 0.94 : (activeHover ? 1.03 : 1.0),
+      duration: Tokens.motion(context, Tokens.motionFast),
+      curve: Tokens.motionFastCurve,
+      child: SizedBox(
+        width: Tokens.orbSize,
+        height: Tokens.orbSize,
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            AnimatedContainer(
+              duration: Tokens.motion(context, Tokens.motionBase),
+              curve: Tokens.motionCurve,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                gradient: connected && light ? Tokens.connectedOrb : null,
+                color: connected && light
+                    ? null
+                    : tone.withValues(alpha: activeHover ? 0.16 : 0.10),
+                border: _focused && enabled
+                    ? Border.all(color: t.accent, width: 2)
+                    : connected && light
+                    ? null
+                    : Border.all(
+                        color: tone.withValues(alpha: activeHover ? 0.42 : 0.25),
+                      ),
+                boxShadow: [
                   BoxShadow(
-                    color: tone.withValues(alpha: 0.30),
-                    offset: const Offset(0, 6),
-                    blurRadius: 16,
+                    color: tone.withValues(alpha: activeHover ? 0.18 : 0.12),
+                    spreadRadius: 6,
                   ),
-              ],
-            ),
-          ),
-          if (busy) Spinner(color: tone, size: Tokens.orbSize),
-          Swap(
-            id: (
-              problem:
-                  phase == rust.UiPhase.error ||
-                  phase == rust.UiPhase.contended,
-              off: phase == rust.UiPhase.off,
-              tone: tone,
-            ),
-            alignment: Alignment.center,
-            child:
-                phase == rust.UiPhase.error || phase == rust.UiPhase.contended
-                ? Icon(AppIcons.circleAlert, size: 26, color: tone)
-                : phase == rust.UiPhase.off
-                ? Icon(AppIcons.link2Off, size: 24, color: tone)
-                : ShieldCheckIcon(
-                    size: 26,
-                    stroke: 2.2,
-                    color: connected && light ? const Color(0xFFFFFFFF) : tone,
+                  BoxShadow(
+                    color: tone.withValues(alpha: activeHover ? 0.10 : 0.06),
+                    spreadRadius: 13,
                   ),
+                  if (connected && light)
+                    BoxShadow(
+                      color: tone.withValues(alpha: 0.30),
+                      offset: const Offset(0, 6),
+                      blurRadius: 16,
+                    ),
+                ],
+              ),
+            ),
+            if (busy) Spinner(color: tone, size: Tokens.orbSize),
+            Swap(
+              id: (
+                problem:
+                    phase == rust.UiPhase.error ||
+                    phase == rust.UiPhase.contended,
+                off: phase == rust.UiPhase.off,
+                tone: tone,
+              ),
+              alignment: Alignment.center,
+              child:
+                  phase == rust.UiPhase.error || phase == rust.UiPhase.contended
+                  ? Icon(AppIcons.circleAlert, size: 26, color: tone)
+                  : phase == rust.UiPhase.off
+                  ? Icon(AppIcons.link2Off, size: 24, color: tone)
+                  : ShieldCheckIcon(
+                      size: 26,
+                      stroke: 2.2,
+                      color: connected && light ? const Color(0xFFFFFFFF) : tone,
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (!enabled) {
+      return Semantics(
+        key: const ValueKey('desktop-status-orb'),
+        button: true,
+        enabled: false,
+        label: label,
+        child: MouseRegion(
+          cursor: SystemMouseCursors.basic,
+          child: ExcludeSemantics(child: face),
+        ),
+      );
+    }
+
+    return Tooltip(
+      message: label,
+      excludeFromSemantics: true,
+      waitDuration: const Duration(milliseconds: 350),
+      child: Semantics(
+        key: const ValueKey('desktop-status-orb'),
+        button: true,
+        enabled: true,
+        label: label,
+        child: FocusableActionDetector(
+          enabled: true,
+          mouseCursor: SystemMouseCursors.click,
+          onShowHoverHighlight: (value) => setState(() => _hovered = value),
+          onShowFocusHighlight: (value) => setState(() => _focused = value),
+          actions: {
+            ActivateIntent: CallbackAction<ActivateIntent>(
+              onInvoke: (_) => _activate(),
+            ),
+          },
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: _activate,
+            onTapDown: (_) => _down(),
+            onTapUp: (_) => _up(),
+            onTapCancel: _up,
+            child: ExcludeSemantics(child: face),
           ),
-        ],
+        ),
       ),
     );
   }

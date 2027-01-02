@@ -64,6 +64,9 @@ pub(crate) struct ForeignProxy {
 }
 
 pub(crate) type StateSink = Arc<dyn Fn(CompatState) + Send + Sync>;
+/// Synchronous hook updating the client's self-proxy loopback exclusion
+/// *before* OS proxy settings are written and clearing it *after* restore.
+pub(crate) type EndpointSink = Arc<dyn Fn(Option<(String, u16)>) + Send + Sync>;
 
 #[derive(Serialize, Deserialize)]
 struct Backup {
@@ -92,6 +95,7 @@ struct Inner {
     backup_path: PathBuf,
     endpoint_path: PathBuf,
     on_state: StateSink,
+    on_endpoint: EndpointSink,
     operation: tokio::sync::Mutex<()>,
     data: Mutex<Data>,
 }
@@ -134,6 +138,7 @@ impl Compat {
         writer: Arc<dyn SystemProxyWriter>,
         standard: StandardCore,
         on_state: StateSink,
+        on_endpoint: EndpointSink,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -142,6 +147,7 @@ impl Compat {
                 backup_path: PathBuf::from(&config.data_dir).join(BACKUP_FILE),
                 endpoint_path: PathBuf::from(&config.data_dir).join(ENDPOINT_FILE),
                 on_state,
+                on_endpoint,
                 operation: tokio::sync::Mutex::new(()),
                 data: Mutex::new(Data {
                     state: CompatState::default(),
@@ -236,15 +242,6 @@ impl Compat {
         inner.clear_dead_endpoint().await;
     }
 
-    /// The active OS system-proxy `(host, port)` owned by compatible mode, if connected.
-    pub(crate) fn active_endpoint(&self) -> Option<(String, u16)> {
-        self.inner.with_data(|data| {
-            (data.state.phase == ConnectionPhase::On)
-                .then(|| data.endpoint.clone())
-                .flatten()
-        })
-    }
-
     /// While connected: after a standard-core restart the endpoint comes up
     /// disabled (and possibly on another port); re-enable it and rewrite the
     /// OS settings when the port moved, only while the previous endpoint is
@@ -298,9 +295,11 @@ impl Compat {
             current.0,
             current.1
         );
+        (inner.on_endpoint)(Some(current.clone()));
         match inner.apply_os(&current).await {
             Ok(_) => inner.with_data(|data| data.endpoint = Some(current)),
             Err(info) => {
+                (inner.on_endpoint)(Some(previous));
                 inner.set_state(ConnectionPhase::Error, Some(info), true);
             }
         }
@@ -370,10 +369,15 @@ impl Inner {
         let endpoint = status
             .endpoint()
             .ok_or_else(|| failed("SYSTEM_PROXY_NOT_LISTENING", true))?;
-        let previous = self.apply_os(&endpoint).await.map_err(|info| {
-            let retryable = info.code != ErrorCode::SystemProxyUnavailable;
-            (info, retryable)
-        })?;
+        (self.on_endpoint)(Some(endpoint.clone()));
+        let previous = match self.apply_os(&endpoint).await {
+            Ok(previous) => previous,
+            Err(info) => {
+                (self.on_endpoint)(None);
+                let retryable = info.code != ErrorCode::SystemProxyUnavailable;
+                return Err((info, retryable));
+            }
+        };
         let foreign = match previous {
             Some((host, port))
                 if !(crate::sysproxy::is_loopback_host(&host) && port == endpoint.1) =>
@@ -432,6 +436,7 @@ impl Inner {
             data.foreign = None;
             data.taken_over_by = Some(ForeignProxy { owner });
         });
+        (self.on_endpoint)(None);
         self.set_state(
             ConnectionPhase::Error,
             Some(ClientErrorInfo::new(
@@ -479,9 +484,11 @@ impl Inner {
         }
     }
 
-    /// Restores the OS settings, then disables the endpoint (best effort).
+    /// Restores the OS settings, clears the self-proxy registration once our
+    /// port is no longer configured in the OS, then disables the endpoint.
     async fn tear_down(&self) -> Result<(), ClientErrorInfo> {
         let restored = self.restore_os().await;
+        (self.on_endpoint)(None);
         if let Ok(transport) = self.standard.transport() {
             if let Err(error) = core_ipc::set_system_proxy(transport.as_ref(), false).await {
                 tracing::info!(
@@ -515,13 +522,18 @@ impl Inner {
         let (host, port) = endpoint.clone();
         tokio::task::spawn_blocking(move || -> Result<Option<(String, u16)>, String> {
             let mut previous = None;
+            let mut prior_backup_raw = None;
             let endpoint = Some((host.clone(), port));
             let backup = match std::fs::read(&path) {
                 // Those are the user's own settings: keep them, only note
                 // where ours point now.
-                Ok(raw) => serde_json::from_slice::<Backup>(&raw)
-                    .ok()
-                    .map(|backup| Backup { endpoint, ..backup }),
+                Ok(raw) => {
+                    let parsed = serde_json::from_slice::<Backup>(&raw)
+                        .ok()
+                        .map(|backup| Backup { endpoint, ..backup });
+                    prior_backup_raw = Some(raw);
+                    parsed
+                }
                 Err(_) => {
                     let now = writer.snapshot()?;
                     let saved = crate::sysproxy::switch_off(&now, port);
@@ -551,7 +563,18 @@ impl Inner {
             if let Err(error) = std::fs::write(&endpoint_path, port.to_string()) {
                 tracing::info!("compatible mode: record endpoint port: {error}");
             }
-            writer.apply(&host, port).map(|()| previous)
+            match writer.apply(&host, port) {
+                Ok(()) => Ok(previous),
+                Err(error) => {
+                    if let Some(raw) = prior_backup_raw {
+                        let tmp = path.with_extension("json.tmp");
+                        if std::fs::write(&tmp, raw).is_ok() {
+                            let _ = std::fs::rename(&tmp, &path);
+                        }
+                    }
+                    Err(error)
+                }
+            }
         })
         .await
         .map_err(|error| ClientErrorInfo::new(ErrorCode::Internal, error.to_string()))?

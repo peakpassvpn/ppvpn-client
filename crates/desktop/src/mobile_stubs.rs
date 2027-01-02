@@ -84,6 +84,7 @@ pub(crate) mod compat {
     }
 
     pub(crate) type StateSink = Arc<dyn Fn(CompatState) + Send + Sync>;
+    pub(crate) type EndpointSink = Arc<dyn Fn(Option<(String, u16)>) + Send + Sync>;
 
     #[derive(Clone, Default)]
     pub(crate) struct Compat(());
@@ -94,6 +95,7 @@ pub(crate) mod compat {
             _writer: Arc<dyn SystemProxyWriter>,
             _standard: StandardCore,
             _on_state: StateSink,
+            _on_endpoint: EndpointSink,
         ) -> Self {
             Self(())
         }
@@ -112,10 +114,6 @@ pub(crate) mod compat {
         pub(crate) async fn restore_leftovers(&self) {}
 
         pub(crate) async fn clear_stale_proxy(&self) {}
-
-        pub(crate) fn active_endpoint(&self) -> Option<(String, u16)> {
-            None
-        }
 
         pub(crate) async fn reconcile(&self) {}
     }

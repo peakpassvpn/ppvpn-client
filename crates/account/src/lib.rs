@@ -67,6 +67,7 @@ pub mod internal {
             root_certs_der,
             host_addrs,
             disable_doh,
+            sysproxy_url: None,
         });
     }
 }
