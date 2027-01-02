@@ -40,11 +40,14 @@ enum LogDay { today, yesterday }
 /// `<app_dir>/tunnel-state/logs` on iOS and Android.
 enum ServiceLogKind { enhancedCore, service, tunnelCore, tunnelHost }
 
-bool get _isMobilePlatform =>
-    Platform.isIOS ||
-    Platform.isAndroid ||
-    defaultTargetPlatform == TargetPlatform.iOS ||
-    defaultTargetPlatform == TargetPlatform.android;
+bool get _isMobilePlatform => switch (debugDefaultTargetPlatformOverride) {
+  TargetPlatform.iOS || TargetPlatform.android => true,
+  TargetPlatform.macOS ||
+  TargetPlatform.windows ||
+  TargetPlatform.linux ||
+  TargetPlatform.fuchsia => false,
+  null => Platform.isIOS || Platform.isAndroid,
+};
 
 List<ServiceLogKind> availableServiceLogKinds({bool? mobile}) =>
     (mobile ?? _isMobilePlatform)
