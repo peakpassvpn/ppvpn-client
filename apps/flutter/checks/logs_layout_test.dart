@@ -1,6 +1,7 @@
 // Fixed log fixtures: no client, tunnel, file polling or external actions.
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -226,6 +227,16 @@ void main() {
         'ppvpn-service.log',
         'privileged service ready',
       ),
+      (
+        ServiceLogKind.tunnelCore,
+        'ppvpn-core.log',
+        'mobile packet tunnel core ready',
+      ),
+      (
+        ServiceLogKind.tunnelHost,
+        'tunnel-host.log',
+        'started: ppvpn-core mobile tunnel host',
+      ),
     ]) {
       expect(serviceLogFileName(kind), expectedName);
       final file = File('${temp.path}${Platform.pathSeparator}$expectedName');
@@ -236,4 +247,133 @@ void main() {
       expect(lines, [sampleLine]);
     }
   });
+
+  for (final platform in [TargetPlatform.iOS, TargetPlatform.android]) {
+    for (final language in [rust.UiLanguage.chinese, rust.UiLanguage.english]) {
+      testWidgets(
+        'mobile tunnel logs can be selected on phone layout ($platform $language)',
+        (tester) async {
+          final prevLanguage = Settings.language.value;
+          debugDefaultTargetPlatformOverride = platform;
+          samplePage = 'logs';
+          forcedBrightness = Brightness.light;
+          Settings.language.value = language;
+          addTearDown(() {
+            debugDefaultTargetPlatformOverride = null;
+            samplePage = null;
+            forcedBrightness = null;
+            Settings.language.value = prevLanguage;
+            tester.view.reset();
+          });
+          final s = S.current;
+          final sep = Platform.pathSeparator;
+
+          // Verify default mobile `<app_dir>/tunnel-state/logs` derivation from `<app_dir>/logs`.
+          expect(
+            defaultServiceLogDir(clientLogDir: '/var/tmp/mobile-app${sep}logs'),
+            '/var/tmp/mobile-app${sep}tunnel-state${sep}logs',
+          );
+
+          tester.view.devicePixelRatio = 1;
+          tester.view.physicalSize = const Size(375, 812);
+          tester.view.padding = const FakeViewPadding(top: 50, bottom: 34);
+
+          Widget buildMobileLogs({String? serviceLogDirOverride}) {
+            return AppearanceScope(
+              notifier: Settings.appearance,
+              child: WidgetsApp(
+                color: Tokens.light.accent,
+                localizationsDelegates: FLocalizations.localizationsDelegates,
+                supportedLocales: FLocalizations.supportedLocales,
+                locale: s.locale,
+                pageRouteBuilder: <T>(settings, builder) => PageRouteBuilder<T>(
+                  settings: settings,
+                  pageBuilder: (context, _, __) => builder(context),
+                ),
+                home: Builder(
+                  builder: (context) {
+                    final t = Tokens.of(context);
+                    return MediaQuery(
+                      data: MediaQuery.of(
+                        context,
+                      ).copyWith(disableAnimations: true),
+                      child: FTheme(
+                        data: t.forui,
+                        child: DefaultTextStyle(
+                          style: t.body,
+                          child: PhoneScaffold(
+                            title: s('logs'),
+                            back: true,
+                            child: LogsPage(
+                              clientLogDirOverride:
+                                  '/var/tmp/mobile-app${sep}logs',
+                              serviceLogDirOverride: serviceLogDirOverride,
+                            ),
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            );
+          }
+
+          // 1. Explicit `serviceLogDirOverride` on phone layout.
+          await tester.pumpWidget(
+            buildMobileLogs(
+              serviceLogDirOverride: '/var/tmp/mobile-tunnel-logs',
+            ),
+          );
+          await tester.pump(const Duration(milliseconds: 300));
+          expect(tester.takeException(), isNull);
+
+          // Desktop file-manager reveal buttons must never appear on mobile.
+          for (final key in ['revealMac', 'revealWin', 'revealLinux']) {
+            expect(find.text(s(key)), findsNothing);
+          }
+
+          await tester.tap(find.text('${s('client')} · ${s('today')}'));
+          await tester.pump(const Duration(milliseconds: 300));
+          expect(find.text(s('tunnelCore')), findsOneWidget);
+          expect(find.text(s('tunnelHost')), findsOneWidget);
+          expect(find.text(s('serviceLog')), findsNothing);
+
+          await tester.tap(find.text(s('tunnelCore')));
+          await tester.pump(const Duration(milliseconds: 300));
+          expect(
+            find.text('/var/tmp/mobile-tunnel-logs${sep}ppvpn-core.log'),
+            findsOneWidget,
+          );
+
+          await tester.tap(find.text(s('tunnelCore')).first);
+          await tester.pump(const Duration(milliseconds: 300));
+          await tester.tap(find.text(s('tunnelHost')));
+          await tester.pump(const Duration(milliseconds: 300));
+          expect(
+            find.text('/var/tmp/mobile-tunnel-logs${sep}tunnel-host.log'),
+            findsOneWidget,
+          );
+
+          // 2. Default `<app_dir>/tunnel-state/logs` derivation without override.
+          await tester.pumpWidget(const SizedBox());
+          await tester.pumpWidget(buildMobileLogs());
+          await tester.pump(const Duration(milliseconds: 300));
+          await tester.tap(find.text('${s('client')} · ${s('today')}'));
+          await tester.pump(const Duration(milliseconds: 300));
+          await tester.tap(find.text(s('tunnelHost')));
+          await tester.pump(const Duration(milliseconds: 300));
+          expect(
+            find.text(
+              '/var/tmp/mobile-app${sep}tunnel-state${sep}logs${sep}tunnel-host.log',
+            ),
+            findsOneWidget,
+          );
+
+          await tester.pumpWidget(const SizedBox());
+          debugDefaultTargetPlatformOverride = null;
+        },
+      );
+    }
+  }
 }

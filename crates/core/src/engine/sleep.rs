@@ -1,13 +1,18 @@
 //! The host's word on system sleep (docs/host-integration.md, 休眠与唤醒):
 //! `sleep` and `wake` go to the running sail (embed `Instance::sleep` and
 //! `wake`, libbox's `Pause` and `Wake`). From the first `sleep` of a run,
-//! sail leaves its own detection of sleeps to the host, so a wake the host
-//! misses (it quit or crashed meanwhile, or the system did not sleep after
-//! all) would leave sail's timed checks waiting. A lease covers that: a
-//! `sleep` not followed by a `wake` within [`LEASE`] of time awake wakes
-//! sail by itself. Tokio's clock does not run while the system sleeps
-//! (macOS, Linux), so the lease ends that long after the real wake; where
-//! it does run, it ends at the wake.
+//! sail leaves its own detection of sleeps to the host, so a wake an
+//! out-of-process desktop host misses (it quit or crashed meanwhile, or the
+//! system did not sleep after all) would leave sail's timed checks waiting.
+//! On desktop platforms a lease covers that: a `sleep` not followed by a
+//! `wake` within [`LEASE`] of time awake (above sail's 120 s long-sleep
+//! idle-carrier cleanup threshold) wakes sail by itself. Tokio's clock does
+//! not run while the system sleeps (macOS, Linux), so the lease ends that
+//! long after the real wake; where it does run, it ends at the wake. On
+//! mobile platforms (`Ios`, `Android`) the engine runs in-process inside the
+//! OS packet-tunnel lifecycle where `sleep` and `wake` come directly from
+//! the system and the CPU can stay active while sleeping, so no synthetic
+//! auto-wake lease is armed.
 
 use std::sync::Mutex;
 use std::time::Duration;
@@ -16,8 +21,10 @@ use tokio::task::JoinHandle;
 
 use super::Inner;
 
-/// How long a `sleep` holds without a `wake`, in time awake.
-pub(super) const LEASE: Duration = Duration::from_secs(60);
+/// How long a desktop `sleep` holds without a `wake`, in time awake. Kept
+/// strictly above sail's 120 s long-sleep threshold so an orphaned IPC sleep
+/// still sweeps idle multiplexed carriers on auto-wake.
+pub(super) const LEASE: Duration = Duration::from_secs(180);
 
 /// The lease of the last `sleep`, while it holds.
 #[derive(Default)]
@@ -53,6 +60,9 @@ impl Inner {
             .expect("route_failover")
             .on_sleep(chrono::Utc::now());
         tracing::info!("the system goes to sleep");
+        if crate::mobile::mobile(self.config.platform) {
+            return;
+        }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };

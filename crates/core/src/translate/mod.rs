@@ -263,6 +263,7 @@ pub(crate) fn translate(profile: &Profile, options: &Options) -> Result<Translat
             .filter(|n| !n.capabilities.udp)
             .map(|n| node_tag(&n.id))
             .collect(),
+        tun_quic_over_tcp_off: tun_quic_over_tcp_targets(profile, options.tun.is_some()),
     };
     let mut node_outbounds = Vec::new();
     for node in &profile.nodes {
@@ -539,10 +540,13 @@ struct Builder {
     /// direct's own resolver (the IPv6 hand-off).
     direct_resolver: Option<Value>,
     auto_detect_interface: bool,
-    /// Rules made for D4: never mirrored into DNS.
+    /// Rules made for D4 or TUN UDP/443 rejection: never mirrored into DNS.
     no_dns_mirror: HashSet<usize>,
     /// Node tags whose node carries no UDP.
     udp_off: HashSet<String>,
+    /// TUN-only proxy targets (`node-*` and `selected`) that carry UDP over
+    /// TCP (`sail`, `anytls`, `vless`) and reject TUN `UDP/443` (QUIC).
+    tun_quic_over_tcp_off: HashSet<String>,
 }
 
 impl Builder {
@@ -714,9 +718,10 @@ impl Builder {
             if let Some(target) = out.get("outbound").and_then(Value::as_str) {
                 let target = target.to_owned();
                 self.reject_udp_before(&matcher, &target);
+                self.reject_tun_quic_before(&matcher, &target);
             }
             self.rules.push(Value::Object(out));
-            // Its D4 UDP rejection included.
+            // Its D4 UDP and TUN QUIC rejections included.
             self.label_rules(&rule.id);
         }
         for set in &routing.rule_sets {
@@ -739,6 +744,7 @@ impl Builder {
                     .proxy_target(&routing.final_action)
                     .map_err(|e| failed(format!("final: {e}")))?;
                 self.reject_udp_before(&Map::new(), &target);
+                self.reject_tun_quic_before(&Map::new(), &target);
                 Ok(Some(target))
             }
             "reject" => {
@@ -812,6 +818,38 @@ impl Builder {
         self.rules.push(Value::Object(rule));
     }
 
+    /// In TUN mode, before a rule with `matcher` routing to a proxy `target`
+    /// that encapsulates UDP over TCP (`sail`, `anytls`, `vless`), reject TUN
+    /// `UDP/443` (QUIC / HTTP/3) immediately so clients fall back to native
+    /// TCP HTTP/2 without head-of-line stalls or 5-minute UDP session holds.
+    fn reject_tun_quic_before(&mut self, matcher: &Map<String, Value>, target: &str) {
+        if !self.tun_quic_over_tcp_off.contains(target) {
+            return;
+        }
+        if let Some(inbounds) = matcher.get("inbound").and_then(Value::as_array) {
+            if !inbounds.iter().any(|i| i.as_str() == Some(TUN_INBOUND_TAG)) {
+                return;
+            }
+        }
+        if let Some(networks) = matcher.get("network").and_then(Value::as_array) {
+            if !networks.iter().any(|n| n.as_str() == Some("udp")) {
+                return;
+            }
+        }
+        if !matcher_covers_port(matcher, 443) {
+            return;
+        }
+        let mut rule = matcher.clone();
+        rule.remove("port_range");
+        rule.insert("inbound".into(), json!([TUN_INBOUND_TAG]));
+        rule.insert("network".into(), json!(["udp"]));
+        rule.insert("port".into(), json!([443]));
+        rule.insert("action".into(), "reject".into());
+        rule.insert("method".into(), "default".into());
+        self.no_dns_mirror.insert(self.rules.len());
+        self.rules.push(Value::Object(rule));
+    }
+
     fn ensure_direct(&mut self) {
         if !self.has_direct {
             self.has_direct = true;
@@ -819,6 +857,65 @@ impl Builder {
                 .push(json!({ "type": "direct", "tag": DIRECT_TAG }));
         }
     }
+}
+
+fn node_carries_udp_over_tcp(node: &Node) -> bool {
+    node.capabilities.udp
+        && node
+            .ingresses
+            .iter()
+            .any(|ingress| matches!(ingress.protocol.as_str(), "sail" | "anytls" | "vless"))
+}
+
+fn tun_quic_over_tcp_targets(profile: &Profile, has_tun: bool) -> HashSet<String> {
+    if !has_tun {
+        return HashSet::new();
+    }
+    let mut targets: HashSet<String> = profile
+        .nodes
+        .iter()
+        .filter(|n| node_carries_udp_over_tcp(n))
+        .map(|n| node_tag(&n.id))
+        .collect();
+    if !targets.is_empty() {
+        targets.insert(SELECTED_TAG.into());
+    }
+    targets
+}
+
+fn matcher_covers_port(matcher: &Map<String, Value>, target_port: u16) -> bool {
+    let ports = matcher.get("port").and_then(Value::as_array);
+    let ranges = matcher.get("port_range").and_then(Value::as_array);
+    if ports.is_none() && ranges.is_none() {
+        return true;
+    }
+    if ports
+        .into_iter()
+        .flatten()
+        .any(|p| p.as_u64() == Some(u64::from(target_port)))
+    {
+        return true;
+    }
+    ranges
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(|range| {
+            let Some((start, end)) = range.split_once(':') else {
+                return false;
+            };
+            let start = if start.is_empty() {
+                Ok(0u16)
+            } else {
+                start.parse::<u16>()
+            };
+            let end = if end.is_empty() {
+                Ok(u16::MAX)
+            } else {
+                end.parse::<u16>()
+            };
+            matches!((start, end), (Ok(s), Ok(e)) if s <= target_port && target_port <= e)
+        })
 }
 
 fn has_address_match(m: &RoutingMatch) -> bool {

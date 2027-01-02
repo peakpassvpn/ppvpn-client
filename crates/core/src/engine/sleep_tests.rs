@@ -1,10 +1,13 @@
 //! sleep and wake (host-integration 4.7) on the fake runtime.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::lifecycle_tests::{engine, running};
 use super::sleep::LEASE;
-use crate::runtime::fake::Call;
+use crate::config::{EngineConfig, Platform, Role};
+use crate::engine::Engine;
+use crate::runtime::fake::{Call, FakeRuntime};
 
 fn sleeps(calls: Vec<Call>) -> Vec<Call> {
     calls
@@ -38,6 +41,7 @@ async fn a_sleep_and_its_wake_go_to_the_runtime() {
 
 #[tokio::test(start_paused = true)]
 async fn a_missed_wake_is_done_after_the_lease() {
+    assert_eq!(LEASE, Duration::from_secs(180));
     let (engine, fake) = engine();
     running(&engine).await;
     engine.sleep().await;
@@ -64,4 +68,31 @@ async fn a_wake_in_time_ends_the_lease() {
         sleeps(fake.calls()).as_slice(),
         [Call::Sleep, Call::Wake]
     ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn mobile_platforms_do_not_arm_sleep_lease() {
+    for platform in [Platform::Ios, Platform::Android] {
+        let fake = Arc::new(FakeRuntime::default());
+        let engine = Engine::with_runtime(
+            EngineConfig::new(Role::Tun, platform, "/nonexistent"),
+            fake.clone(),
+        );
+        running(&engine).await;
+        engine.sleep().await;
+        assert!(
+            !engine.inner.sleep_lease.holds(),
+            "{platform:?} must not arm a synthetic sleep lease"
+        );
+        tokio::time::sleep(LEASE + Duration::from_secs(120)).await;
+        assert!(
+            matches!(sleeps(fake.calls()).as_slice(), [Call::Sleep]),
+            "{platform:?} must not auto-wake while the mobile CPU stays active"
+        );
+        engine.wake().await;
+        assert!(
+            matches!(sleeps(fake.calls()).as_slice(), [Call::Sleep, Call::Wake]),
+            "{platform:?} must deliver wake when the OS tunnel wakes"
+        );
+    }
 }
